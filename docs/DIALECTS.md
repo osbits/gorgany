@@ -33,8 +33,9 @@ An ORM created without `WithContext` keeps its background context for compatibil
 Applications must pass a request context explicitly to benefit from cancellation; a
 singleton service should take `context.Context` as a method argument and derive the
 ORM handle inside that method. Return database errors before mapping an absent result
-to a not-found response. This API is available in the next framework release; the
-working app template remains pinned to its released framework dependency.
+to a not-found response. This API is available from v2.6.0; upgrade the working app
+template's v2.2.1 dependency before using it. See the
+[2.6.0 migration guide](../MIGRATION_v2.md#50-upgrading-to-v260) for service and HTTP examples.
 
 ## The seam
 

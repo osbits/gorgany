@@ -9,6 +9,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-10-18
+
+Security and reliability improvements for session persistence, singleton initialization,
+database cancellation and bulk requests. `ORM.WithContext(ctx)` lets applications pass
+request cancellation through ORM operations. Existing framework interfaces remain
+compatible; the build toolchain and some initialization patterns need attention when
+upgrading.
+
 ### Security
 
 - Build with Go 1.26.9 and `golang.org/x/net` 0.60.0 to address the October 2026
@@ -42,12 +50,31 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - PostgreSQL and MySQL transactions use the caller's context and roll back on callback
   panics, releasing connections and transaction goroutines. PostgreSQL executor methods
   now propagate the supplied context so cancellation can interrupt queries.
+  Transactions no longer serialize through a session-wide lock; nested calls on the
+  same session start independent transactions, not savepoints.
 - Database session caches evict expired entries locally even when session rows are cleaned
   by an external job. Active session operations retain their shared object identity.
 - Bulk requests inherit client cancellation and have a deadline for the entire batch,
   including response bodies. `BulkController.Timeout` overrides the new 30-second default;
   nonpositive values use `DefaultBulkTimeout`. Unstarted requests receive error results
   after cancellation, and the controller waits for workers to release their resources.
+
+### Upgrade notes
+
+- Build with Go 1.26.9 or a later patched toolchain and rebuild deployed binaries and
+  images. The module's minimum Go version is now 1.26.0.
+- Pass request contexts through application services and use the handle returned by
+  `WithContext(ctx)` to enable ORM cancellation. Existing calls retain background-context
+  behavior.
+- An `Init()` must not resolve its own unfinished singleton, directly or through another
+  service. Use the receiver and injected dependencies; move startup work that needs both
+  sides of a dependency cycle to provider `Boot` after resolution.
+- Bulk clients must send one to ten valid entries per batch. The default timeout is now
+  30 seconds for the whole batch; configure `BulkController.Timeout` if a different
+  deadline is needed.
+- This release adds no database/schema migration. Earlier migrations still apply when
+  skipping releases. See the [2.6.0 migration guide](MIGRATION_v2.md#50-upgrading-to-v260)
+  for examples and verification steps.
 
 ## [2.5.0] - 2026-10-01
 

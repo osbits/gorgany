@@ -1,11 +1,15 @@
-# Migrating an app from gorgany v1.5.1 to v2.2.0
+# Migrating an app to gorgany v2
 
-> **This document targets v2.2.0.** A second security audit of the v2.0.0 remediation found
+> **Already on v2?** Read [§50: Upgrading to v2.6.0](#50-upgrading-to-v260)
+> for the new build requirements, ORM cancellation examples and `Init()` changes.
+> These changes are new in v2.6.0.
+>
+> **Sections 1–49 cover v1.5.1 → v2.2.0.** A second security audit of the v2.0.0 remediation found
 > thirteen further release blockers; closing them added §35–§49, several of which are
 > behaviour changes the compiler will not catch. **If you already pulled the `v2.0.0` tag,
 > read §35–§49 as well as the rest** — that tag was never released and is superseded.
 
-This document has one section per breaking change. Each says what broke and why,
+The v1 migration has one section per breaking change. Each says what broke and why,
 gives compiling before/after code, tells you how to detect whether you are
 affected, and states whether the fix is mechanical or needs judgement.
 
@@ -4054,13 +4058,202 @@ Only if you import chi directly. Most apps reach for `message.Request().PathPara
 
 ### Note on the toolchain
 
-`go.mod` moves to `toolchain go1.26.5`, and the `go` directive stays at `1.24.0`. The
-directive is the consumer floor, so your app can still be built by Go 1.24; only the toolchain
-that compiles a release moves.
+For the historical v2.2.0 migration, `go.mod` moved to `toolchain go1.26.5` with a
+`go 1.24.0` consumer floor. Those versions are superseded by the
+[current upgrade requirements in §50](#50-upgrading-to-v260).
 
 ### Mechanical or judgement?
 
 Mechanical.
+
+---
+
+## 50. Upgrading to v2.6.0
+
+This section applies when upgrading an existing v2 application to v2.6.0, which includes
+security and reliability fixes. Most applications need only a
+dependency update and rebuild. Existing framework method signatures and `IORM` remain
+compatible. Code changes are needed if initialization resolves its own unfinished
+singleton; passing request contexts is an explicit application change to enable ORM
+cancellation.
+
+**This update adds no database/schema migration.** Applications skipping earlier releases
+must still apply their migrations, including the `sessions.version` migration in §36.
+The session snapshot fix itself needs no application code or configuration changes.
+
+### Build and deployment requirements
+
+The module now declares `go 1.26.0` and `toolchain go1.26.9`. Go 1.26 is the module
+compatibility floor; **use Go 1.26.9 or a later patched toolchain to build deployed
+binaries**. The dependency update includes `golang.org/x/net` v0.60.0. Updating a framework
+dependency does not by itself ensure that the application's main module selects the
+patched toolchain.
+
+Update the application's framework dependency, module and build configuration:
+
+```bash
+go get github.com/osbits/gorgany/v2@v2.6.0
+go get go@1.26.0 toolchain@go1.26.9 golang.org/x/net@v0.60.0
+go mod tidy
+go version
+go list -m golang.org/x/net
+```
+
+Keep newer patched versions if the application already uses them. Commit `go.mod` and
+`go.sum`, update CI and Docker build images to the patched Go version, then rebuild and
+redeploy the server, CLI and worker binaries/images. Existing binaries retain their old
+standard library until rebuilt. The app template's framework dependency remains pinned
+to v2.2.1; upgrade it to v2.6.0 before using the new `WithContext` API.
+
+### ORM cancellation: pass the context through the application
+
+Previously the ORM used a background context even for database work started by an HTTP
+request. Existing calls keep that behavior. To cancel queries when a client disconnects
+or a deadline expires, take `context.Context` in the service method and call
+`WithContext(ctx)` on the concrete `*orm.ORM[T]` returned by `orm.New`.
+
+Before, using an application's `domain.Note` model and session:
+
+```go
+func (s *NoteService) Find(id string) (*domain.Note, error) {
+    return orm.New[*domain.Note](s.Session).Find(id)
+}
+```
+
+After (replace `myapp/pkg/domain` with the application's model package):
+
+```go
+import (
+    "context"
+
+    "github.com/osbits/gorgany/v2/db/orm"
+    dbCore "github.com/osbits/gorgany/v2/db/sql/core"
+    "myapp/pkg/domain"
+)
+
+type NoteService struct {
+    Session dbCore.ISession `container:"inject"`
+}
+
+func (s *NoteService) Find(ctx context.Context, id string) (*domain.Note, error) {
+    return orm.New[*domain.Note](s.Session).WithContext(ctx).Find(id)
+}
+```
+
+At the HTTP call site, pass the request context. An optional timeout derives from that
+context, so client cancellation still propagates (the timeout form also imports `time`):
+
+```go
+ctx, cancel := context.WithTimeout(message.Request().RawRequest().Context(), 2*time.Second)
+defer cancel()
+
+note, err := noteService.Find(ctx, id)
+```
+
+Check `err` before interpreting a nil result as not found. Preserve wrapped errors so
+callers can use `errors.Is(err, context.Canceled)` and
+`errors.Is(err, context.DeadlineExceeded)`; do not convert database cancellation into a
+not-found response. Update application service interfaces and their callers if you add
+the context argument.
+
+`WithContext` returns a new handle and leaves the receiver unchanged. Always use its
+return value: `base.WithContext(ctx).Find(id)` works, but calling `base.WithContext(ctx)`
+and discarding the result does not change `base`. A singleton may keep a base ORM and
+derive a handle inside each method; it must not store a request's context or derived
+handle for later requests. Entities and preload builders must also remain separate
+between concurrent requests. Omitting `WithContext`, or passing nil, uses
+`context.Background()`.
+
+The supplied context reaches reads, writes, generated-value readbacks, relation loads,
+preloads and cascades. Pass the same context to `session.Transaction(ctx, callback)` and
+to operations inside the callback, using the transaction's executor for transactional
+work. `WithContext` does not start a transaction. `IORM` has no new method: code holding
+that interface can create/configure the concrete handle before assigning it to `IORM`.
+
+### Singleton `Init()`: use the receiver and injected dependencies
+
+A singleton is now published to other resolutions only after field injection and `Init()`
+finish. `Init()` still has no arguments or return value. Ordinary callers wait for the
+initialized instance instead of receiving an object whose fields are still being set.
+
+An `Init()` that calls public `Resolve`, `NamedResolve` or `Invoke` to reach **the same
+singleton, or another service whose graph depends on it**, can block indefinitely: that
+separate resolution waits for the current `Init()` to return. Starting a goroutine for
+the resolution and waiting for it inside `Init()` has the same problem.
+
+Before, a lazy singleton resolves itself through a container supplied by its resolver:
+
+```go
+type CatalogConfig struct {
+    Prefix string
+}
+
+type CatalogService struct {
+    Container core.IContainer // Supplied by the registration's resolver.
+    Config    *CatalogConfig `container:"inject"`
+    prefix    string
+}
+
+func (s *CatalogService) Init() {
+    var current *CatalogService
+    if err := s.Container.Resolve(&current); err != nil {
+        panic(err)
+    }
+    current.prefix = s.Config.Prefix
+}
+```
+
+After, keep the registered `CatalogConfig` dependency and initialize the receiver directly:
+
+```go
+type CatalogService struct {
+    Config *CatalogConfig `container:"inject"`
+    prefix string
+}
+
+func (s *CatalogService) Init() {
+    s.prefix = s.Config.Prefix
+}
+```
+
+Remove the obsolete container field from the resolver's struct literal as well. For other
+dependencies, declare injected fields and use them in `Init()` instead of resolving them
+again. Calls that resolve an unrelated dependency with no path back to the initializing
+singleton are not forbidden, but declared dependencies make the construction order clear.
+
+Configured field cycles within one resolution retain their existing behavior under
+`app.ioc.circularDependenciesMode` (the default is `error`). A peer in a permitted cycle
+may still be initializing, so do not call across that cycle from `Init()`. Move work that
+needs both services fully initialized to provider `Boot(c core.IContainer)`, after
+resolving the services there, or remove the cycle. Cycles spanning concurrent resolutions
+now return `container: concurrent singleton dependency cycle ...`; handle that error and
+fix the dependency graph rather than relying on a partially initialized singleton.
+
+Find candidate call sites, then trace the helpers called from each `Init()`:
+
+```bash
+rg -n 'func .* Init\(|\.(Resolve|NamedResolve|Invoke)\(' --glob '*.go' .
+```
+
+### Bulk clients and upgrade checks
+
+Bulk batches now accept **1–10 valid entries**. Empty batches, batches over ten entries
+and invalid entries fail validation; split larger batches and avoid sending empty ones.
+No client change is needed for valid batches already within the limit.
+
+After updating the application, run:
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+go test -race ./...
+```
+
+Also boot the app to exercise its actual singleton registrations and `Init()` methods.
+For services adopting cancellation, test a canceled or timed-out request against the
+database and verify the cancellation error is preserved. For bulk clients, check an empty
+batch, a valid batch and a batch over ten entries against the API validation response.
 
 ---
 
