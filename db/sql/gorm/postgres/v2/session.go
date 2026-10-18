@@ -2,7 +2,6 @@ package v2
 
 import (
 	"context"
-	"sync"
 
 	"github.com/osbits/gorgany/v2/db/sql/builder"
 	"github.com/osbits/gorgany/v2/db/sql/core"
@@ -22,7 +21,6 @@ type sessionImpl struct {
 	executor   *Executor
 	dialect    core.SQLDialect
 	dataSource core.IDataSource
-	mu         sync.RWMutex
 }
 
 // NewSession creates a new database session
@@ -59,15 +57,20 @@ func (s *sessionImpl) Query() core.IQueryBuilder {
 	return builder.New(s.dialect)
 }
 
-// Transaction executes the provided function within a transaction
+// Transaction runs fn with ctx, committing on success and rolling back on errors or panics.
 func (s *sessionImpl) Transaction(ctx context.Context, fn func(core.IDBTransaction) error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	tx := s.executor.db.Begin()
+	tx := s.executor.db.WithContext(ctx).Begin()
 	if tx.Error != nil {
 		return tx.Error
 	}
+
+	// A deferred rollback also runs on runtime.Goexit and preserves a panic unchanged.
+	panicked := true
+	defer func() {
+		if panicked {
+			tx.Rollback()
+		}
+	}()
 
 	transaction := &transactionImpl{
 		Builder:  builder.New(s.dialect),
@@ -75,7 +78,9 @@ func (s *sessionImpl) Transaction(ctx context.Context, fn func(core.IDBTransacti
 		dialect:  s.dialect,
 	}
 
-	if err := fn(transaction); err != nil {
+	err := fn(transaction)
+	panicked = false
+	if err != nil {
 		tx.Rollback()
 		return err
 	}

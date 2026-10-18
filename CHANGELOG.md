@@ -7,6 +7,23 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- The dependency container no longer keeps every initialized request and transient service
+  alive. Initialization tracking uses weak identities and removes collected entries while
+  preserving once-per-instance initialization.
+- PostgreSQL and MySQL transactions use the caller's context and roll back on callback
+  panics, releasing connections and transaction goroutines. PostgreSQL executor methods
+  now propagate the supplied context so cancellation can interrupt queries.
+- Database session caches evict expired entries locally even when session rows are cleaned
+  by an external job. Active session operations retain their shared object identity.
+- Bulk requests inherit client cancellation and have a deadline for the entire batch,
+  including response bodies. `BulkController.Timeout` overrides the new 30-second default;
+  nonpositive values use `DefaultBulkTimeout`. Unstarted requests receive error results
+  after cancellation, and the controller waits for workers to release their resources.
+
 ## [2.5.0] - 2026-10-01
 
 SQL Server and Azure SQL join PostgreSQL and MySQL, as a second datasource on a schema another

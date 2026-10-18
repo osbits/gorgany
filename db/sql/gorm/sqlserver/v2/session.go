@@ -13,10 +13,8 @@ import (
 
 // sessionImpl implements core.ISession for SQL Server.
 //
-// It holds no lock. The Postgres and MySQL sessions hold a mutex for the whole of a
-// Transaction, which serialises every transaction on a session and deadlocks one that calls
-// Transaction again from inside fn; gorm's handles are safe for concurrent use, and each
-// transaction gets its own.
+// Each transaction derives its own gorm handle, so transactions do not need a
+// session-wide lock that would block cancellation or deadlock a nested call.
 type sessionImpl struct {
 	executor   *Executor
 	dialect    core.SQLDialect

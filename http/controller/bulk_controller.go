@@ -1,18 +1,21 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/osbits/gorgany/v2/http/router"
 	"github.com/osbits/gorgany/v2/model"
 	"github.com/osbits/gorgany/v2/model/command"
 	"github.com/osbits/gorgany/v2/service/dto"
 	"github.com/spf13/viper"
-	"io"
-	"net/http"
-	"strings"
-	"sync"
 )
 
 type RequestClosure struct {
@@ -23,9 +26,22 @@ type RequestClosure struct {
 // BulkController - it used only for internal requests
 type BulkController struct {
 	Router core.Router `container:"inject"`
+	// Timeout bounds the entire batch, including response bodies. Nonpositive values
+	// use DefaultBulkTimeout. The incoming request can cancel the batch sooner.
+	Timeout time.Duration
 }
 
+// DefaultBulkTimeout bounds a batch when BulkController.Timeout is not positive.
+const DefaultBulkTimeout = 30 * time.Second
+
 func (thiz BulkController) Parallel(message core.HttpMessage, cmd command.BulkCommand) {
+	timeout := thiz.Timeout
+	if timeout <= 0 {
+		timeout = DefaultBulkTimeout
+	}
+	ctx, cancel := context.WithTimeout(message.Request().RawRequest().Context(), timeout)
+	defer cancel()
+	client := &http.Client{}
 	requestClosures := make([]RequestClosure, 0)
 
 	for _, request := range cmd.Requests {
@@ -37,13 +53,15 @@ func (thiz BulkController) Parallel(message core.HttpMessage, cmd command.BulkCo
 		requestClosures = append(requestClosures, RequestClosure{
 			Name: request.Name,
 			Handler: func() *model.ApiReturnObject {
-				client := http.Client{}
-				req, err := http.NewRequest(request.Method, fmt.Sprintf("%s%s", viper.GetString("app.server.host"), url), strings.NewReader(request.Body))
+				if err := ctx.Err(); err != nil {
+					return dto.ReturnObject(nil, core.InternalErrorHttpStatus, err)
+				}
+				req, err := http.NewRequestWithContext(ctx, request.Method, fmt.Sprintf("%s%s", viper.GetString("app.server.host"), url), strings.NewReader(request.Body))
 				if err != nil {
 					return dto.ReturnObject(nil, core.InternalErrorHttpStatus, err)
 				}
 
-				req.Header = message.Request().Header()
+				req.Header = message.Request().Header().Clone()
 				resp, err := client.Do(req)
 				if err != nil {
 					return dto.ReturnObject(nil, core.InternalErrorHttpStatus, err)
@@ -70,7 +88,7 @@ func (thiz BulkController) Parallel(message core.HttpMessage, cmd command.BulkCo
 
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
-		go func(waitGroup *sync.WaitGroup, channelRequest chan RequestClosure) {
+		go func() {
 			defer wg.Done()
 			for request := range chRequests {
 				ro := request.Handler()
@@ -78,11 +96,18 @@ func (thiz BulkController) Parallel(message core.HttpMessage, cmd command.BulkCo
 				results[request.Name] = ro
 				mu.Unlock()
 			}
-		}(wg, chRequests)
+		}()
 	}
 
 	for _, requestClosure := range requestClosures {
-		chRequests <- requestClosure
+		select {
+		case chRequests <- requestClosure:
+		case <-ctx.Done():
+			// Preserve one result per request even when it never reaches a worker.
+			mu.Lock()
+			results[requestClosure.Name] = dto.ReturnObject(nil, core.InternalErrorHttpStatus, ctx.Err())
+			mu.Unlock()
+		}
 	}
 
 	close(chRequests)

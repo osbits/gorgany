@@ -111,8 +111,7 @@ func TestTransactionRollsBackOnPanicAndRepanics(t *testing.T) {
 
 type ctxKey struct{}
 
-// TestTransactionPassesContextToBegin: the MySQL and Postgres sessions begin with no context,
-// so a cancelled request still opened its transaction.
+// A cancelled request must not open a transaction.
 func TestTransactionPassesContextToBegin(t *testing.T) {
 	server := &fakeServer{}
 	s := fakeSession(t, server, false)
@@ -162,8 +161,7 @@ func TestTransactionReportsACommitFailure(t *testing.T) {
 	require.ErrorIs(t, s.Transaction(ctx, func(dbCore.IDBTransaction) error { return nil }), commitFailure)
 }
 
-// TestTransactionsDoNotSerialise: the other engines hold a session mutex across the whole
-// transaction, so a transaction that starts another on the same session deadlocks.
+// A transaction that starts another on the same session must not deadlock.
 func TestTransactionsDoNotSerialise(t *testing.T) {
 	server := &fakeServer{}
 	s := fakeSession(t, server, false)

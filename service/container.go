@@ -4,10 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
+	"weak"
 
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/osbits/gorgany/v2/log"
@@ -41,10 +43,54 @@ type binding struct {
 
 // Container is the IoC container implementation
 type Container struct {
-	mu          sync.RWMutex
-	bindings    map[reflect.Type]map[string]*binding
+	mu              sync.RWMutex
+	bindings        map[reflect.Type]map[string]*binding
+	initializations *initializationRegistry
+}
+
+// Kept separate so container cleanup can release registrations attached to
+// longer-lived objects without keeping the container or its bindings alive.
+type initializationRegistry struct {
 	initMu      sync.Mutex
-	initOnceMap map[interface{}]*sync.Once
+	initOnceMap map[initializationKey]*initializationRecord
+}
+
+// Initialization must not keep request-scoped or transient objects alive. A weak
+// pointer preserves identity even after an allocation's address has been reused;
+// the type also distinguishes an object from its first embedded field.
+type initializationKey struct {
+	typeOf reflect.Type
+	object weak.Pointer[byte]
+}
+
+type initializationRecord struct {
+	once    sync.Once
+	cleanup runtime.Cleanup
+}
+
+type initializationCleanup struct {
+	container weak.Pointer[Container]
+	key       initializationKey
+	record    *initializationRecord
+}
+
+func forgetInitialization(cleanup initializationCleanup) {
+	if c := cleanup.container.Value(); c != nil {
+		c.initializations.initMu.Lock()
+		if c.initializations.initOnceMap[cleanup.key] == cleanup.record {
+			delete(c.initializations.initOnceMap, cleanup.key)
+		}
+		c.initializations.initMu.Unlock()
+	}
+}
+
+func clearInitializations(registry *initializationRegistry) {
+	registry.initMu.Lock()
+	defer registry.initMu.Unlock()
+	for _, record := range registry.initOnceMap {
+		record.cleanup.Stop()
+	}
+	registry.initOnceMap = make(map[initializationKey]*initializationRecord)
 }
 
 type dependencyKey struct {
@@ -67,10 +113,9 @@ type resolutionState struct {
 
 // NewContainer creates a new Container
 func NewContainer() *Container {
-	return &Container{
-		bindings:    make(map[reflect.Type]map[string]*binding),
-		initOnceMap: make(map[interface{}]*sync.Once),
-	}
+	c := &Container{}
+	c.Reset()
+	return c
 }
 
 // Reset clears all registrations
@@ -78,9 +123,17 @@ func (c *Container) Reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.bindings = make(map[reflect.Type]map[string]*binding)
-	c.initMu.Lock()
-	defer c.initMu.Unlock()
-	c.initOnceMap = make(map[interface{}]*sync.Once)
+	if c.initializations == nil {
+		c.initializations = &initializationRegistry{
+			initOnceMap: make(map[initializationKey]*initializationRecord),
+		}
+		// Object cleanups can outlive this container when temporary containers
+		// initialize a shared instance. Stop those registrations when the container
+		// dies, rather than retaining records until the shared instance dies.
+		runtime.AddCleanup(c, clearInitializations, c.initializations)
+	} else {
+		clearInitializations(c.initializations)
+	}
 }
 
 // Public registration methods
@@ -611,17 +664,28 @@ func (c *Container) fill(target interface{}, state *resolutionState) error {
 	}
 
 	if initObj, ok := target.(core.Initiator); ok {
-		c.initMu.Lock()
-		initOnce, exists := c.initOnceMap[target]
+		// fill only reaches this point for a non-nil pointer to a struct. This
+		// aliases that allocation directly, without a uintptr round trip, and is
+		// used only for weak identity and cleanup registration, never dereferenced.
+		object := (*byte)(v.UnsafePointer())
+		key := initializationKey{typeOf: v.Type(), object: weak.Make(object)}
+		c.initializations.initMu.Lock()
+		record, exists := c.initializations.initOnceMap[key]
 		if !exists {
-			initOnce = &sync.Once{}
-			c.initOnceMap[target] = initOnce
+			record = &initializationRecord{}
+			c.initializations.initOnceMap[key] = record
+			// Neither the callback nor its argument holds the object or container
+			// strongly. AddCleanup also leaves application finalizers intact.
+			record.cleanup = runtime.AddCleanup(object, forgetInitialization, initializationCleanup{
+				container: weak.Make(c), key: key, record: record,
+			})
 		}
-		c.initMu.Unlock()
+		c.initializations.initMu.Unlock()
 
-		initOnce.Do(func() {
+		record.once.Do(func() {
 			initObj.Init()
 		})
+		runtime.KeepAlive(target)
 	}
 
 	return nil

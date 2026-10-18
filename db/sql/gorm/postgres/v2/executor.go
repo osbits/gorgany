@@ -34,7 +34,7 @@ func (e *Executor) Exec(ctx context.Context, query core.IQueryBuilder) core.Quer
 		return core.QueryResult{Error: err}
 	}
 
-	res := e.builderHandle().Exec(sql, args...)
+	res := e.builderHandle(ctx).Exec(sql, args...)
 
 	queryResult := core.QueryResult{
 		Error:        res.Error,
@@ -51,7 +51,7 @@ func (e *Executor) Find(ctx context.Context, query core.IQueryBuilder, result in
 		return core.QueryResult{Error: err}
 	}
 
-	res := e.builderHandle().Raw(sql, args...).Scan(result)
+	res := e.builderHandle(ctx).Raw(sql, args...).Scan(result)
 
 	queryResult := core.QueryResult{
 		Error:        res.Error,
@@ -69,7 +69,7 @@ func (e *Executor) Count(ctx context.Context, query core.IQueryBuilder) (int64, 
 		return 0, err
 	}
 	var count int64
-	err = e.builderHandle().Raw(sql, args...).Count(&count).Error
+	err = e.builderHandle(ctx).Raw(sql, args...).Count(&count).Error
 	return count, err
 }
 
@@ -77,16 +77,15 @@ func (e *Executor) Count(ctx context.Context, query core.IQueryBuilder) (int64, 
 //
 // The mark goes on a handle derived for the purpose, never on e.db: when e.db has already
 // begun a statement, gorm runs the next call on that same statement, and a mark on it would
-// give SQL an app later sends on e.db the lighter check. Session, rather than WithContext,
-// derives it without changing which context the statement runs under, since this executor's
-// Exec, Find and Count have always run under e.db's.
-func (e *Executor) builderHandle() *gorm.DB {
-	return rendered.Mark(e.db.Session(&gorm.Session{}))
+// give SQL an app later sends on e.db the lighter check. WithContext derives the handle and
+// propagates cancellation, so an abandoned request releases its query and connection.
+func (e *Executor) builderHandle(ctx context.Context) *gorm.DB {
+	return rendered.Mark(e.db.WithContext(ctx))
 }
 
 // ExecRaw executes a raw SQL query without returning results
 func (e *Executor) ExecRaw(ctx context.Context, sql string, args ...interface{}) core.QueryResult {
-	res := e.db.Exec(sql, args...)
+	res := e.db.WithContext(ctx).Exec(sql, args...)
 
 	queryResult := core.QueryResult{
 		Error:        res.Error,
@@ -102,7 +101,7 @@ func (e *Executor) FindRaw(ctx context.Context, result interface{}, sql string, 
 		return core.QueryResult{Error: fmt.Errorf("destination cannot be nil")}
 	}
 
-	db := e.db.Raw(sql, args...)
+	db := e.db.WithContext(ctx).Raw(sql, args...)
 	err := db.Scan(result).Error
 
 	queryResult := core.QueryResult{
@@ -117,7 +116,7 @@ func (e *Executor) FindRaw(ctx context.Context, result interface{}, sql string, 
 // CountRaw executes a raw SQL COUNT query
 func (e *Executor) CountRaw(ctx context.Context, sql string, args ...interface{}) (int64, error) {
 	var count int64
-	err := e.db.Raw(sql, args...).Count(&count).Error
+	err := e.db.WithContext(ctx).Raw(sql, args...).Count(&count).Error
 	return count, err
 }
 

@@ -24,6 +24,10 @@ var SessionTombstoneRetention = 25 * time.Hour
 // any more correct.
 var tombstoneSweepInterval = time.Minute
 
+// The identity cache belongs to this process even when database cleanup runs in
+// another process. Bound its expired entries without requiring a local scheduler.
+const dbSessionCacheSweepInterval = time.Minute
+
 // SessionIdMaxLength caps how long an identifier may be before this package will look it up,
 // store it, or use it as a map key.
 //
@@ -71,7 +75,7 @@ func validSessionId(id string) bool {
 type DbSessionMediator struct {
 	sessionRepo ISessionRepository
 
-	// mu guards cache, tombstones, pending and lastTombstoneSweep. It is never held across a
+	// mu guards cache, tombstones, pending and the sweep times. It is never held across a
 	// database call; ids serialises those.
 	mu         sync.RWMutex
 	cache      map[string]*DbSessionEntity
@@ -87,6 +91,7 @@ type DbSessionMediator struct {
 	pending map[string]*pendingRevocation
 
 	lastTombstoneSweep time.Time
+	lastCacheSweep     time.Time
 
 	// ids serialises everything done for one session id — the database call and the
 	// cache mutation together. Without it, a save and a delete for the same id
@@ -166,6 +171,7 @@ func (m *DbSessionMediator) GetSession(id string) (*DbSessionEntity, error) {
 	if !exists {
 		m.cache[id] = row
 	}
+	m.sweepCacheLocked(time.Now())
 	m.mu.Unlock()
 
 	if !exists {
@@ -202,6 +208,7 @@ func (m *DbSessionMediator) CreateSession(session *DbSessionEntity) (*DbSessionE
 
 	m.mu.Lock()
 	m.cache[id] = session
+	m.sweepCacheLocked(time.Now())
 	m.mu.Unlock()
 
 	return session, nil
@@ -247,6 +254,7 @@ func (m *DbSessionMediator) UpdateSession(session *DbSessionEntity) error {
 
 	m.mu.Lock()
 	m.cache[id] = session
+	m.sweepCacheLocked(time.Now())
 	m.mu.Unlock()
 
 	return nil
@@ -504,11 +512,8 @@ func (m *DbSessionMediator) ClearExpired() error {
 
 	now := time.Now()
 	m.mu.Lock()
-	for id, session := range m.cache {
-		if session.IsExpired() {
-			delete(m.cache, id)
-		}
-	}
+	m.evictExpiredCacheLocked(now)
+	m.lastCacheSweep = now
 	m.sweepTombstonesLocked(now)
 	m.mu.Unlock()
 
@@ -520,6 +525,42 @@ func (m *DbSessionMediator) ClearExpired() error {
 	}
 
 	return err
+}
+
+// sweepCacheLocked bounds local retention independently of database maintenance.
+// An external session:gc command or database TTL cannot release this process's
+// cached entities. Every path that adds to the cache calls this method; reads of
+// live sessions also provide a cleanup opportunity when no new sessions arrive.
+// The caller holds m.mu, and no database operations run during this scan.
+func (m *DbSessionMediator) sweepCacheLocked(now time.Time) {
+	if now.Sub(m.lastCacheSweep) < dbSessionCacheSweepInterval {
+		return
+	}
+	m.lastCacheSweep = now
+	m.evictExpiredCacheLocked(now)
+	m.sweepTombstonesLocked(now)
+}
+
+// evictExpiredCacheLocked preserves entities being read or persisted: a lookup
+// may be about to adopt a newer expiry from another replica. Holding ids.mu
+// prevents a new operation starting between the idle check and eviction. lock()
+// releases ids.mu before waiting or taking m.mu, so this order cannot deadlock.
+// The entity lock keeps the expiry check and deletion atomic with its setters.
+// The caller holds m.mu.
+func (m *DbSessionMediator) evictExpiredCacheLocked(now time.Time) {
+	m.ids.mu.Lock()
+	defer m.ids.mu.Unlock()
+
+	for id, session := range m.cache {
+		if _, busy := m.ids.locks[id]; busy {
+			continue
+		}
+		session.mu.Lock()
+		if session.Expiry.Before(now) {
+			delete(m.cache, id)
+		}
+		session.mu.Unlock()
+	}
 }
 
 // retryPendingRevocations re-attempts everything still owed, and reports whether any of it
