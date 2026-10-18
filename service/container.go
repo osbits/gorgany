@@ -39,6 +39,7 @@ type binding struct {
 	mu           sync.Mutex
 	cond         *sync.Cond
 	constructing bool
+	owner        *resolutionState
 }
 
 // Container is the IoC container implementation
@@ -46,6 +47,13 @@ type Container struct {
 	mu              sync.RWMutex
 	bindings        map[reflect.Type]map[string]*binding
 	initializations *initializationRegistry
+	resolutionMu    sync.Mutex
+	waiting         map[*resolutionState]resolutionWait
+}
+
+type resolutionWait struct {
+	owner   *resolutionState
+	binding *binding
 }
 
 // Kept separate so container cleanup can release registrations attached to
@@ -107,8 +115,10 @@ func (e *circularDependencyError) Error() string {
 }
 
 type resolutionState struct {
-	active map[dependencyKey]struct{}
-	stack  []dependencyKey
+	active       map[dependencyKey]struct{}
+	stack        []dependencyKey
+	constructing map[*binding]dependencyKey
+	instances    map[dependencyKey]interface{}
 }
 
 // NewContainer creates a new Container
@@ -437,9 +447,6 @@ func (c *Container) resolve(t reflect.Type, name string, state *resolutionState)
 			c.bindings[t] = map[string]*binding{"": {resolver: defaultResolver, isSingleton: true}}
 		}
 		autoBinding = c.bindings[t][""]
-		if autoBinding.cond == nil {
-			autoBinding.cond = sync.NewCond(&autoBinding.mu)
-		}
 		c.mu.Unlock()
 		return c.getInstance(autoBinding, state)
 	}
@@ -447,12 +454,14 @@ func (c *Container) resolve(t reflect.Type, name string, state *resolutionState)
 }
 
 func (c *Container) getInstance(b *binding, state *resolutionState) (interface{}, error) {
-	if b.isSingleton && b.concrete != nil {
-		return b.concrete, nil
-	}
-
 	if !b.isSingleton {
 		return c.invoke(b.resolver, state)
+	}
+	// The same binding can be reached through different abstraction types.
+	// Only the resolution constructing it may use its unfinished instance to
+	// satisfy an allowed field cycle; other callers must wait for Init.
+	if key, ok := state.constructing[b]; ok {
+		return c.resolveCircularDependency(key, state)
 	}
 
 	b.mu.Lock()
@@ -461,12 +470,14 @@ func (c *Container) getInstance(b *binding, state *resolutionState) (interface{}
 	}
 
 	for b.constructing {
-		b.cond.Wait()
-		if b.concrete != nil {
-			inst := b.concrete
+		if err := c.beginResolutionWait(state, b); err != nil {
 			b.mu.Unlock()
-			return inst, nil
+			return nil, err
 		}
+		b.cond.Wait()
+		c.resolutionMu.Lock()
+		delete(c.waiting, state)
+		c.resolutionMu.Unlock()
 	}
 	if b.concrete != nil {
 		inst := b.concrete
@@ -474,36 +485,70 @@ func (c *Container) getInstance(b *binding, state *resolutionState) (interface{}
 		return inst, nil
 	}
 	b.constructing = true
+	b.owner = state
 	b.mu.Unlock()
+
+	key := state.stack[len(state.stack)-1]
+	if state.constructing == nil {
+		state.constructing = make(map[*binding]dependencyKey)
+		state.instances = make(map[dependencyKey]interface{})
+	}
+	state.constructing[b] = key
+	// A resolver or Init may panic. Always release waiting resolutions, which
+	// may retry construction; never publish the failed or unfinished instance.
+	defer func() {
+		delete(state.constructing, b)
+		delete(state.instances, key)
+		b.mu.Lock()
+		b.constructing = false
+		b.owner = nil
+		// Remove edges before waking waiters. A completed construction is no
+		// longer a dependency, even if its waiters have not been scheduled yet.
+		c.resolutionMu.Lock()
+		for waiter, wait := range c.waiting {
+			if wait.binding == b {
+				delete(c.waiting, waiter)
+			}
+		}
+		c.resolutionMu.Unlock()
+		b.cond.Broadcast()
+		b.mu.Unlock()
+	}()
 
 	inst, err := c.callResolver(b.resolver, state)
 	if err != nil {
-		b.mu.Lock()
-		b.constructing = false
-		b.cond.Broadcast()
-		b.mu.Unlock()
 		return nil, err
+	}
+
+	state.instances[key] = inst
+	if err := c.fill(inst, state); err != nil {
+		return inst, err
 	}
 
 	b.mu.Lock()
 	b.concrete = inst
 	b.mu.Unlock()
 
-	if err := c.fill(inst, state); err != nil {
-		b.mu.Lock()
-		b.concrete = nil
-		b.constructing = false
-		b.cond.Broadcast()
-		b.mu.Unlock()
-		return inst, err
-	}
-
-	b.mu.Lock()
-	b.constructing = false
-	b.cond.Broadcast()
-	b.mu.Unlock()
-
 	return inst, nil
+}
+
+// beginResolutionWait is called with b.mu held. Independent resolutions can
+// each own one side of a dependency cycle; waiting blindly would deadlock.
+// Such a cycle must fail instead of sharing unfinished instances across callers.
+func (c *Container) beginResolutionWait(state *resolutionState, b *binding) error {
+	c.resolutionMu.Lock()
+	defer c.resolutionMu.Unlock()
+	for owner := b.owner; owner != nil; owner = c.waiting[owner].owner {
+		if owner == state {
+			return fmt.Errorf("container: concurrent singleton dependency cycle while resolving %s",
+				dependencyLabel(state.stack[len(state.stack)-1]))
+		}
+	}
+	if c.waiting == nil {
+		c.waiting = make(map[*resolutionState]resolutionWait)
+	}
+	c.waiting[state] = resolutionWait{owner: b.owner, binding: b}
+	return nil
 }
 
 func (c *Container) invoke(fn interface{}, state *resolutionState) (interface{}, error) {
@@ -748,28 +793,7 @@ func (c *Container) resolveCircularDependency(key dependencyKey, state *resoluti
 		containerWarnf("container: circular dependency detected: %s", path)
 	}
 
-	b := c.findBinding(key.t, key.name)
-	if b != nil && b.isSingleton && b.concrete != nil {
-		return b.concrete, nil
-	}
-
-	return nil, nil
-}
-
-func (c *Container) findBinding(t reflect.Type, name string) *binding {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	if m, ok := c.bindings[t]; ok {
-		if b, found := m[name]; found {
-			return b
-		}
-		if b, found := m[""]; found {
-			return b
-		}
-	}
-
-	return nil
+	return state.instances[key], nil
 }
 
 func (c *Container) circularDependencyPath(stack []dependencyKey, repeated dependencyKey) string {

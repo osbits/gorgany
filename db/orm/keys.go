@@ -39,7 +39,7 @@ func keySchema(entity any) (*schema.Schema, error) {
 // A pointer key column is judged, and bound, by the value it points at. gorm's ValueOf
 // calls only a nil pointer zero, so &0 and &"" used to pass and reach the server as a key of
 // 0 or an empty string, and error messages printed the pointer's address instead of the key.
-func pkPredicate(s *schema.Schema, v reflect.Value) ([]dbCore.Condition, error) {
+func pkPredicate(ctx context.Context, s *schema.Schema, v reflect.Value) ([]dbCore.Condition, error) {
 	if s == nil || len(s.PrimaryFields) == 0 {
 		table := "this entity"
 		if s != nil {
@@ -51,7 +51,7 @@ func pkPredicate(s *schema.Schema, v reflect.Value) ([]dbCore.Condition, error) 
 	v = reflect.Indirect(v)
 	conditions := make([]dbCore.Condition, 0, len(s.PrimaryFields))
 	for _, field := range s.PrimaryFields {
-		value, zero := field.ValueOf(context.Background(), v)
+		value, zero := field.ValueOf(ctx, v)
 		if pointer := reflect.ValueOf(value); !zero && pointer.Kind() == reflect.Ptr {
 			if pointer.IsNil() {
 				zero = true

@@ -1,7 +1,6 @@
 package orm
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -70,7 +69,7 @@ func (o *ORM[T]) SaveRelations(entity T) error {
 						}
 					}
 					// Save related domain
-					orm := New[EntityWithMeta](o.db)
+					orm := New[EntityWithMeta](o.db).WithContext(o.context())
 					if err := orm.Save(relEntity); err != nil {
 						return err
 					}
@@ -99,7 +98,7 @@ func (o *ORM[T]) SaveRelations(entity T) error {
 									}
 								}
 							}
-							orm := New[EntityWithMeta](o.db)
+							orm := New[EntityWithMeta](o.db).WithContext(o.context())
 							if err := orm.Save(relEntity); err != nil {
 								return err
 							}
@@ -112,7 +111,7 @@ func (o *ORM[T]) SaveRelations(entity T) error {
 				relEntity, ok := relField.Interface().(EntityWithMeta)
 				if ok {
 					// Save related domain first
-					orm := New[EntityWithMeta](o.db)
+					orm := New[EntityWithMeta](o.db).WithContext(o.context())
 					if err := orm.Save(relEntity); err != nil {
 						return err
 					}
@@ -226,7 +225,7 @@ func (o *ORM[T]) SaveRelations(entity T) error {
 					OnConflict(ownerFKCol, relatedFKCol).
 					DoNothing()
 
-				queryRes := o.db.Executor().Exec(context.Background(), joinBuilder)
+				queryRes := o.db.Executor().Exec(o.context(), joinBuilder)
 				if queryRes.Error != nil {
 					return fmt.Errorf("failed to upsert join table %s: %w", joinTable, queryRes.Error)
 				}
@@ -249,7 +248,7 @@ func (o *ORM[T]) SaveRelations(entity T) error {
 			}
 			// If keptRelatedPKs is empty, no NOT IN clause is added and all rows for
 			// this owner are removed — which is the correct behaviour for a cleared slice.
-			deleteRes := o.db.Executor().Exec(context.Background(), deleteBuilder)
+			deleteRes := o.db.Executor().Exec(o.context(), deleteBuilder)
 			if deleteRes.Error != nil {
 				return fmt.Errorf("failed to clean up join table %s: %w", joinTable, deleteRes.Error)
 			}
@@ -530,7 +529,7 @@ func (o *ORM[T]) loadNestedRelation(entity T, relationParts []string) error {
 					// Check if the related domain implements EntityWithMeta
 					if entityWithMeta, ok := relatedEntity.(EntityWithMeta); ok {
 						// Create a new ORM for the related domain type
-						relatedORM := New[EntityWithMeta](o.db)
+						relatedORM := New[EntityWithMeta](o.db).WithContext(o.context())
 
 						// Load the nested relation on the related domain
 						err := relatedORM.LoadRelation(entityWithMeta, strings.Join(relationParts[1:], "."))
@@ -560,7 +559,7 @@ func (o *ORM[T]) loadNestedRelation(entity T, relationParts []string) error {
 				// Check if the related domain implements EntityWithMeta
 				if entityWithMeta, ok := relatedEntity.(EntityWithMeta); ok {
 					// Create a new ORM for the related domain type
-					relatedORM := New[EntityWithMeta](o.db)
+					relatedORM := New[EntityWithMeta](o.db).WithContext(o.context())
 
 					// Load the nested relation on the related domain
 					err := relatedORM.LoadRelation(entityWithMeta, strings.Join(relationParts[1:], "."))
@@ -789,7 +788,7 @@ func (o *ORM[T]) loadHasRelation(
 		destSlice := reflect.New(reflect.SliceOf(reflect.TypeOf(reflect.New(relatedEntityType).Interface())))
 
 		// Execute query to get all related entities
-		queryRes := o.db.Executor().Find(context.Background(), builder, destSlice.Interface())
+		queryRes := o.db.Executor().Find(o.context(), builder, destSlice.Interface())
 		if queryRes.Error != nil {
 			return queryRes.Error
 		}
@@ -848,7 +847,7 @@ func (o *ORM[T]) loadHasRelation(
 		elem := reflect.New(elemType)
 
 		// Execute query to get the related domain
-		queryRes := o.db.Executor().Find(context.Background(), builder, elem.Interface())
+		queryRes := o.db.Executor().Find(o.context(), builder, elem.Interface())
 		if queryRes.Error != nil {
 			if queryRes.Error == sql.ErrNoRows {
 				// No related domain found, leave the field as is
@@ -941,7 +940,7 @@ func (o *ORM[T]) loadBelongsToRelation(
 	elem := reflect.New(elemType)
 
 	// Execute query to get the related domain
-	queryRes := o.db.Executor().Find(context.Background(), builder, elem.Interface())
+	queryRes := o.db.Executor().Find(o.context(), builder, elem.Interface())
 	if queryRes.Error != nil {
 		if queryRes.Error == sql.ErrNoRows {
 			// No related domain found, leave the field as is
@@ -1083,7 +1082,7 @@ func (o *ORM[T]) loadManyToManyRelation(
 	destSlice := reflect.New(reflect.SliceOf(reflect.TypeOf(reflect.New(elemType).Interface())))
 
 	// Execute query to get all related entities
-	queryResult := o.db.Executor().Find(context.Background(), builder, destSlice.Interface())
+	queryResult := o.db.Executor().Find(o.context(), builder, destSlice.Interface())
 	if queryResult.Error != nil {
 		return queryResult.Error
 	}
@@ -1213,7 +1212,7 @@ func (o *ORM[T]) saveManyToManyRelatedEntity(relEntity EntityWithMeta) error {
 		}
 	}
 
-	relOrm := New[EntityWithMeta](o.db)
+	relOrm := New[EntityWithMeta](o.db).WithContext(o.context())
 	if err := relOrm.Save(relEntity); err != nil {
 		return err
 	}
@@ -1239,7 +1238,7 @@ func (o *ORM[T]) relatedEntityExists(tableName, primaryKey string, primaryKeyVal
 	if err != nil {
 		return false, fmt.Errorf("failed to render existence check for %s: %w", tableName, err)
 	}
-	count, err := o.db.Executor().CountRaw(context.Background(), asSql, args...)
+	count, err := o.db.Executor().CountRaw(o.context(), asSql, args...)
 	if err != nil {
 		return false, fmt.Errorf("failed to check existing related entity in %s: %w", tableName, err)
 	}
@@ -1421,7 +1420,7 @@ func (o *ORM[T]) batchLoadHasRelation(entityMap map[interface{}]T, primaryKeys [
 			}), extra)
 
 		var loaded []interface{}
-		queryRes := o.db.Executor().Find(context.Background(), builder, &loaded)
+		queryRes := o.db.Executor().Find(o.context(), builder, &loaded)
 		if queryRes.Error != nil {
 			return queryRes.Error
 		}
@@ -1506,7 +1505,7 @@ func (o *ORM[T]) batchLoadBelongsToRelation(entityMap map[interface{}]T, primary
 			}), extra)
 
 		var loaded []interface{}
-		queryRes := o.db.Executor().Find(context.Background(), builder, &loaded)
+		queryRes := o.db.Executor().Find(o.context(), builder, &loaded)
 		if queryRes.Error != nil {
 			return queryRes.Error
 		}
@@ -1596,7 +1595,7 @@ func (o *ORM[T]) batchLoadManyToManyRelation(entityMap map[interface{}]T, primar
 			}), extra)
 
 		var loaded []map[string]interface{}
-		queryRes := o.db.Executor().Find(context.Background(), builder, &loaded)
+		queryRes := o.db.Executor().Find(o.context(), builder, &loaded)
 		if queryRes.Error != nil {
 			return queryRes.Error
 		}

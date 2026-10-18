@@ -15,7 +15,8 @@ import (
 
 // ORM provides generic ORM operations for any domain type
 type ORM[T EntityWithMeta] struct {
-	db dbCore.ISession `container:"inject"`
+	db  dbCore.ISession `container:"inject"`
+	ctx context.Context
 }
 
 // New creates a new ORM instance for the given domain type
@@ -23,6 +24,24 @@ func New[T EntityWithMeta](db dbCore.ISession) *ORM[T] {
 	return &ORM[T]{
 		db: db,
 	}
+}
+
+// WithContext returns an ORM that uses ctx for every database operation, including
+// relation loads, cascading saves and generated-column read-back. The receiver is
+// unchanged, so a shared ORM can derive a separate handle for each request. The
+// entities and preload builders used by those requests must still be kept separate.
+// A nil context selects context.Background(), as an ORM created with New does.
+func (o *ORM[T]) WithContext(ctx context.Context) *ORM[T] {
+	clone := *o
+	clone.ctx = ctx
+	return &clone
+}
+
+func (o *ORM[T]) context() context.Context {
+	if o.ctx != nil {
+		return o.ctx
+	}
+	return context.Background()
 }
 
 // newBuilder returns a query builder speaking the dialect of this ORM's session.
@@ -139,7 +158,7 @@ func (o *ORM[T]) Find(id interface{}) (T, error) {
 	meta.LastArgs = args
 
 	// Execute the query
-	queryResult := o.db.Executor().FindRaw(context.Background(), &entity, sql, args...)
+	queryResult := o.db.Executor().FindRaw(o.context(), &entity, sql, args...)
 	if queryResult.Error != nil {
 		return entity, fmt.Errorf("failed to execute Find in ORM for %s: %w", indirectEntityType.Name(), queryResult.Error)
 	}
@@ -188,7 +207,7 @@ func (o *ORM[T]) All() ([]T, error) {
 	}
 
 	// Execute the query
-	queryResult := o.db.Executor().FindRaw(context.Background(), &entities, sql, args...)
+	queryResult := o.db.Executor().FindRaw(o.context(), &entities, sql, args...)
 	if queryResult.Error != nil {
 		return entities, fmt.Errorf("failed to execute All in ORM for %s: %w", indirectSampleType.Name(), queryResult.Error)
 	}
@@ -262,7 +281,7 @@ func (o *ORM[T]) RawQuery(query string, args ...interface{}) (T, error) {
 	meta.LastArgs = args
 
 	// Execute the query
-	queryResult := o.db.Executor().FindRaw(context.Background(), &entity, query, args...)
+	queryResult := o.db.Executor().FindRaw(o.context(), &entity, query, args...)
 	if queryResult.Error != nil {
 		return entity, fmt.Errorf("failed to execute RawQuery in ORM: %w", queryResult.Error)
 	}
@@ -298,7 +317,7 @@ func (o *ORM[T]) RawQueryAll(query string, args ...interface{}) ([]T, error) {
 	var entities []T
 
 	// Execute the query
-	queryResult := o.db.Executor().FindRaw(context.Background(), &entities, query, args...)
+	queryResult := o.db.Executor().FindRaw(o.context(), &entities, query, args...)
 	if queryResult.Error != nil {
 		return entities, fmt.Errorf("failed to execute RawQueryAll in ORM: %w", queryResult.Error)
 	}
@@ -366,7 +385,7 @@ func (o *ORM[T]) Count() (int64, error) {
 	}
 
 	// Execute the query
-	count, err := o.db.Executor().CountRaw(context.Background(), sql, args...)
+	count, err := o.db.Executor().CountRaw(o.context(), sql, args...)
 	if err != nil {
 		return 0, fmt.Errorf("failed to execute Count in ORM: %w", err)
 	}
@@ -413,7 +432,7 @@ func (o *ORM[T]) Refresh(entity T) error {
 	}
 
 	entityVal := reflect.Indirect(reflect.ValueOf(entity))
-	key, err := pkPredicate(entitySchema, entityVal)
+	key, err := pkPredicate(o.context(), entitySchema, entityVal)
 	if err != nil {
 		return fmt.Errorf("cannot refresh domain: %w", err)
 	}
@@ -424,7 +443,7 @@ func (o *ORM[T]) Refresh(entity T) error {
 	}
 
 	var refreshedEntity T
-	queryResult := o.db.Executor().FindRaw(context.Background(), &refreshedEntity, sql, args...)
+	queryResult := o.db.Executor().FindRaw(o.context(), &refreshedEntity, sql, args...)
 	if queryResult.Error != nil {
 		return fmt.Errorf("failed to execute Refresh in ORM for %s: %w", entitySchema.Name, queryResult.Error)
 	}
@@ -494,7 +513,7 @@ func (o *ORM[T]) AllByQuery(qb dbCore.IQueryBuilder) ([]T, error) {
 		return entities, fmt.Errorf("failed to render AllByQuery in ORM: %w", err)
 	}
 
-	queryResult := o.db.Executor().FindRaw(context.Background(), &entities, sql, args...)
+	queryResult := o.db.Executor().FindRaw(o.context(), &entities, sql, args...)
 	if queryResult.Error != nil {
 		return entities, fmt.Errorf("failed to execute AllByQuery in ORM: %w", queryResult.Error)
 	}
@@ -555,7 +574,7 @@ func (o *ORM[T]) FirstByQuery(qb dbCore.IQueryBuilder) (T, error) {
 		return entity, fmt.Errorf("failed to render FirstByQuery in ORM: %w", err)
 	}
 
-	queryResult := o.db.Executor().FindRaw(context.Background(), &entity, sql, args...)
+	queryResult := o.db.Executor().FindRaw(o.context(), &entity, sql, args...)
 	if queryResult.Error != nil {
 		return entity, fmt.Errorf("failed to execute FirstByQuery in ORM: %w", queryResult.Error)
 	}
@@ -632,7 +651,7 @@ func (o *ORM[T]) CountByQuery(qb dbCore.IQueryBuilder) (int64, error) {
 		return 0, fmt.Errorf("failed to render CountByQuery in ORM: %w", err)
 	}
 
-	count, err := o.db.Executor().CountRaw(context.Background(), sql, args...)
+	count, err := o.db.Executor().CountRaw(o.context(), sql, args...)
 	if err != nil {
 		return 0, fmt.Errorf("failed to execute CountByQuery in ORM: %w", err)
 	}

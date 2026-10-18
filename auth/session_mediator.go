@@ -311,6 +311,12 @@ func (m *DbSessionMediator) persistReconciling(session *DbSessionEntity) error {
 // does.
 func (m *DbSessionMediator) persist(session *DbSessionEntity) error {
 	snapshot := session.Snapshot()
+	if snapshot.Meta.IsLoaded && len(snapshot.dirty) == 0 {
+		// Another queued setter may already have persisted this caller's change.
+		// An empty column set means a full-row update to the ORM, so sending it
+		// would overwrite state changed by another replica without a version guard.
+		return nil
+	}
 	if err := m.sessionRepo.Save(snapshot); err != nil {
 		return err
 	}

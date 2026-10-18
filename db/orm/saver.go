@@ -126,7 +126,7 @@ func (o *ORM[T]) Delete(entity T) error {
 		meta.TableName = tableName
 	}
 
-	key, err := pkPredicate(entitySchema, reflect.ValueOf(entity))
+	key, err := pkPredicate(o.context(), entitySchema, reflect.ValueOf(entity))
 	if err != nil {
 		return fmt.Errorf("cannot delete domain: %w", err)
 	}
@@ -134,7 +134,7 @@ func (o *ORM[T]) Delete(entity T) error {
 	builder := whereAll(o.db.Query().Delete(tableName), key)
 
 	// Execute the query
-	queryRes := o.db.Executor().Exec(context.Background(), builder)
+	queryRes := o.db.Executor().Exec(o.context(), builder)
 	if queryRes.Error != nil {
 		return fmt.Errorf("failed to delete domain: %w", queryRes.Error)
 	}
@@ -274,7 +274,7 @@ func (o *ORM[T]) createEntity(entity T) error {
 	if o.canReturn(entity) {
 		builder = builder.Returning(returningCols...)
 
-		queryRes := o.db.Executor().Find(context.Background(), builder, &generated)
+		queryRes := o.db.Executor().Find(o.context(), builder, &generated)
 		if queryRes.Error != nil {
 			return fmt.Errorf("failed to create domain: %w", queryRes.Error)
 		}
@@ -294,7 +294,7 @@ func (o *ORM[T]) createEntity(entity T) error {
 				// read is: the entity would carry a key, or a version, that is not the row's.
 				// Any other default column is left as it was when it cannot be, as it always
 				// has been.
-				if err := sf.Set(context.Background(), destVal, val); err != nil && (sf.PrimaryKey || readback[col]) {
+				if err := sf.Set(o.context(), destVal, val); err != nil && (sf.PrimaryKey || readback[col]) {
 					return fmt.Errorf("orm: the INSERT into %s succeeded but its column %s could not be "+
 						"set on the entity; the row exists: %w", tableName, col, err)
 				}
@@ -401,7 +401,7 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 
 	// Every key column identifies the row, so none of them is written: the SET list leaves
 	// them all out and the WHERE names them all.
-	key, err := pkPredicate(entitySchema, val)
+	key, err := pkPredicate(o.context(), entitySchema, val)
 	if err != nil {
 		return fmt.Errorf("cannot update domain: %w", err)
 	}
@@ -464,9 +464,9 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 	var queryRes dbCore.QueryResult
 	if returning {
 		builder = builder.Returning(fieldColumns(readback)...)
-		queryRes = o.db.Executor().Find(context.Background(), builder, &returned)
+		queryRes = o.db.Executor().Find(o.context(), builder, &returned)
 	} else {
-		queryRes = o.db.Executor().Exec(context.Background(), builder)
+		queryRes = o.db.Executor().Exec(o.context(), builder)
 	}
 	if queryRes.Error != nil {
 		return fmt.Errorf("failed to update domain: %w", queryRes.Error)
@@ -494,7 +494,7 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 	// values from before it: from the UPDATE's RETURNING when it had one, and otherwise re-read.
 	switch {
 	case returning && queryRes.Found:
-		if err := setReadbackFields(tableName, readback, returned, val); err != nil {
+		if err := setReadbackFields(o.context(), tableName, readback, returned, val); err != nil {
 			return err
 		}
 	case !returning && len(readback) > 0:
@@ -573,7 +573,7 @@ func (o *ORM[T]) rowExists(tableName string, keyColumns []string, conditions []d
 	}
 
 	row := map[string]interface{}{}
-	queryRes := o.db.Executor().FindRaw(context.Background(), &row, sql, args...)
+	queryRes := o.db.Executor().FindRaw(o.context(), &row, sql, args...)
 	if queryRes.Error != nil {
 		return false, fmt.Errorf("orm: cannot check whether the %s row still exists: %w",
 			tableName, queryRes.Error)
@@ -659,7 +659,7 @@ func (o *ORM[T]) insertAndReadBack(
 		}
 	}
 
-	res := executor.ExecInsert(context.Background(), builder)
+	res := executor.ExecInsert(o.context(), builder)
 	if res.Error != nil {
 		return nil, fmt.Errorf("failed to create domain: %w", res.Error)
 	}
@@ -668,7 +668,7 @@ func (o *ORM[T]) insertAndReadBack(
 		generated[autoIncrementPK] = res.LastInsertID
 	}
 
-	key, keyErr := readBackKey(entitySchema, generated, entityVal, inserted)
+	key, keyErr := readBackKey(o.context(), entitySchema, generated, entityVal, inserted)
 
 	// Fetch any other generated columns in one read, keyed on the primary key we now
 	// know. Skipped entirely when the only generated columns were key columns whose values
@@ -706,7 +706,7 @@ func (o *ORM[T]) insertAndReadBack(
 	}
 
 	fetched := map[string]interface{}{}
-	queryRes := o.db.Executor().FindRaw(context.Background(), &fetched, sql, args...)
+	queryRes := o.db.Executor().FindRaw(o.context(), &fetched, sql, args...)
 	if queryRes.Error != nil {
 		return nil, fmt.Errorf("orm: the INSERT into %s succeeded but its generated columns could not "+
 			"be read back; the row exists: %w", entitySchema.Table, queryRes.Error)
@@ -733,6 +733,7 @@ func (o *ORM[T]) insertAndReadBack(
 // composite key, then wrote its row and returned an error, where the same Create through
 // RETURNING succeeded.
 func readBackKey(
+	ctx context.Context,
 	entitySchema *schema.Schema,
 	generated map[string]interface{},
 	entityVal reflect.Value,
@@ -750,7 +751,7 @@ func readBackKey(
 			if !entityVal.IsValid() {
 				return nil, fmt.Errorf("the entity's value for primary key column %q cannot be read", f.DBName)
 			}
-			held, _ := f.ValueOf(context.Background(), entityVal)
+			held, _ := f.ValueOf(ctx, entityVal)
 			if pointer := reflect.ValueOf(held); pointer.Kind() == reflect.Ptr {
 				if pointer.IsNil() {
 					return nil, fmt.Errorf("the INSERT wrote NULL for primary key column %q", f.DBName)
@@ -805,14 +806,14 @@ func fieldColumns(fields []*schema.Field) []string {
 
 // setReadbackFields sets each of fields on entityVal from the row the UPDATE of tableName
 // returned or a re-read selected. A column the row does not hold is left as it was.
-func setReadbackFields(tableName string, fields []*schema.Field, row map[string]interface{},
+func setReadbackFields(ctx context.Context, tableName string, fields []*schema.Field, row map[string]interface{},
 	entityVal reflect.Value) error {
 	for _, f := range fields {
 		value, ok := columnValue(row, f.DBName)
 		if !ok {
 			continue
 		}
-		if err := f.Set(context.Background(), entityVal, value); err != nil {
+		if err := f.Set(ctx, entityVal, value); err != nil {
 			return fmt.Errorf("orm: the UPDATE of %s succeeded but its read-back column %s could not be "+
 				"set on the entity: %w", tableName, f.DBName, err)
 		}
@@ -847,7 +848,7 @@ func (o *ORM[T]) rereadReadbackFields(tableName string, fields []*schema.Field, 
 	}
 
 	row := map[string]interface{}{}
-	queryRes := o.db.Executor().FindRaw(context.Background(), &row, sql, args...)
+	queryRes := o.db.Executor().FindRaw(o.context(), &row, sql, args...)
 	if queryRes.Error != nil {
 		return fmt.Errorf("orm: the UPDATE of %s succeeded but its read-back columns %v could not be "+
 			"read: %w", tableName, columns, queryRes.Error)
@@ -855,5 +856,5 @@ func (o *ORM[T]) rereadReadbackFields(tableName string, fields []*schema.Field, 
 	if !queryRes.Found {
 		return nil
 	}
-	return setReadbackFields(tableName, fields, row, entityVal)
+	return setReadbackFields(o.context(), tableName, fields, row, entityVal)
 }

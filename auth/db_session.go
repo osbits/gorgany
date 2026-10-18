@@ -142,9 +142,10 @@ const (
 // winner added from one it deleted itself. Replaying "set cart" onto the winner's map keeps
 // both changes; replaying a whole map would resurrect whatever the winner cleared.
 type attributeOp struct {
-	kind  attributeOpKind
-	key   string
-	value string
+	kind       attributeOpKind
+	key        string
+	value      string
+	generation uint64
 }
 
 type DbSessionEntity struct {
@@ -163,8 +164,11 @@ type DbSessionEntity struct {
 
 	// dirty and attrOps are unexported so reflection skips them: db/orm/fields.go ignores any
 	// field it cannot Interface(), which is also how mu stays out of the SET list.
-	dirty   map[string]bool
-	attrOps []attributeOp
+	// Each mutation gets a generation so a save only acknowledges the changes in
+	// its snapshot. Setters can run while that snapshot is at the database.
+	dirty           map[string]uint64
+	writeGeneration uint64
+	attrOps         []attributeOp
 
 	// pendingErr remembers a write-through that did not reach the store, so the next
 	// operation that *can* report a failure does. See PendingWriteError.
@@ -261,14 +265,16 @@ func (s *DbSessionEntity) SetUserId(id string) {
 // markDirtyLocked records that this column has to be written. The caller holds s.mu.
 func (s *DbSessionEntity) markDirtyLocked(column string) {
 	if s.dirty == nil {
-		s.dirty = map[string]bool{}
+		s.dirty = map[string]uint64{}
 	}
-	s.dirty[column] = true
+	s.writeGeneration++
+	s.dirty[column] = s.writeGeneration
 }
 
 // recordAttributeOpLocked appends a mutation to the replay log. The caller holds s.mu.
 func (s *DbSessionEntity) recordAttributeOpLocked(op attributeOp) {
 	s.markDirtyLocked(SessionColumnAttributes)
+	op.generation = s.writeGeneration
 	if op.kind == attributeOpClearAll {
 		// Everything before it is unreachable: replaying a clear-all and then the earlier
 		// sets would put back exactly what the clear-all removed.
@@ -378,12 +384,13 @@ func (s *DbSessionEntity) Snapshot() *DbSessionEntity {
 	defer s.mu.Unlock()
 
 	snapshot := &DbSessionEntity{
-		ID:           s.ID,
-		UserID:       s.UserID,
-		Expiry:       s.Expiry,
-		CreatedAt:    s.CreatedAt,
-		LastActivity: s.LastActivity,
-		Version:      s.Version,
+		ID:              s.ID,
+		UserID:          s.UserID,
+		Expiry:          s.Expiry,
+		CreatedAt:       s.CreatedAt,
+		LastActivity:    s.LastActivity,
+		Version:         s.Version,
+		writeGeneration: s.writeGeneration,
 	}
 
 	if s.Attributes != nil {
@@ -411,9 +418,11 @@ func (s *DbSessionEntity) Snapshot() *DbSessionEntity {
 	}
 
 	dirty := make(map[string]bool, len(s.dirty)+1)
+	snapshot.dirty = make(map[string]uint64, len(s.dirty))
 	guarded := false
-	for column := range s.dirty {
+	for column, generation := range s.dirty {
 		dirty[column] = true
+		snapshot.dirty[column] = generation
 		if sessionStateColumns[column] {
 			guarded = true
 		}
@@ -435,8 +444,9 @@ func (s *DbSessionEntity) Snapshot() *DbSessionEntity {
 		}
 	}
 
-	// An empty set means "every column" to the ORM, which is what a create wants and what a
-	// caller that asked for a full write through MarkAllDirty gets.
+	// An empty set means "every column" to the ORM. A create needs that; the
+	// mediator skips a loaded snapshot with no changes instead of issuing a full
+	// write of potentially stale identity and attributes.
 	if len(dirty) > 0 {
 		snapshot.Meta.DirtyColumns = dirty
 	}
@@ -453,12 +463,11 @@ func (s *DbSessionEntity) MarkAllDirty() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.dirty = map[string]bool{
-		SessionColumnUserID:       true,
-		SessionColumnExpiry:       true,
-		SessionColumnCreatedAt:    true,
-		SessionColumnLastActivity: true,
-		SessionColumnAttributes:   true,
+	for _, column := range []string{
+		SessionColumnUserID, SessionColumnExpiry, SessionColumnCreatedAt,
+		SessionColumnLastActivity, SessionColumnAttributes,
+	} {
+		s.markDirtyLocked(column)
 	}
 }
 
@@ -502,13 +511,13 @@ func (s *DbSessionEntity) AdoptPersistedState(row *DbSessionEntity) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if !s.dirty[SessionColumnUserID] {
+	if s.dirty[SessionColumnUserID] == 0 {
 		s.UserID = rowUserID
 	}
-	if !s.dirty[SessionColumnExpiry] {
+	if s.dirty[SessionColumnExpiry] == 0 {
 		s.Expiry = rowExpiry
 	}
-	if !s.dirty[SessionColumnLastActivity] {
+	if s.dirty[SessionColumnLastActivity] == 0 {
 		s.LastActivity = rowLastActivity
 	}
 	s.CreatedAt = rowCreatedAt
@@ -572,10 +581,10 @@ func (s *DbSessionEntity) attributesCopy() AttributesMap {
 // The query result is copied too: it is how a caller tells a write that matched a row
 // from one that had nowhere to land.
 //
-// It also settles the write: the columns the snapshot carried are no longer dirty, the
-// attribute replay log for them is spent, and the version the row now holds is the one the
-// snapshot wrote. Clearing only the columns that were written is deliberate — a heartbeat
-// that succeeds must not be taken as evidence that an earlier attribute write landed.
+// It also settles the mutations carried by the snapshot. A newer mutation of the
+// same column stays dirty, and only attribute operations through the snapshot's
+// generation are spent. Otherwise a queued setter loses its write intent and a
+// conflict can discard its change or restore a remotely cleared security flag.
 func (s *DbSessionEntity) AdoptPersistedMeta(snapshot *DbSessionEntity) {
 	if snapshot == nil {
 		return
@@ -597,18 +606,23 @@ func (s *DbSessionEntity) AdoptPersistedMeta(snapshot *DbSessionEntity) {
 
 	s.Version = snapshot.Version
 
-	if len(written) == 0 {
-		// A create, or a full-row write with no dirty set: everything reached the row.
-		s.dirty = nil
-		s.attrOps = nil
-		return
+	for column, generation := range snapshot.dirty {
+		if s.dirty[column] == generation {
+			delete(s.dirty, column)
+		}
 	}
-
-	for column := range written {
-		delete(s.dirty, column)
-	}
-	if written[SessionColumnAttributes] {
-		s.attrOps = nil
+	if len(written) == 0 || written[SessionColumnAttributes] {
+		pending := s.attrOps[:0]
+		for _, op := range s.attrOps {
+			if op.generation > snapshot.writeGeneration {
+				pending = append(pending, op)
+			}
+		}
+		clear(s.attrOps[len(pending):])
+		if len(pending) == 0 {
+			pending = nil
+		}
+		s.attrOps = pending
 	}
 }
 

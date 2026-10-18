@@ -9,8 +9,33 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Security
+
+- Build with Go 1.26.9 and `golang.org/x/net` 0.60.0 to address the October 2026
+  HTTP, TLS, MIME and template advisories. The framework and app template now require
+  Go 1.26; their Docker and CI pins match the patched toolchain. Rebuild deployed binaries
+  and images to receive the standard-library fixes.
+- Concurrent database session saves acknowledge only mutations included in their
+  snapshots. Queued heartbeats and attribute writes no longer erase newer write intent
+  or restore identity and attributes removed by another replica. Clean loaded sessions
+  no longer issue unguarded full-row updates.
+
+### Added
+
+- `ORM.WithContext(ctx)` returns an independent ORM handle whose reads, writes,
+  relation loads, preloads and cascades use the supplied context. Pass the HTTP request
+  context to cancel database work when the client disconnects or its deadline expires.
+  Existing callers retain background-context behavior; `IORM` is unchanged.
+
 ### Fixed
 
+- Concurrent singleton resolution waits for injection and initialization to finish,
+  with synchronized publication and cleanup of failed construction attempts. A dependency
+  cycle spanning concurrent resolutions returns an error instead of deadlocking;
+  configured field cycles within one resolution retain their existing behavior. `Init`
+  must use injected dependencies rather than resolve its own unfinished singleton.
+- Bulk request validation accepts one to ten entries, rejects empty or oversized
+  batches, and validates each entry without panicking on its struct type.
 - The dependency container no longer keeps every initialized request and transient service
   alive. Initialization tracking uses weak identities and removes collected entries while
   preserving once-per-instance initialization.

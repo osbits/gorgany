@@ -49,6 +49,9 @@ type IEmergencyContainer interface {
 
 // Initiator defines the interface for objects that require initialization
 type Initiator interface {
-	// Init performs initialization of the object
+	// Init performs initialization after field injection. Singleton callers wait
+	// until it returns. Use the injected dependencies here: calling public Resolve
+	// for this same singleton (or a graph that needs it) starts a separate
+	// resolution that cannot finish until Init returns.
 	Init()
 }

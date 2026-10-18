@@ -3,7 +3,7 @@
 # resolve on the daemon's filesystem and come up empty.
 # Its ignore file is runner.Dockerfile.dockerignore; the app image's allowlist would
 # strip the tests.
-ARG GO_VERSION=1.26.5
+ARG GO_VERSION=1.26.9
 FROM golang:${GO_VERSION}
 ENV GOTOOLCHAIN=local GOFLAGS="-mod=readonly -buildvcs=false"
 WORKDIR /src

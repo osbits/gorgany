@@ -12,6 +12,30 @@ another engine was to fork the whole 886-line builder.
 
 ---
 
+## Request cancellation in the ORM
+
+Use `WithContext` on an ORM handle when database work belongs to a request:
+
+```go
+ctx := message.Request().RawRequest().Context()
+notes := orm.New[*domain.Note](session).WithContext(ctx)
+note, err := notes.Find(id)
+```
+
+It returns a new handle, so a shared base ORM can serve concurrent requests without
+keeping a request context or changing another request's context. The chosen context
+also reaches writes, generated-value readbacks, nested relations, preloads and cascades.
+For a transaction, pass the same context to `session.Transaction(ctx, callback)`.
+Cancellation errors remain available through `errors.Is(err, context.Canceled)` or
+`errors.Is(err, context.DeadlineExceeded)`.
+
+An ORM created without `WithContext` keeps its background context for compatibility.
+Applications must pass a request context explicitly to benefit from cancellation; a
+singleton service should take `context.Context` as a method argument and derive the
+ORM handle inside that method. Return database errors before mapping an absent result
+to a not-found response. This API is available in the next framework release; the
+working app template remains pinned to its released framework dependency.
+
 ## The seam
 
 ```
