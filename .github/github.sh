@@ -11,6 +11,10 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=index-lock.sh
+source "${SCRIPT_DIR}/index-lock.sh"
+
 AUTHOR_NAME="osbits"
 AUTHOR_EMAIL="foundation@osbits.io"
 COMMITTER_NAME="osbits"
@@ -101,9 +105,10 @@ update_framework_version() {
     exit 1
   fi
   perl -0777 -pi -e "s/const[[:space:]]+FrameworkVersion[[:space:]]*=\s*\"[^\"]*\"/const FrameworkVersion = \"${v_no_v}\"/" "$file"
+  await_index_lock
   if ! git diff --quiet -- "$file"; then
-    git add "$file"
-    git commit -m "bump: FrameworkVersion ${v_no_v} (tag ${vtag})"
+    git_locked add "$file"
+    git_locked commit -m "bump: FrameworkVersion ${v_no_v} (tag ${vtag})"
   else
     echo "FrameworkVersion already set to ${v_no_v}; no commit created."
   fi
@@ -142,7 +147,7 @@ fi
 # Switch to base branch if not already on it
 if [ "${original_branch}" != "${BASE_BRANCH}" ]; then
   echo "Checking out base branch '${BASE_BRANCH}'"
-  git checkout "${BASE_BRANCH}"
+  git_locked checkout "${BASE_BRANCH}"
 fi
 
 # Create a unique temp branch name to avoid collisions
@@ -150,7 +155,7 @@ suffix=$(date +%Y%m%d%H%M%S)
 TEMP_BRANCH="${TEMP_BRANCH_BASE}-${suffix}"
 
 echo "Creating and switching to temporary branch: ${TEMP_BRANCH} (from ${BASE_BRANCH})"
-git checkout -b "${TEMP_BRANCH}" "${BASE_BRANCH}"
+git_locked checkout -b "${TEMP_BRANCH}" "${BASE_BRANCH}"
 
 # Safety backup branch (optional)
 backup_branch="backup/pre-rewrite-${suffix}"
@@ -174,12 +179,19 @@ status=$?
 set -e
 if [ $status -ne 0 ]; then
   echo "git filter-branch failed. Aborting." >&2
-  git checkout "${BASE_BRANCH}" || true
+  git_locked checkout "${BASE_BRANCH}" || true
   exit 1
 fi
 
 echo "Done rewriting commit metadata and tags. Now replacing occurrences in tracked files:"
 echo "  ${OLD_BASE} -> ${NEW_BASE}"
+
+# filter-branch's final index update can leave an empty index.lock on the
+# Docker Desktop mount. diff still exits 0, and tag and push never look at the
+# lock, so the failure shows up only on the checkout after the publish.
+if ! await_index_lock; then
+  echo "Warning: index.lock is still held after rewriting history. The publish will continue." >&2
+fi
 
 # Replace only in tracked files, avoid touching .git
 if [ -z "$(git ls-files)" ]; then
@@ -196,8 +208,8 @@ else
     | xargs -0 perl -0777 -pi -e 's/github\.com\/osbits\/gorgany\.git/github\.com\/osbits\/gorgany/g'
 
   if ! git diff --quiet; then
-    git add -A
-    git commit -m "Replace ${OLD_BASE} with ${NEW_BASE} across repository"
+    git_locked add -A
+    git_locked commit -m "Replace ${OLD_BASE} with ${NEW_BASE} across repository"
     echo "Committed replacement changes."
   else
     echo "No replacements were necessary."
@@ -217,7 +229,21 @@ echo "Force-pushing rewritten history to ${REMOTE_NAME}/develop (from ${TEMP_BRA
 git push --force-with-lease "${REMOTE_NAME}" "${TEMP_BRANCH}:develop" --tags
 
 echo "Switching back to base branch '${BASE_BRANCH}'"
-git checkout "${BASE_BRANCH}"
+if ! git_locked checkout "${BASE_BRANCH}"; then
+  lock="$(git rev-parse --absolute-git-dir)/index.lock"
+  if [ -e "$lock" ]; then
+    cat >&2 <<EOF
+The push to ${REMOTE_NAME}/develop already succeeded, including tag ${VERSION_TAG}.
+Checking out ${BASE_BRANCH} failed because ${lock} is still present.
+If that file is empty and no git process is running, remove it and run:
+  git checkout ${BASE_BRANCH}
+  git branch -D ${TEMP_BRANCH}
+EOF
+  else
+    echo "The push to ${REMOTE_NAME}/develop already succeeded, including tag ${VERSION_TAG}, but checking out ${BASE_BRANCH} failed." >&2
+  fi
+  exit 1
+fi
 
 echo "Deleting temporary branch '${TEMP_BRANCH}' locally"
 git branch -D "${TEMP_BRANCH}"

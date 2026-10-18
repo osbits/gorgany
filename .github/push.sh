@@ -6,6 +6,8 @@ set -euo pipefail
 
 IMAGE_NAME="gorgany/github-push:latest"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=index-lock.sh
+source "${SCRIPT_DIR}/index-lock.sh"
 REPO_DIR="$SCRIPT_DIR/.."
 KEY_FILE_DEFAULT="$REPO_DIR/id_osbits"
 
@@ -88,11 +90,22 @@ if git -C "$REPO_DIR" show-ref --verify --quiet "refs/heads/${ARCHIVE_BRANCH}"; 
   exit 1
 fi
 
+# branch -m does not need the index; the checkout below does. Clear a stale
+# empty index.lock first so a leftover from the container does not rename
+# develop and then fail.
+if ! (cd "$REPO_DIR" && await_index_lock); then
+  echo "Cannot update local branches: ${REPO_DIR}/.git/index.lock is still held." >&2
+  exit 1
+fi
+
 echo "Renaming local branch develop to ${ARCHIVE_BRANCH}"
 git -C "$REPO_DIR" branch -m develop "${ARCHIVE_BRANCH}"
 
 echo "Fetching fresh develop from github"
 git -C "$REPO_DIR" fetch github
-git -C "$REPO_DIR" checkout -b develop --track github/develop
+(
+  cd "$REPO_DIR"
+  git_locked checkout -b develop --track github/develop
+)
 
 echo "Done. Local develop now tracks github/develop; previous develop is ${ARCHIVE_BRANCH}."
