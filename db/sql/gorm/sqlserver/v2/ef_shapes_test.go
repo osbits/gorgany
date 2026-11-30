@@ -294,6 +294,6 @@ func TestEFManyToManyJoinIsBracketed(t *testing.T) {
 	statements := server.statements()
 	require.Len(t, statements, 1)
 	assert.Contains(t, statements[0].query,
-		" INNER JOIN [order_2024tags] ON [dbo].[2024Tags].[Code] = [order_2024tags].[ef_tag_code] ")
+		" INNER JOIN [order_2024tags] ON ([dbo].[2024Tags].[Code] = [order_2024tags].[ef_tag_code]) ")
 	assert.Equal(t, []any{int32(42)}, statements[0].args, "no name is bound as a value")
 }

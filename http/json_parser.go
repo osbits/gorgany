@@ -5,13 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"strings"
 	"sync"
 
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/osbits/gorgany/v2/db"
 	error2 "github.com/osbits/gorgany/v2/err"
 	"github.com/osbits/gorgany/v2/log"
+	"github.com/osbits/gorgany/v2/model"
 	"github.com/osbits/gorgany/v2/service/cache"
 	"github.com/osbits/gorgany/v2/util"
 	"github.com/spf13/viper"
@@ -24,26 +24,66 @@ const (
 	maxJSONDepth = 32
 )
 
-// typeCache stores reflection information for types to avoid repeated lookups
+// typeCache stores reflection information for types to avoid repeated lookups.
+//
+// It is keyed by type *and* tag name. It used to be keyed by type alone while the JSON
+// parser built its field map from `json` tags and the query and multipart parsers from
+// `scheme` tags, so a DTO bound both ways got whichever map was built first: a `json:"-"`
+// field could become bindable from a JSON body because the query parser had cached a map
+// in which it was named.
 var typeCache = struct {
 	sync.RWMutex
-	m map[reflect.Type]*typeInfo
+	m map[typeCacheKey]*typeInfo
 }{
-	m: make(map[reflect.Type]*typeInfo),
+	m: make(map[typeCacheKey]*typeInfo),
+}
+
+type typeCacheKey struct {
+	t   reflect.Type
+	tag string
 }
 
 // typeInfo stores cached reflection information for a type
 type typeInfo struct {
+	// fields maps a wire name to its struct field. Each field's Index is the full path
+	// from the outer struct, through any embedded structs, so a promoted field is bound
+	// where it lives rather than wherever FieldByName finds a field of the same Go name.
 	fields      map[string]reflect.StructField
 	bindMethods map[string]reflect.Method
+}
+
+// field returns the settable field that key binds to in v, allocating nil embedded
+// pointers on the way. ok is false when key names no bindable field, or when it lives
+// behind a nil embedded pointer that cannot be allocated (an unexported embed).
+func (info *typeInfo) field(v reflect.Value, key string) (reflect.Value, bool) {
+	structField, ok := info.fields[key]
+	if !ok {
+		return reflect.Value{}, false
+	}
+
+	for _, i := range structField.Index {
+		if v.Kind() == reflect.Ptr {
+			if v.IsNil() {
+				if !v.CanSet() {
+					return reflect.Value{}, false
+				}
+				v.Set(reflect.New(v.Type().Elem()))
+			}
+			v = v.Elem()
+		}
+		v = v.Field(i)
+	}
+
+	return v, true
 }
 
 // getTypeInfo returns cached reflection information for a type
 func getTypeInfo(t reflect.Type, fieldNameByTag string) *typeInfo {
 	indirectT := util.IndirectType(t)
+	key := typeCacheKey{t: t, tag: fieldNameByTag}
 
 	typeCache.RLock()
-	if info, ok := typeCache.m[t]; ok {
+	if info, ok := typeCache.m[key]; ok {
 		typeCache.RUnlock()
 		return info
 	}
@@ -53,7 +93,7 @@ func getTypeInfo(t reflect.Type, fieldNameByTag string) *typeInfo {
 	defer typeCache.Unlock()
 
 	// Double-check after acquiring write lock
-	if info, ok := typeCache.m[t]; ok {
+	if info, ok := typeCache.m[key]; ok {
 		return info
 	}
 
@@ -63,7 +103,7 @@ func getTypeInfo(t reflect.Type, fieldNameByTag string) *typeInfo {
 	}
 
 	if indirectT.Kind() == reflect.Struct {
-		addStructFields(indirectT, fieldNameByTag, info.fields)
+		addStructFields(indirectT, fieldNameByTag, nil, info.fields, map[reflect.Type]bool{})
 
 		for i := 0; i < t.NumMethod(); i++ {
 			method := t.Method(i)
@@ -74,14 +114,52 @@ func getTypeInfo(t reflect.Type, fieldNameByTag string) *typeInfo {
 		}
 	}
 
-	typeCache.m[t] = info
+	typeCache.m[key] = info
 	return info
 }
 
-func addStructFields(structType reflect.Type, tag string, fieldsMap map[string]reflect.StructField) {
-	embeddedFields := make([]reflect.Type, 0)
+// addStructFields collects the fields of structType that a request may bind, keyed by
+// wire name, with tag semantics matching encoding/json:
+//
+//   - `-` means the field is never bound, and an embedded struct tagged `-` contributes
+//     none of its fields. This used to be read as the literal wire name "-", so a field
+//     tagged `json:"-"` to keep it out of client input (a role, an owner id) was bound
+//     from any body carrying the key "-", and an embed tagged `-` was walked anyway;
+//   - `-,` names the field "-";
+//   - a tag with no name part (`json:",omitempty"`) falls back to the default name
+//     instead of binding the field under the empty key.
+//
+// A shallower field wins over a promoted one of the same wire name. index is the path
+// from the outermost struct to structType, and visiting stops a struct that embeds a
+// pointer to itself from recursing forever.
+func addStructFields(
+	structType reflect.Type,
+	tagName string,
+	index []int,
+	fieldsMap map[string]reflect.StructField,
+	visiting map[reflect.Type]bool,
+) {
+	if visiting[structType] {
+		return
+	}
+	visiting[structType] = true
+	defer delete(visiting, structType)
+
+	type embeddedStruct struct {
+		t     reflect.Type
+		index []int
+	}
+	embeddedFields := make([]embeddedStruct, 0)
+
 	for i := 0; i < structType.NumField(); i++ {
 		field := structType.Field(i)
+
+		tag := model.ParseStructTag(field, tagName)
+		if tag.Skip {
+			continue
+		}
+
+		fieldIndex := append(append(make([]int, 0, len(index)+1), index...), i)
 
 		if field.Anonymous {
 			embeddedType := field.Type
@@ -90,34 +168,27 @@ func addStructFields(structType reflect.Type, tag string, fieldsMap map[string]r
 			}
 
 			if embeddedType.Kind() == reflect.Struct {
-				embeddedFields = append(embeddedFields, embeddedType)
+				embeddedFields = append(embeddedFields, embeddedStruct{t: embeddedType, index: fieldIndex})
 			}
 
 			continue
 		}
 
-		// Handle regular field
-		var fieldName string
-		if tag := field.Tag.Get(tag); tag != "" {
-			splitTag := strings.Split(tag, ",")
-			if len(splitTag) > 1 {
-				fieldName = splitTag[0]
-			} else {
-				fieldName = tag
-			}
-		} else {
-			fieldName = util.CamelCase(field.Name)
+		fieldName := util.CamelCase(field.Name)
+		if tag.HasName {
+			fieldName = tag.Name
 		}
 
 		if _, ok := fieldsMap[fieldName]; ok {
 			continue
 		}
 
+		field.Index = fieldIndex
 		fieldsMap[fieldName] = field
 	}
 
-	for _, embeddedType := range embeddedFields {
-		addStructFields(embeddedType, tag, fieldsMap)
+	for _, embedded := range embeddedFields {
+		addStructFields(embedded.t, tagName, embedded.index, fieldsMap, visiting)
 	}
 }
 
@@ -231,10 +302,9 @@ func (p *JsonParser) processValue(dest any, value interface{}, key string) error
 
 		// Otherwise try to find a field with a matching JSON tag
 		if util.IndirectValue(rvDest).Kind() == reflect.Struct {
-			info := getTypeInfo(rvDest.Type(), "json")
-			if structField, ok := info.fields[key]; ok {
-				field = rvDest.FieldByName(structField.Name)
-			} else {
+			info := getTypeInfo(rvDest.Type(), model.JSONTagName)
+			var ok bool
+			if field, ok = info.field(rvDest, key); !ok {
 				return nil
 			}
 		}

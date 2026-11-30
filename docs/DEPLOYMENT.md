@@ -24,7 +24,7 @@ runs against the image this Dockerfile builds.
 ```dockerfile
 # syntax=docker/dockerfile:1
 # GO_VERSION must equal go.mod's toolchain directive; test/arch enforces it.
-ARG GO_VERSION=1.26.9
+ARG GO_VERSION=1.26.11
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION} AS build
 # GOTOOLCHAIN=local: never download a second toolchain in the middle of a build.

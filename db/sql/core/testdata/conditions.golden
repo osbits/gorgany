@@ -24,7 +24,7 @@ text: "SUM (amount) FILTER (WHERE status = ?)"
 text: "AVG (amount) FILTER (WHERE (deleted_at IS NULL AND region IN (?, ?)))"
 
 === aggregate/filter-raw
-text: "COUNT (*) FILTER (WHERE amount > 0)"
+text: "COUNT (*) FILTER (WHERE (amount > 0))"
 
 === aggregate/no-arguments
 text: "NOW ()"
@@ -248,7 +248,7 @@ sql:  ""
 args: nil
 
 === composite/every-condition-type
-sql:  "(a = ? AND NOT archived AND b IN (?, ?) AND c BETWEEN ? AND ? AND EXISTS (SELECT id FROM orders WHERE status = ? LIMIT 1) AND d LIKE ? ESCAPE '!' AND e IS NOT NULL AND t.f = ?)"
+sql:  "(a = ? AND NOT archived AND b IN (?, ?) AND c BETWEEN ? AND ? AND EXISTS (SELECT id FROM orders WHERE status = ? LIMIT 1) AND d LIKE ? ESCAPE '!' AND e IS NOT NULL AND (t.f = ?))"
 args: [int(1), int(2), int(3), int(4), int(5), string("paid"), string("x%"), int(6)]
 
 === composite/nested
@@ -280,7 +280,7 @@ sql:  "EXISTS (SELECT id FROM orders WHERE status = ? LIMIT 1)"
 args: [string("paid")]
 
 === exists/every-clause
-sql:  "EXISTS (SELECT DISTINCT ON (o.user_id) o.user_id, COUNT(*) FROM (SELECT id FROM orders WHERE status = ? LIMIT 1) AS o INNER JOIN users ON users.id = o.user_id LEFT JOIN (SELECT id FROM refunds WHERE status = ? LIMIT 1) AS r ON r.id = o.id AND r.amount > ? CROSS JOIN regions WHERE users.active = ? AND o.deleted_at IS NULL GROUP BY o.user_id HAVING COUNT(*) > ? ORDER BY o.user_id desc, COUNT(*) LIMIT 10 OFFSET 20)"
+sql:  "EXISTS (SELECT DISTINCT ON (o.user_id) o.user_id, COUNT(*) FROM (SELECT id FROM orders WHERE status = ? LIMIT 1) AS o INNER JOIN users ON users.id = o.user_id LEFT JOIN (SELECT id FROM refunds WHERE status = ? LIMIT 1) AS r ON (r.id = o.id AND r.amount > ?) CROSS JOIN regions WHERE users.active = ? AND o.deleted_at IS NULL GROUP BY o.user_id HAVING COUNT(*) > ? ORDER BY o.user_id desc, COUNT(*) LIMIT 10 OFFSET 20)"
 args: [string("paid"), string("open"), int(0), bool(true), int(2)]
 
 === exists/not
@@ -435,7 +435,7 @@ sql:  "id IN (SELECT user_id FROM orders)"
 args: nil
 
 === in/subquery-every-clause
-sql:  "users.id IN (SELECT DISTINCT ON (o.user_id) o.user_id, COUNT(*) FROM (SELECT id FROM orders WHERE status = ? LIMIT 1) AS o INNER JOIN users ON users.id = o.user_id LEFT JOIN (SELECT id FROM refunds WHERE status = ? LIMIT 1) AS r ON r.id = o.id AND r.amount > ? CROSS JOIN regions WHERE users.active = ? AND o.deleted_at IS NULL GROUP BY o.user_id HAVING COUNT(*) > ? ORDER BY o.user_id desc, COUNT(*) LIMIT 10 OFFSET 20)"
+sql:  "users.id IN (SELECT DISTINCT ON (o.user_id) o.user_id, COUNT(*) FROM (SELECT id FROM orders WHERE status = ? LIMIT 1) AS o INNER JOIN users ON users.id = o.user_id LEFT JOIN (SELECT id FROM refunds WHERE status = ? LIMIT 1) AS r ON (r.id = o.id AND r.amount > ?) CROSS JOIN regions WHERE users.active = ? AND o.deleted_at IS NULL GROUP BY o.user_id HAVING COUNT(*) > ? ORDER BY o.user_id desc, COUNT(*) LIMIT 10 OFFSET 20)"
 args: [string("paid"), string("open"), int(0), bool(true), int(2)]
 
 === in/subquery-field-and-subquery-args
@@ -557,59 +557,59 @@ text: ""
 text: "a DESC, b, lower(c) sideways"
 
 === raw/dot-column
-sql:  "users.id = ?"
+sql:  "(users.id = ?)"
 args: [int(5)]
 
 === raw/dot-column-digit-leading-table
-sql:  "2024Orders.Id = ?"
+sql:  "(2024Orders.Id = ?)"
 args: [int(1)]
 
 === raw/dot-column-equals-dot-dot
-sql:  "tags.id = post_tags.tag_id"
+sql:  "(tags.id = post_tags.tag_id)"
 args: []
 
 === raw/dot-column-extra-args-appended
-sql:  "t.id = ?"
+sql:  "(t.id = ?)"
 args: [int(1), int(2)]
 
 === raw/dot-column-fewer-values-than-placeholders
-sql:  "t.id = ? AND b = ?"
+sql:  "(t.id = ? AND b = ?)"
 args: [int(1)]
 
 === raw/dot-column-int-table-arg
-sql:  "7.id = 1"
+sql:  "(7.id = 1)"
 args: []
 
 === raw/dot-column-no-value-placeholders
-sql:  "users.id IS NOT NULL"
+sql:  "(users.id IS NOT NULL)"
 args: []
 
 === raw/dot-column-with-digits-and-underscore
-sql:  "t.user_id2 > ?"
+sql:  "(t.user_id2 > ?)"
 args: [int(1)]
 
 === raw/dot-dot
-sql:  "users.id = ?"
+sql:  "(users.id = ?)"
 args: [int(5)]
 
 === raw/dot-dot-identifier-typed-args
-sql:  "users.id = 1"
+sql:  "(users.id = 1)"
 args: []
 
 === raw/dot-quoted-column
-sql:  "t.\"Id\" = ?"
+sql:  "(t.\"Id\" = ?)"
 args: [int(1)]
 
 === raw/fast-path/args
-sql:  "a = ? AND b = ?"
+sql:  "(a = ? AND b = ?)"
 args: [int(1), string("two")]
 
 === raw/fast-path/digit-leading-verbatim
-sql:  "[dbo].[2024Orders].[Id] = ?"
+sql:  "([dbo].[2024Orders].[Id] = ?)"
 args: [int(1)]
 
 === raw/fast-path/empty-args
-sql:  "a = 1"
+sql:  "(a = 1)"
 args: []
 
 === raw/fast-path/empty-sql
@@ -617,19 +617,19 @@ sql:  ""
 args: nil
 
 === raw/fast-path/fewer-args-than-placeholders
-sql:  "a = ? AND b = ?"
+sql:  "(a = ? AND b = ?)"
 args: [int(1)]
 
 === raw/fast-path/ilike-verbatim
-sql:  "email ILIKE ?"
+sql:  "(email ILIKE ?)"
 args: [string("%@example.com")]
 
 === raw/fast-path/more-args-than-placeholders
-sql:  "a = ?"
+sql:  "(a = ?)"
 args: [int(1), int(2)]
 
 === raw/fast-path/no-args
-sql:  "a = 1"
+sql:  "(a = 1)"
 args: nil
 
 === raw/nil-receiver
@@ -637,11 +637,11 @@ sql:  ""
 args: nil
 
 === raw/several-dot-placeholders
-sql:  "x.a = y.b AND z.c = ?"
+sql:  "(x.a = y.b AND z.c = ?)"
 args: [int(1)]
 
 === raw/value-before-dot-column
-sql:  "? < events.created_at"
+sql:  "(? < events.created_at)"
 args: [int(5)]
 
 === subquery/ctes-unions-windows-returning-dropped
@@ -653,7 +653,7 @@ sql:  "EXISTS (SELECT a, b FROM t)"
 args: nil
 
 === subquery/every-clause
-sql:  "EXISTS (SELECT DISTINCT ON (o.user_id) o.user_id, COUNT(*) FROM (SELECT id FROM orders WHERE status = ? LIMIT 1) AS o INNER JOIN users ON users.id = o.user_id LEFT JOIN (SELECT id FROM refunds WHERE status = ? LIMIT 1) AS r ON r.id = o.id AND r.amount > ? CROSS JOIN regions WHERE users.active = ? AND o.deleted_at IS NULL GROUP BY o.user_id HAVING COUNT(*) > ? ORDER BY o.user_id desc, COUNT(*) LIMIT 10 OFFSET 20)"
+sql:  "EXISTS (SELECT DISTINCT ON (o.user_id) o.user_id, COUNT(*) FROM (SELECT id FROM orders WHERE status = ? LIMIT 1) AS o INNER JOIN users ON users.id = o.user_id LEFT JOIN (SELECT id FROM refunds WHERE status = ? LIMIT 1) AS r ON (r.id = o.id AND r.amount > ?) CROSS JOIN regions WHERE users.active = ? AND o.deleted_at IS NULL GROUP BY o.user_id HAVING COUNT(*) > ? ORDER BY o.user_id desc, COUNT(*) LIMIT 10 OFFSET 20)"
 args: [string("paid"), string("open"), int(0), bool(true), int(2)]
 
 === subquery/from-alias-dropped
@@ -689,11 +689,11 @@ sql:  "EXISTS (SELECT a FROM t)"
 args: nil
 
 === subquery/join-dot-placeholders
-sql:  "EXISTS (SELECT a FROM t INNER JOIN post_tags ON t.id = post_tags.tag_id)"
+sql:  "EXISTS (SELECT a FROM t INNER JOIN post_tags ON (t.id = post_tags.tag_id))"
 args: nil
 
 === subquery/join-lateral
-sql:  "EXISTS (SELECT a FROM t LATERAL JOIN (SELECT user_id FROM orders) AS l ON true)"
+sql:  "EXISTS (SELECT a FROM t LATERAL JOIN (SELECT user_id FROM orders) AS l ON (true))"
 args: nil
 
 === subquery/join-subquery
@@ -701,11 +701,11 @@ sql:  "EXISTS (SELECT a FROM t LEFT JOIN (SELECT id FROM orders WHERE status = ?
 args: [string("paid")]
 
 === subquery/join-table
-sql:  "EXISTS (SELECT a FROM t INNER JOIN u ON u.id = t.u_id)"
+sql:  "EXISTS (SELECT a FROM t INNER JOIN u ON (u.id = t.u_id))"
 args: nil
 
 === subquery/join-table-alias-dropped
-sql:  "EXISTS (SELECT a FROM t INNER JOIN users ON u.id = t.u_id)"
+sql:  "EXISTS (SELECT a FROM t INNER JOIN users ON (u.id = t.u_id))"
 args: nil
 
 === subquery/join-without-condition
@@ -809,7 +809,7 @@ sql:  "? = ?"
 args: [string("a = 1 OR 1=1"), bool(true)]
 
 === where/dot-placeholders
-sql:  "users.id = ? AND b = ?"
+sql:  "(users.id = ?) AND b = ?"
 args: [int(1), int(2)]
 
 === where/empty

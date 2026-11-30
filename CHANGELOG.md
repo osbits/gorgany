@@ -9,6 +9,48 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Security
+
+- Build with Go 1.26.11 to address GO-2026-6859, a remotely triggerable HTTP server crash
+  involving `http.MaxBytesReader`, and GO-2026-6809 (x509). The framework wraps every
+  request body in `MaxBytesReader`, so every server built with Go 1.26.9 is affected.
+  `go.mod`, the e2e image, and the app template's `go.mod`, Dockerfiles and CI image now
+  pin 1.26.11; `golang.org/x/net` moves to 0.62.0. Rebuild deployed binaries and images.
+- The JSON, query-string and multipart binders honour the `-` tag. They read `json` and
+  `scheme` tags themselves and treated `-` as the literal wire name "-", so a field tagged
+  `json:"-"` to keep it out of client input (a role, an owner id) was bound from any body
+  carrying the key `"-"`, and an embedded struct tagged `-` was bound anyway. `-,` now names
+  the field "-", and a tag with an empty name part (`json:",omitempty"`) binds under the
+  default name instead of the empty key. A promoted field is bound where it lives, not into
+  an outer field of the same Go name, and field maps are cached per tag, so a DTO bound
+  both as JSON and as a query string no longer shares one parser's field names with the
+  other.
+- The API envelope applies a DTO's `AllowedFields` to the fields promoted from a plain
+  embedded struct. They were built with an implicit `["*"]` since embedded structs began to
+  be inlined (2.0), so a public DTO that embedded its entity shipped every column of it,
+  password hash included. A promoted field is now emitted only when `AllowedFields` names
+  it, or names the embed itself (its type name), which admits all of the embed's fields. An
+  embed that implements `LimitedFieldsMarshaller` still applies its own list, as before.
+- `RawCondition` renders parenthesised, as one self-contained predicate. It rendered as
+  written, so a raw predicate containing `OR` (a `DBFilter` `raw_sql`, for example) took
+  the tenant, owner and deny filters joined with it as operands: AND binds tighter than OR,
+  so `tenant_id = ? AND owner_id = ? OR is_public = true` matched every public row of every
+  tenant. This applies in `WHERE`, `HAVING`, `JOIN … ON` and inside a `CompositeCondition`,
+  on every dialect, and a trailing line comment in a raw predicate is now a syntax error
+  instead of commenting out the conditions after it.
+
+### Upgrade notes
+
+- Rebuild with Go 1.26.11 or later. The module's minimum Go version is unchanged.
+- Generated SQL changes wherever a `RawCondition` is rendered: `ON a.id = b.a_id` becomes
+  `ON (a.id = b.a_id)` and a raw `WHERE` predicate gains parentheses. The queries mean the
+  same; tests that compare generated SQL text need updating (both golden files changed).
+- A DTO that lists only its own fields in `AllowedFields` and embeds a plain struct now
+  omits the embed's fields. Add the promoted field names, or the embed's type name to keep
+  all of them.
+- A request key `"-"` no longer reaches a field tagged `-`; a field that must be bindable
+  needs a name in its tag.
+
 ## [2.6.0] - 2026-10-18
 
 Security and reliability improvements for session persistence, singleton initialization,

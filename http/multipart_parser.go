@@ -319,10 +319,9 @@ func (p *MultipartParser) processValue(dest any, value interface{}, key string) 
 		}
 
 		if util.IndirectValue(rvDest).Kind() == reflect.Struct {
-			info := getTypeInfo(rvDest.Type(), "scheme")
-			if structField, ok := info.fields[key]; ok {
-				field = rvDest.FieldByName(structField.Name)
-			} else {
+			info := getTypeInfo(rvDest.Type(), model.SchemeTagName)
+			var ok bool
+			if field, ok = info.field(rvDest, key); !ok {
 				return nil
 			}
 		}

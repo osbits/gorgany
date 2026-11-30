@@ -525,7 +525,14 @@ func (c *IsNullCondition) contextSQL(ctx *RenderContext) (string, []any, error) 
 	return fmt.Sprintf("%s %s", fieldSQL, operator), args, nil
 }
 
-// RawCondition represents a raw SQL condition
+// RawCondition represents a raw SQL condition.
+//
+// It renders parenthesised, as one self-contained predicate. It used to render exactly as
+// written, so a raw predicate containing OR took everything joined with it as an operand:
+// a tenant or deny filter added beside `owner_id = ? OR is_public = true` became
+// `tenant_id = ? AND owner_id = ? OR is_public = true`, which AND binds tighter than OR,
+// so every public row of every tenant matched. Parenthesising also turns a trailing line
+// comment, which used to comment out the conditions after it, into a syntax error.
 type RawCondition struct {
 	SQL  string
 	Args []interface{}
@@ -577,7 +584,7 @@ func (c *RawCondition) ToSQLContext(ctx *RenderContext) (string, []any, error) {
 	// Fast path: if there is no "?." pattern, keep legacy behavior — with a copy of Args, not
 	// the receiver's own slice.
 	if !strings.Contains(sql, "?.") {
-		return sql, cloneArgs(c.Args), nil
+		return parenthesizeRaw(sql), cloneArgs(c.Args), nil
 	}
 
 	expanded, args, ok, err := expandIdentifierPlaceholders(sql, c.Args, identifier, column)
@@ -593,9 +600,19 @@ func (c *RawCondition) ToSQLContext(ctx *RenderContext) (string, []any, error) {
 				"\"?.<column>\" takes one arg for the table or alias and \"?.?\" takes two, in order "+
 				"with the args of the \"?\" value placeholders", c.SQL)
 		}
-		return sql, cloneArgs(c.Args), nil
+		return parenthesizeRaw(sql), cloneArgs(c.Args), nil
 	}
-	return expanded, args, nil
+	return parenthesizeRaw(expanded), args, nil
+}
+
+// parenthesizeRaw wraps a raw predicate so that it binds as one operand whatever it is
+// joined with (see RawCondition). Blank SQL stays as it is, so callers that skip an empty
+// condition still skip it rather than emitting "()".
+func parenthesizeRaw(sql string) string {
+	if strings.TrimSpace(sql) == "" {
+		return sql
+	}
+	return "(" + sql + ")"
 }
 
 // expandIdentifierPlaceholders replaces the "?." identifier placeholders in sql, rendering

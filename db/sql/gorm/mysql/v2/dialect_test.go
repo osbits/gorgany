@@ -97,7 +97,7 @@ func TestFormatJoinSupportedTypes(t *testing.T) {
 			Condition: &dbCore.RawCondition{SQL: "users.id = orders.user_id"},
 		})
 		require.NoErrorf(t, err, "join type %s", joinType)
-		assert.Equal(t, joinType+" JOIN orders ON users.id = orders.user_id", sql)
+		assert.Equal(t, joinType+" JOIN orders ON (users.id = orders.user_id)", sql)
 	}
 }
 
@@ -164,7 +164,7 @@ func TestFormatWhereRewritesILIKE(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "WHERE name LIKE ?", sql)
+	assert.Equal(t, "WHERE (name LIKE ?)", sql)
 	assert.Equal(t, []any{"%ann%"}, args)
 	assert.NotContains(t, sql, "ILIKE")
 }
@@ -178,7 +178,7 @@ func TestFormatWhereILIKERewriteIsWordBounded(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "WHERE notilike = 1 AND x LIKE 'a'", sql)
+	assert.Equal(t, "WHERE (notilike = 1 AND x LIKE 'a')", sql)
 }
 
 // ----------------------------------------------------------------- ORDER BY
@@ -275,7 +275,7 @@ func TestFormatHavingRewritesILIKE(t *testing.T) {
 		Condition: &dbCore.RawCondition{SQL: "MAX(name) ILIKE 'a%'"},
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "HAVING MAX(name) LIKE 'a%'", sql)
+	assert.Equal(t, "HAVING (MAX(name) LIKE 'a%')", sql)
 }
 
 // ------------------------------------------------------------ LIMIT / OFFSET
@@ -329,7 +329,7 @@ func TestCTEsAreSupportedAsIs(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t,
 		"WITH user_orders AS (SELECT user_id, COUNT(*) AS n FROM orders GROUP BY user_id) "+
-			"SELECT u.id, uo.n FROM users u INNER JOIN user_orders uo ON u.id = uo.user_id",
+			"SELECT u.id, uo.n FROM users u INNER JOIN user_orders uo ON (u.id = uo.user_id)",
 		sql)
 }
 
@@ -582,7 +582,7 @@ func TestFullSelectClauseOrder(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t,
 		"SELECT u.id, COUNT(o.id) AS orders FROM users u "+
-			"LEFT JOIN orders o ON o.user_id = u.id "+
+			"LEFT JOIN orders o ON (o.user_id = u.id) "+
 			"WHERE u.status = ? "+
 			"GROUP BY u.id "+
 			"HAVING COUNT(o.id) > ? "+

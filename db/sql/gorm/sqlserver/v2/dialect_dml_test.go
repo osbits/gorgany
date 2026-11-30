@@ -376,7 +376,7 @@ func TestUpdateWhereIsRenderedUnderTheContext(t *testing.T) {
 		Where(&dbCore.RawCondition{SQL: "Name ILIKE ?", Args: []any{"a%"}}).
 		InSubquery("CustomerId", NewBuilder().Select("Id").From("dbo.Customer").Eq("Region", "n").Build()))
 	assert.Equal(t,
-		"UPDATE [dbo].[2024Orders] SET [Status] = ? WHERE Name LIKE ? AND [CustomerId] IN "+
+		"UPDATE [dbo].[2024Orders] SET [Status] = ? WHERE (Name LIKE ?) AND [CustomerId] IN "+
 			"(SELECT [Id] FROM [dbo].[Customer] WHERE [Region] = ?)",
 		sql)
 	assert.Equal(t, []any{"x", "a%", "n"}, args)

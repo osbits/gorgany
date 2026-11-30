@@ -108,7 +108,7 @@ func TestManyToManyJoinUsesRelatedPrimaryKeyColumn(t *testing.T) {
 		require.NoError(t, New[*chunkParent](mockDS.session).LoadRelation(&chunkParent{ID: 4}, "Badges"))
 		require.Len(t, recorder.sql, 1)
 		assert.Equal(t, "SELECT chunk_badges.* FROM chunk_badges INNER JOIN chunk_parent_badges "+
-			"ON chunk_badges.code = chunk_parent_badges.chunk_badge_code WHERE chunk_parent_badges.chunk_parent_id = ?",
+			"ON (chunk_badges.code = chunk_parent_badges.chunk_badge_code) WHERE chunk_parent_badges.chunk_parent_id = ?",
 			recorder.sql[0])
 		assert.Equal(t, []any{int64(4)}, recorder.args[0])
 	})
@@ -118,7 +118,7 @@ func TestManyToManyJoinUsesRelatedPrimaryKeyColumn(t *testing.T) {
 		recorder := recordFinds(t, mockDS, nil)
 		require.NoError(t, New[*LanguageOwner](mockDS.session).LoadRelation(&LanguageOwner{ID: 2}, "Languages"))
 		require.Len(t, recorder.sql, 1)
-		assert.Contains(t, recorder.sql[0], "ON languages.code = owner_languages.language_code")
+		assert.Contains(t, recorder.sql[0], "ON (languages.code = owner_languages.language_code)")
 	})
 
 	t.Run("a key called id renders as before", func(t *testing.T) {
@@ -149,7 +149,7 @@ func TestManyToManyJoinUsesRelatedPrimaryKeyColumn(t *testing.T) {
 		require.NoError(t, o.batchLoadRelation(parents, []any{int64(1)}, "Badges", nil))
 		require.Len(t, recorder.sql, 1)
 		assert.Equal(t, "SELECT chunk_badges.*, chunk_parent_badges.chunk_parent_id as _join_fk FROM chunk_badges "+
-			"INNER JOIN chunk_parent_badges ON chunk_badges.code = chunk_parent_badges.chunk_badge_code "+
+			"INNER JOIN chunk_parent_badges ON (chunk_badges.code = chunk_parent_badges.chunk_badge_code) "+
 			"WHERE chunk_parent_badges.chunk_parent_id IN (?)", recorder.sql[0])
 	})
 }
@@ -222,7 +222,7 @@ func TestManyToManyJoinKeepsNamesThatAreNotSimple(t *testing.T) {
 				ToSQL()
 			require.NoError(t, err)
 			assert.Equal(t, before, recorder.sql[0])
-			assert.Contains(t, recorder.sql[0], " ON "+tc.table+".id = "+tc.join+"."+tc.column+" ")
+			assert.Contains(t, recorder.sql[0], " ON ("+tc.table+".id = "+tc.join+"."+tc.column+") ")
 			assert.Equal(t, beforeArgs, recorder.args[0])
 			assert.Equal(t, []any{int64(3)}, recorder.args[0], "no name is bound as a value")
 		})

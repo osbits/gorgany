@@ -9,6 +9,7 @@ import (
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/osbits/gorgany/v2/db"
 	error2 "github.com/osbits/gorgany/v2/err"
+	"github.com/osbits/gorgany/v2/model"
 	"github.com/osbits/gorgany/v2/service/cache"
 	"github.com/osbits/gorgany/v2/util"
 )
@@ -77,10 +78,9 @@ func (p *QueryParser) processValue(dest any, value interface{}, key string) erro
 		}
 
 		if util.IndirectValue(rvDest).Kind() == reflect.Struct {
-			info := getTypeInfo(rvDest.Type(), "scheme")
-			if structField, ok := info.fields[key]; ok {
-				field = rvDest.FieldByName(structField.Name)
-			} else {
+			info := getTypeInfo(rvDest.Type(), model.SchemeTagName)
+			var ok bool
+			if field, ok = info.field(rvDest, key); !ok {
 				return nil
 			}
 		}

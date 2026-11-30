@@ -64,8 +64,8 @@ func TestRawConditionPlaceholdersAreBracketed(t *testing.T) {
 		InnerJoin("dbo.UserRoles", &dbCore.RawCondition{SQL: "?.Id = ?.?", Args: []any{"dbo.Role", "dbo.UserRoles", "RoleId"}}).
 		Where(&dbCore.RawCondition{SQL: "?.Order > ?", Args: []any{"r", 1}}))
 	assert.Equal(t,
-		"SELECT [r].* FROM [dbo].[Role] AS [r] INNER JOIN [dbo].[UserRoles] ON [dbo].[Role].[Id] = [dbo].[UserRoles].[RoleId] "+
-			"WHERE [r].[Order] > ?",
+		"SELECT [r].* FROM [dbo].[Role] AS [r] INNER JOIN [dbo].[UserRoles] ON ([dbo].[Role].[Id] = [dbo].[UserRoles].[RoleId]) "+
+			"WHERE ([r].[Order] > ?)",
 		sql)
 	assert.Equal(t, []any{1}, args)
 
@@ -85,12 +85,12 @@ func TestRawConditionPlaceholdersAreBracketed(t *testing.T) {
 func TestPlaceholderColumnMayBeAnyLetters(t *testing.T) {
 	sql, args := render(t, NewBuilder().Select("Id").From("dbo.Maße m").
 		Where(&dbCore.RawCondition{SQL: "?.Größe = ? AND ?.Kosten_$ > ?", Args: []any{"m", 7, "m", 1}}))
-	assert.Equal(t, "SELECT [Id] FROM [dbo].[Maße] AS [m] WHERE [m].[Größe] = ? AND [m].[Kosten_$] > ?", sql)
+	assert.Equal(t, "SELECT [Id] FROM [dbo].[Maße] AS [m] WHERE ([m].[Größe] = ? AND [m].[Kosten_$] > ?)", sql)
 	assert.Equal(t, []any{7, 1}, args)
 
 	// Without a context the column is emitted as written, wherever the scan ends.
 	raw, rawArgs := (&dbCore.RawCondition{SQL: "?.Größe = ?", Args: []any{"m", 7}}).ToSQL()
-	assert.Equal(t, "m.Größe = ?", raw)
+	assert.Equal(t, "(m.Größe = ?)", raw)
 	assert.Equal(t, []any{7}, rawArgs)
 }
 

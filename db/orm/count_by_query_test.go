@@ -160,7 +160,7 @@ func TestCountByQueryWrapsDistinctGroupByAndUnions(t *testing.T) {
 				return qb.Select("age", "COUNT(*) AS n").GroupBy("age").
 					Having(&dbCore.RawCondition{SQL: "COUNT(*) > ?", Args: []any{1}})
 			},
-			want: "SELECT COUNT(*) FROM (SELECT age, COUNT(*) AS n FROM test_entities GROUP BY age HAVING COUNT(*) > ?) AS gorgany_count",
+			want: "SELECT COUNT(*) FROM (SELECT age, COUNT(*) AS n FROM test_entities GROUP BY age HAVING (COUNT(*) > ?)) AS gorgany_count",
 			args: []any{1},
 		},
 		{
@@ -170,7 +170,7 @@ func TestCountByQueryWrapsDistinctGroupByAndUnions(t *testing.T) {
 			build: func(qb dbCore.IQueryBuilder) dbCore.IQueryBuilder {
 				return qb.GroupBy("name").Having(&dbCore.RawCondition{SQL: "COUNT(*) > ?", Args: []any{1}})
 			},
-			want: "SELECT COUNT(*) FROM (SELECT 1 AS gorgany_one FROM test_entities GROUP BY name HAVING COUNT(*) > ?) AS gorgany_count",
+			want: "SELECT COUNT(*) FROM (SELECT 1 AS gorgany_one FROM test_entities GROUP BY name HAVING (COUNT(*) > ?)) AS gorgany_count",
 			args: []any{1},
 		},
 		{
@@ -179,7 +179,7 @@ func TestCountByQueryWrapsDistinctGroupByAndUnions(t *testing.T) {
 				return qb.Select("test_entities.*").GroupBy("name").
 					Having(&dbCore.RawCondition{SQL: "COUNT(*) > ?", Args: []any{1}})
 			},
-			want: "SELECT COUNT(*) FROM (SELECT 1 AS gorgany_one FROM test_entities GROUP BY name HAVING COUNT(*) > ?) AS gorgany_count",
+			want: "SELECT COUNT(*) FROM (SELECT 1 AS gorgany_one FROM test_entities GROUP BY name HAVING (COUNT(*) > ?)) AS gorgany_count",
 			args: []any{1},
 		},
 		{

@@ -62,7 +62,7 @@ func TestPostgresFormatJoin(t *testing.T) {
 	for _, joinType := range []string{"INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL"} {
 		sql, _, err := pgd().FormatJoin(&dbCore.JoinClause{Type: joinType, Table: "orders", Condition: on})
 		require.NoErrorf(t, err, "join type %s", joinType)
-		assert.Equal(t, joinType+" JOIN orders ON users.id = orders.user_id", sql)
+		assert.Equal(t, joinType+" JOIN orders ON (users.id = orders.user_id)", sql)
 	}
 
 	// No condition.
@@ -73,7 +73,7 @@ func TestPostgresFormatJoin(t *testing.T) {
 	// Alias.
 	sql, _, err = pgd().FormatJoin(&dbCore.JoinClause{Type: "INNER", Table: "orders", Alias: "o", Condition: on})
 	require.NoError(t, err)
-	assert.Equal(t, "INNER JOIN orders AS o ON users.id = orders.user_id", sql)
+	assert.Equal(t, "INNER JOIN orders AS o ON (users.id = orders.user_id)", sql)
 }
 
 func TestPostgresFormatJoinSubquery(t *testing.T) {
@@ -87,7 +87,7 @@ func TestPostgresFormatJoinSubquery(t *testing.T) {
 		Condition:  &dbCore.RawCondition{SQL: "true"},
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "LATERAL JOIN (SELECT user_id FROM orders) AS o ON true", sql)
+	assert.Equal(t, "LATERAL JOIN (SELECT user_id FROM orders) AS o ON (true)", sql)
 
 	// Without a condition.
 	sql, _, err = pgd().FormatJoin(&dbCore.JoinClause{
@@ -278,7 +278,7 @@ func TestPostgresFullSelectClauseOrder(t *testing.T) {
 	assert.Equal(t,
 		"WITH recent AS (SELECT user_id FROM orders) "+
 			"SELECT u.id FROM users u "+
-			"LEFT JOIN orders o ON o.user_id = u.id "+
+			"LEFT JOIN orders o ON (o.user_id = u.id) "+
 			"WHERE u.status = ? "+
 			"GROUP BY u.id "+
 			"HAVING COUNT(o.id) > ? "+

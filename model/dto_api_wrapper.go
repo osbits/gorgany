@@ -135,6 +135,20 @@ func (thiz *ApiReturnObject) buildBodyMap(reflectMap reflect.Value) (map[string]
 }
 
 func (thiz *ApiReturnObject) buildBodyElement(element reflect.Value) (any, error) {
+	return thiz.buildBodyElementWithin(element, nil)
+}
+
+// buildBodyElementWithin builds element's body. inherited is the AllowedFields list of the
+// struct that inlines element as a plain embedded struct, or nil when no outer list
+// restricts it.
+//
+// A plain embed's fields are promoted into the outer struct, so the outer struct's list is
+// the one that governs them. They used to be built with an implicit ["*"]: a DTO declaring
+// AllowedFields() []string{"ID", "Nickname"} that embedded its User entity shipped the
+// user's email, role and password hash, because the promoted fields never reached the
+// allowlist check. An embed that implements LimitedFieldsMarshaller itself still governs
+// its own fields, as it always has.
+func (thiz *ApiReturnObject) buildBodyElementWithin(element reflect.Value, inherited []string) (any, error) {
 	body := make(map[string]any)
 
 	if marshaller, ok := element.Interface().(json.Marshaler); ok {
@@ -146,12 +160,21 @@ func (thiz *ApiReturnObject) buildBodyElement(element reflect.Value) (any, error
 	}
 
 	allowedFields := []string{"*"}
+	if inherited != nil {
+		allowedFields = inherited
+	}
 	if limitedFields, ok := element.Interface().(core.LimitedFieldsMarshaller); ok {
 		allowedFields = limitedFields.AllowedFields()
 	}
 
 	if len(allowedFields) == 0 {
 		return body, nil
+	}
+
+	allows := func(goName string) bool {
+		return allowedFields[0] == "*" || util.InArrayFunc(allowedFields, func(el string) bool {
+			return strings.EqualFold(el, goName)
+		})
 	}
 
 	// The names this struct declares at its own depth, computed before anything is
@@ -226,8 +249,16 @@ func (thiz *ApiReturnObject) buildBodyElement(element reflect.Value) (any, error
 		//
 		// An embedded field with an explicit name in its json tag is NOT inlined,
 		// matching encoding/json: the tag names it, so it becomes a real key.
+		//
+		// Naming the embed itself in AllowedFields (its type name, which is its field
+		// name) admits all of its fields. Otherwise each promoted field must be named
+		// individually, by its own Go name.
 		if rtField.Anonymous && !tag.HasName {
-			if inlined, ok := thiz.inlineEmbedded(rvField); ok {
+			var embedAllowed []string
+			if !allows(rtField.Name) {
+				embedAllowed = allowedFields
+			}
+			if inlined, ok := thiz.inlineEmbedded(rvField, embedAllowed); ok {
 				nested, e := inlined()
 				if e != nil {
 					return nil, e
@@ -237,9 +268,7 @@ func (thiz *ApiReturnObject) buildBodyElement(element reflect.Value) (any, error
 			}
 		}
 
-		if !util.InArrayFunc(allowedFields, func(el string) bool {
-			return strings.EqualFold(el, rtField.Name)
-		}) && (allowedFields[0] != "*") {
+		if !allows(rtField.Name) {
 			continue
 		}
 
@@ -311,8 +340,9 @@ func mergeInlined(body map[string]any, promoted map[string]any, shallowNames map
 // inlineEmbedded returns a builder for an anonymous embedded struct's fields when
 // that struct should be inlined, matching encoding/json's rules: a struct (or a
 // non-nil pointer to one) is inlined; anything else — an embedded interface, or an
-// embedded named non-struct type — is a normal field.
-func (thiz *ApiReturnObject) inlineEmbedded(rvField reflect.Value) (func() (map[string]any, error), bool) {
+// embedded named non-struct type — is a normal field. allowed is the outer struct's
+// AllowedFields list when it restricts the promoted fields, nil when it does not.
+func (thiz *ApiReturnObject) inlineEmbedded(rvField reflect.Value, allowed []string) (func() (map[string]any, error), bool) {
 	if util.IndirectType(rvField.Type()).Kind() != reflect.Struct {
 		return nil, false
 	}
@@ -337,7 +367,7 @@ func (thiz *ApiReturnObject) inlineEmbedded(rvField reflect.Value) (func() (map[
 	}
 
 	return func() (map[string]any, error) {
-		nested, e := thiz.buildBodyElement(value)
+		nested, e := thiz.buildBodyElementWithin(value, allowed)
 		if e != nil {
 			return nil, e
 		}

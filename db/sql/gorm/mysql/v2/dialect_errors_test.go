@@ -197,12 +197,12 @@ func TestUpdateAndDeleteRewriteILIKEInWhere(t *testing.T) {
 	sql, _, err := NewBuilder().Update("users").Set("a", 1).
 		Where(&dbCore.RawCondition{SQL: "name ILIKE 'a%'"}).ToSQL()
 	require.NoError(t, err)
-	assert.Equal(t, "UPDATE users SET a = ? WHERE name LIKE 'a%'", sql)
+	assert.Equal(t, "UPDATE users SET a = ? WHERE (name LIKE 'a%')", sql)
 
 	sql, _, err = NewBuilder().Delete("users").
 		Where(&dbCore.RawCondition{SQL: "name ILIKE 'a%'"}).ToSQL()
 	require.NoError(t, err)
-	assert.Equal(t, "DELETE FROM users WHERE name LIKE 'a%'", sql)
+	assert.Equal(t, "DELETE FROM users WHERE (name LIKE 'a%')", sql)
 }
 
 func TestSelectStarAndEmptyQuery(t *testing.T) {

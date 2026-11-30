@@ -19,7 +19,7 @@ include:
   - template: Jobs/Container-Scanning.gitlab-ci.yml
 
 default:
-  image: golang:1.26.9            # the go.mod toolchain; test/arch checks it
+  image: golang:1.26.11           # the go.mod toolchain; test/arch checks it
 
 variables:
   # Per pipeline: a tag pipeline and a branch pipeline on the same commit, or a

@@ -249,20 +249,20 @@ func TestJoinHelpers(t *testing.T) {
 		{
 			name:      "InnerJoin",
 			build:     func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder { return b.InnerJoin("orders", on) },
-			want:      "INNER JOIN orders ON users.id = orders.user_id",
-			sqlserver: "INNER JOIN [orders] ON users.id = orders.user_id",
+			want:      "INNER JOIN orders ON (users.id = orders.user_id)",
+			sqlserver: "INNER JOIN [orders] ON (users.id = orders.user_id)",
 		},
 		{
 			name:      "LeftJoin",
 			build:     func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder { return b.LeftJoin("orders", on) },
-			want:      "LEFT JOIN orders ON users.id = orders.user_id",
-			sqlserver: "LEFT JOIN [orders] ON users.id = orders.user_id",
+			want:      "LEFT JOIN orders ON (users.id = orders.user_id)",
+			sqlserver: "LEFT JOIN [orders] ON (users.id = orders.user_id)",
 		},
 		{
 			name:      "RightJoin",
 			build:     func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder { return b.RightJoin("orders", on) },
-			want:      "RIGHT JOIN orders ON users.id = orders.user_id",
-			sqlserver: "RIGHT JOIN [orders] ON users.id = orders.user_id",
+			want:      "RIGHT JOIN orders ON (users.id = orders.user_id)",
+			sqlserver: "RIGHT JOIN [orders] ON (users.id = orders.user_id)",
 		},
 		{
 			name:      "CrossJoin",
@@ -310,7 +310,7 @@ func TestFullJoinDivergesByDialect(t *testing.T) {
 
 	sql, _, err := pg().Select("id").From("users").FullJoin("orders", on).ToSQL()
 	require.NoError(t, err)
-	assert.Equal(t, "SELECT id FROM users FULL JOIN orders ON users.id = orders.user_id", sql)
+	assert.Equal(t, "SELECT id FROM users FULL JOIN orders ON (users.id = orders.user_id)", sql)
 
 	sql, _, err = mysqlB().Select("id").From("users").FullJoin("orders", on).ToSQL()
 	require.Error(t, err)
@@ -319,7 +319,7 @@ func TestFullJoinDivergesByDialect(t *testing.T) {
 
 	sql, _, err = sqlserverB().Select("id").From("users").FullJoin("orders", on).ToSQL()
 	require.NoError(t, err)
-	assert.Equal(t, "SELECT [id] FROM [users] FULL JOIN [orders] ON users.id = orders.user_id", sql)
+	assert.Equal(t, "SELECT [id] FROM [users] FULL JOIN [orders] ON (users.id = orders.user_id)", sql)
 }
 
 func TestLateralJoin(t *testing.T) {
@@ -327,7 +327,7 @@ func TestLateralJoin(t *testing.T) {
 		LateralJoin(subquery(&postgres.PostgresDialect{}), "o", &dbCore.RawCondition{SQL: "true"}).
 		ToSQL()
 	require.NoError(t, err)
-	assert.Equal(t, "SELECT u.id FROM users u LATERAL JOIN (SELECT user_id FROM orders) AS o ON true", sql)
+	assert.Equal(t, "SELECT u.id FROM users u LATERAL JOIN (SELECT user_id FROM orders) AS o ON (true)", sql)
 
 	// T-SQL spells LATERAL as APPLY, which takes no ON; the trivial ON true goes with it.
 	sql, _, err = sqlserverB().Select("u.id").From("users u").
@@ -772,9 +772,9 @@ func TestJoinWithAlias(t *testing.T) {
 		dialect dbCore.SQLDialect
 		want    string
 	}{
-		"postgres":  {&postgres.PostgresDialect{}, "SELECT id FROM users INNER JOIN orders AS o ON o.user_id = users.id"},
-		"mysql":     {&mysql.MySQLDialect{}, "SELECT id FROM users INNER JOIN orders AS o ON o.user_id = users.id"},
-		"sqlserver": {&sqlserver.SQLServerDialect{}, "SELECT [id] FROM [users] INNER JOIN [orders] AS [o] ON o.user_id = users.id"},
+		"postgres":  {&postgres.PostgresDialect{}, "SELECT id FROM users INNER JOIN orders AS o ON (o.user_id = users.id)"},
+		"mysql":     {&mysql.MySQLDialect{}, "SELECT id FROM users INNER JOIN orders AS o ON (o.user_id = users.id)"},
+		"sqlserver": {&sqlserver.SQLServerDialect{}, "SELECT [id] FROM [users] INNER JOIN [orders] AS [o] ON (o.user_id = users.id)"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			sql, _, err := builder.New(tt.dialect).Select("id").From("users").

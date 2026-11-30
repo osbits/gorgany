@@ -17,11 +17,11 @@ sql:  "WITH s AS (SELECT DISTINCT ON (o.user_id) o.user_id, COUNT(*) AS n FROM o
 args: [string("paid"), int(2)]
 
 === cte/several [mysql]
-sql:  "WITH paid AS (SELECT user_id FROM orders WHERE status = ?), big AS (SELECT user_id FROM orders WHERE total > ?) SELECT paid.user_id FROM paid INNER JOIN big ON big.user_id = paid.user_id"
+sql:  "WITH paid AS (SELECT user_id FROM orders WHERE status = ?), big AS (SELECT user_id FROM orders WHERE total > ?) SELECT paid.user_id FROM paid INNER JOIN big ON (big.user_id = paid.user_id)"
 args: [string("paid"), int(1000)]
 
 === cte/several [postgres]
-sql:  "WITH paid AS (SELECT user_id FROM orders WHERE status = ?), big AS (SELECT user_id FROM orders WHERE total > ?) SELECT paid.user_id FROM paid INNER JOIN big ON big.user_id = paid.user_id"
+sql:  "WITH paid AS (SELECT user_id FROM orders WHERE status = ?), big AS (SELECT user_id FROM orders WHERE total > ?) SELECT paid.user_id FROM paid INNER JOIN big ON (big.user_id = paid.user_id)"
 args: [string("paid"), int(1000)]
 
 === cte/single [mysql]
@@ -48,11 +48,11 @@ sql:  "DELETE FROM users WHERE id = ? RETURNING id"
 args: [int(1)]
 
 === delete/where-ilike-rewritten [mysql]
-sql:  "DELETE FROM users WHERE email LIKE ?"
+sql:  "DELETE FROM users WHERE (email LIKE ?)"
 args: [string("%@example.com")]
 
 === delete/where-ilike-rewritten [postgres]
-sql:  "DELETE FROM users WHERE email ILIKE ?"
+sql:  "DELETE FROM users WHERE (email ILIKE ?)"
 args: [string("%@example.com")]
 
 === delete/where-in-subquery [mysql]
@@ -433,11 +433,11 @@ sql:  "SELECT users.id FROM users CROSS JOIN regions"
 args: nil
 
 === join/dot-placeholders [mysql]
-sql:  "SELECT users.id FROM users INNER JOIN post_tags ON users.id = post_tags.user_id"
+sql:  "SELECT users.id FROM users INNER JOIN post_tags ON (users.id = post_tags.user_id)"
 args: nil
 
 === join/dot-placeholders [postgres]
-sql:  "SELECT users.id FROM users INNER JOIN post_tags ON users.id = post_tags.user_id"
+sql:  "SELECT users.id FROM users INNER JOIN post_tags ON (users.id = post_tags.user_id)"
 args: nil
 
 === join/full [mysql]
@@ -471,11 +471,11 @@ sql:  "SELECT u.id FROM users u LATERAL JOIN (SELECT user_id FROM orders WHERE s
 args: [string("paid")]
 
 === join/lateral-trivial-on [mysql]
-sql:  "SELECT u.id, latest.total FROM users u LATERAL JOIN (SELECT o.total FROM orders o WHERE o.user_id = u.id ORDER BY `o`.`total` DESC LIMIT 1) AS latest ON true"
+sql:  "SELECT u.id, latest.total FROM users u LATERAL JOIN (SELECT o.total FROM orders o WHERE o.user_id = u.id ORDER BY `o`.`total` DESC LIMIT 1) AS latest ON (true)"
 args: nil
 
 === join/lateral-trivial-on [postgres]
-sql:  "SELECT u.id, latest.total FROM users u LATERAL JOIN (SELECT o.total FROM orders o WHERE o.user_id = u.id ORDER BY \"o\".\"total\" DESC LIMIT 1) AS latest ON true"
+sql:  "SELECT u.id, latest.total FROM users u LATERAL JOIN (SELECT o.total FROM orders o WHERE o.user_id = u.id ORDER BY \"o\".\"total\" DESC LIMIT 1) AS latest ON (true)"
 args: nil
 
 === join/left [mysql]
@@ -503,11 +503,11 @@ sql:  "SELECT users.id FROM users NATURAL JOIN profiles"
 args: nil
 
 === join/raw-condition [mysql]
-sql:  "SELECT users.id FROM users INNER JOIN orders ON orders.user_id = users.id AND orders.total > ?"
+sql:  "SELECT users.id FROM users INNER JOIN orders ON (orders.user_id = users.id AND orders.total > ?)"
 args: [int(0)]
 
 === join/raw-condition [postgres]
-sql:  "SELECT users.id FROM users INNER JOIN orders ON orders.user_id = users.id AND orders.total > ?"
+sql:  "SELECT users.id FROM users INNER JOIN orders ON (orders.user_id = users.id AND orders.total > ?)"
 args: [int(0)]
 
 === join/right [mysql]
@@ -519,11 +519,11 @@ sql:  "SELECT users.id FROM users RIGHT JOIN orders ON users.id = orders.user_id
 args: nil
 
 === join/several [mysql]
-sql:  "SELECT users.id FROM users INNER JOIN orders ON users.id = orders.user_id LEFT JOIN refunds ON refunds.order_id = orders.id AND refunds.amount > ? CROSS JOIN regions WHERE users.active = ?"
+sql:  "SELECT users.id FROM users INNER JOIN orders ON users.id = orders.user_id LEFT JOIN refunds ON (refunds.order_id = orders.id AND refunds.amount > ?) CROSS JOIN regions WHERE users.active = ?"
 args: [int(10), bool(true)]
 
 === join/several [postgres]
-sql:  "SELECT users.id FROM users INNER JOIN orders ON users.id = orders.user_id LEFT JOIN refunds ON refunds.order_id = orders.id AND refunds.amount > ? CROSS JOIN regions WHERE users.active = ?"
+sql:  "SELECT users.id FROM users INNER JOIN orders ON users.id = orders.user_id LEFT JOIN refunds ON (refunds.order_id = orders.id AND refunds.amount > ?) CROSS JOIN regions WHERE users.active = ?"
 args: [int(10), bool(true)]
 
 === join/subquery [mysql]
@@ -538,7 +538,7 @@ args: [string("paid")]
 err:  unsupported "mysql does not support DISTINCT ON; rewrite as a ROW_NUMBER() window function in a subquery filtered to rn = 1"
 
 === join/subquery-every-clause [postgres]
-sql:  "SELECT users.id FROM users LEFT JOIN (SELECT DISTINCT ON (o.user_id) o.user_id, COUNT(*) AS n FROM orders o INNER JOIN users u ON u.id = o.user_id WHERE o.status = ? GROUP BY o.user_id HAVING COUNT(*) > ? ORDER BY \"o\".\"user_id\" DESC LIMIT 5 OFFSET 10) AS s ON s.user_id = users.id"
+sql:  "SELECT users.id FROM users LEFT JOIN (SELECT DISTINCT ON (o.user_id) o.user_id, COUNT(*) AS n FROM orders o INNER JOIN users u ON u.id = o.user_id WHERE o.status = ? GROUP BY o.user_id HAVING COUNT(*) > ? ORDER BY \"o\".\"user_id\" DESC LIMIT 5 OFFSET 10) AS s ON (s.user_id = users.id)"
 args: [string("paid"), int(2)]
 
 === join/table-alias [mysql]
@@ -913,11 +913,11 @@ sql:  "UPDATE users SET name = ? WHERE id = ?"
 args: [string("Ann"), int(1)]
 
 === update/table-verbatim [mysql]
-sql:  "UPDATE [dbo].[2024Orders] SET [Status] = ? WHERE [Id] = ?"
+sql:  "UPDATE [dbo].[2024Orders] SET [Status] = ? WHERE ([Id] = ?)"
 args: [string("done"), int(1)]
 
 === update/table-verbatim [postgres]
-sql:  "UPDATE [dbo].[2024Orders] SET [Status] = ? WHERE [Id] = ?"
+sql:  "UPDATE [dbo].[2024Orders] SET [Status] = ? WHERE ([Id] = ?)"
 args: [string("done"), int(1)]
 
 === update/where-composite-empty [mysql]
@@ -937,11 +937,11 @@ sql:  "UPDATE users SET active = ? WHERE (email IS NULL OR banned = ?)"
 args: [bool(false), bool(true)]
 
 === update/where-dot-placeholders [mysql]
-sql:  "UPDATE users SET active = ? WHERE users.id = ?"
+sql:  "UPDATE users SET active = ? WHERE (users.id = ?)"
 args: [bool(false), int(7)]
 
 === update/where-dot-placeholders [postgres]
-sql:  "UPDATE users SET active = ? WHERE users.id = ?"
+sql:  "UPDATE users SET active = ? WHERE (users.id = ?)"
 args: [bool(false), int(7)]
 
 === update/where-every-helper [mysql]
@@ -1112,11 +1112,11 @@ sql:  "SELECT id FROM users WHERE age >= ?"
 args: [int(18)]
 
 === where/ilike-inside-literal-rewritten [mysql]
-sql:  "SELECT id FROM users WHERE note = 'LIKE' OR note LIKE ?"
+sql:  "SELECT id FROM users WHERE (note = 'LIKE' OR note LIKE ?)"
 args: [string("x")]
 
 === where/ilike-inside-literal-rewritten [postgres]
-sql:  "SELECT id FROM users WHERE note = 'ILIKE' OR note ILIKE ?"
+sql:  "SELECT id FROM users WHERE (note = 'ILIKE' OR note ILIKE ?)"
 args: [string("x")]
 
 === where/ilike-operator-rewritten [mysql]
@@ -1128,11 +1128,11 @@ sql:  "SELECT id FROM users WHERE name ILIKE ?"
 args: [string("a%")]
 
 === where/ilike-raw-rewritten [mysql]
-sql:  "SELECT id FROM users WHERE email LIKE ?"
+sql:  "SELECT id FROM users WHERE (email LIKE ?)"
 args: [string("%@example.com")]
 
 === where/ilike-raw-rewritten [postgres]
-sql:  "SELECT id FROM users WHERE email ilike ?"
+sql:  "SELECT id FROM users WHERE (email ilike ?)"
 args: [string("%@example.com")]
 
 === where/in [mysql]
@@ -1312,19 +1312,19 @@ sql:  "SELECT id FROM users WHERE name NOT LIKE ? ESCAPE '!'"
 args: [string("100!%")]
 
 === where/raw-dot-placeholders [mysql]
-sql:  "SELECT id FROM users WHERE users.id = ?"
+sql:  "SELECT id FROM users WHERE (users.id = ?)"
 args: [int(5)]
 
 === where/raw-dot-placeholders [postgres]
-sql:  "SELECT id FROM users WHERE users.id = ?"
+sql:  "SELECT id FROM users WHERE (users.id = ?)"
 args: [int(5)]
 
 === where/raw-fast-path [mysql]
-sql:  "SELECT id FROM users WHERE age > ? AND age < ?"
+sql:  "SELECT id FROM users WHERE (age > ? AND age < ?)"
 args: [int(18), int(65)]
 
 === where/raw-fast-path [postgres]
-sql:  "SELECT id FROM users WHERE age > ? AND age < ?"
+sql:  "SELECT id FROM users WHERE (age > ? AND age < ?)"
 args: [int(18), int(65)]
 
 === where/refuses-demoted-field [mysql]

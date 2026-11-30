@@ -199,7 +199,7 @@ func TestEFShapesInTheBuilder(t *testing.T) {
 		InnerJoin("dbo.Order x", &dbCore.RawCondition{SQL: "?.OrderId = ?.?", Args: []any{"o", "x", "Id"}}).
 		IsNull("o.DeletedAt"))
 	assert.Equal(t,
-		"SELECT [o].* FROM [dbo].[2024Orders] AS [o] INNER JOIN [dbo].[Order] AS [x] ON [o].[OrderId] = [x].[Id] "+
+		"SELECT [o].* FROM [dbo].[2024Orders] AS [o] INNER JOIN [dbo].[Order] AS [x] ON ([o].[OrderId] = [x].[Id]) "+
 			"WHERE [o].[DeletedAt] IS NULL", sql)
 	assert.Empty(t, args)
 
@@ -402,7 +402,7 @@ func TestFormatWhereQuotesConditionIdentifiers(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t,
 		"WHERE [o].[2024Total] > ? AND [Order].[DeletedAt] IS NULL AND [User] IN (?, ?) AND [Total] BETWEEN ? AND ? "+
-			"AND [Name] LIKE ? ESCAPE '!' AND [a].[Id] = [b].[Id] AND [t].[Order] = ?",
+			"AND [Name] LIKE ? ESCAPE '!' AND [a].[Id] = [b].[Id] AND ([t].[Order] = ?)",
 		sql)
 	assert.Equal(t, []any{18, "a", "b", 1, 2, "a!%", 5}, args)
 
@@ -433,7 +433,7 @@ func TestFormatWhereRewritesILIKE(t *testing.T) {
 		&dbCore.RawCondition{SQL: "notilike = 1 AND Region ILIKE ?", Args: []any{"n%"}},
 	}})
 	require.NoError(t, err)
-	assert.Equal(t, "WHERE [Name] LIKE ? AND [Name] NOT LIKE ? AND notilike = 1 AND Region LIKE ?", sql)
+	assert.Equal(t, "WHERE [Name] LIKE ? AND [Name] NOT LIKE ? AND (notilike = 1 AND Region LIKE ?)", sql)
 	assert.Equal(t, []any{"%ann%", "%bob%", "n%"}, args)
 	assert.NotContains(t, sql, "ILIKE")
 }
@@ -459,7 +459,7 @@ func TestILIKEInsideALiteralOrANameIsLeftAlone(t *testing.T) {
 		&dbCore.RawCondition{SQL: "Note = 'has ilike word' AND [is ilike] = 1"},
 	}})
 	require.NoError(t, err)
-	assert.Equal(t, "WHERE Note = 'has ilike word' AND [is ilike] = 1", sql)
+	assert.Equal(t, "WHERE (Note = 'has ilike word' AND [is ilike] = 1)", sql)
 }
 
 // TestFormatWhereRefusesNonIdentifierField: the context is Strict, so a field that is not a
@@ -644,7 +644,7 @@ func TestFormatHaving(t *testing.T) {
 
 	sql, _, err = d().FormatHaving(&dbCore.HavingClause{Condition: &dbCore.RawCondition{SQL: "MAX(Name) ILIKE 'a%'"}})
 	require.NoError(t, err)
-	assert.Equal(t, "HAVING MAX(Name) LIKE 'a%'", sql)
+	assert.Equal(t, "HAVING (MAX(Name) LIKE 'a%')", sql)
 
 	for _, having := range []*dbCore.HavingClause{nil, {}, {Condition: &dbCore.RawCondition{}}} {
 		sql, _, err = d().FormatHaving(having)

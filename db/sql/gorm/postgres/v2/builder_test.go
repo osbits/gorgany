@@ -220,7 +220,7 @@ func TestBuilder_ToSQL(t *testing.T) {
 				sql  string
 				args []interface{}
 			}{
-				sql:  "SELECT users.id, users.name, orders.id FROM users INNER JOIN orders ON users.id = orders.user_id WHERE users.status = ?",
+				sql:  "SELECT users.id, users.name, orders.id FROM users INNER JOIN orders ON (users.id = orders.user_id) WHERE users.status = ?",
 				args: []interface{}{"active"},
 			},
 		},
@@ -337,7 +337,7 @@ func TestBuilder_ToSQL(t *testing.T) {
 				sql  string
 				args []interface{}
 			}{
-				sql:  "WITH user_orders AS (SELECT user_id, COUNT(*) as order_count FROM orders GROUP BY user_id) SELECT u.id, u.name, uo.order_count FROM users u INNER JOIN user_orders uo ON u.id = uo.user_id",
+				sql:  "WITH user_orders AS (SELECT user_id, COUNT(*) as order_count FROM orders GROUP BY user_id) SELECT u.id, u.name, uo.order_count FROM users u INNER JOIN user_orders uo ON (u.id = uo.user_id)",
 				args: nil,
 			},
 		},
@@ -478,7 +478,7 @@ func TestBuilder_RawSQL(t *testing.T) {
 
 	sql, args, err := builder.ToSQL()
 	require.NoError(t, err)
-	assert.Equal(t, "SELECT id, name FROM users WHERE age > 18 AND status = 'active'", sql)
+	assert.Equal(t, "SELECT id, name FROM users WHERE (age > 18 AND status = 'active')", sql)
 	assert.Nil(t, args)
 }
 
@@ -636,7 +636,7 @@ func TestBuilder_RawWithParameters(t *testing.T) {
 
 	sql, args, err := builder.ToSQL()
 	require.NoError(t, err)
-	assert.Equal(t, "SELECT id, name FROM users WHERE age > ? AND status = ?", sql)
+	assert.Equal(t, "SELECT id, name FROM users WHERE (age > ? AND status = ?)", sql)
 	assert.Equal(t, []interface{}{18, "active"}, args)
 }
 
@@ -650,7 +650,7 @@ func TestBuilder_ComplexRawCondition(t *testing.T) {
 
 	sql, args, err := builder.ToSQL()
 	require.NoError(t, err)
-	expected := "SELECT id, name, email FROM users WHERE EXISTS (SELECT 1 FROM orders WHERE orders.user_id = users.id AND orders.status = 'active') AND (age > 18 OR (age = 18 AND parent_consent = true))"
+	expected := "SELECT id, name, email FROM users WHERE (EXISTS (SELECT 1 FROM orders WHERE orders.user_id = users.id AND orders.status = 'active') AND (age > 18 OR (age = 18 AND parent_consent = true)))"
 	assert.Equal(t, expected, sql)
 	assert.Nil(t, args)
 }
@@ -679,7 +679,7 @@ func TestBuilder_ColumnComparison(t *testing.T) {
 		})
 	sql, args, err = builder.ToSQL()
 	require.NoError(t, err)
-	assert.Equal(t, "SELECT id, name FROM users WHERE age > min_age", sql)
+	assert.Equal(t, "SELECT id, name FROM users WHERE (age > min_age)", sql)
 	assert.Nil(t, args)
 
 	// Test complex raw condition with multiple column comparisons
@@ -691,7 +691,7 @@ func TestBuilder_ColumnComparison(t *testing.T) {
 		})
 	sql, args, err = builder.ToSQL()
 	require.NoError(t, err)
-	assert.Equal(t, "SELECT id, name FROM users WHERE age > min_age AND (max_age IS NULL OR age < max_age)", sql)
+	assert.Equal(t, "SELECT id, name FROM users WHERE (age > min_age AND (max_age IS NULL OR age < max_age))", sql)
 	assert.Nil(t, args)
 }
 
@@ -715,7 +715,7 @@ func TestBuilder_RawCondition_IdentifierPlaceholders_InJoin(t *testing.T) {
 
 	sql, args, err := builder.ToSQL()
 	require.NoError(t, err)
-	expectedSQL := "SELECT " + relatedTable + ".* FROM " + relatedTable + " INNER JOIN " + joinTable + " ON " + relatedTable + ".id = " + joinTable + ".treatment_category_id WHERE " + joinTable + ".treatment_id = ?"
+	expectedSQL := "SELECT " + relatedTable + ".* FROM " + relatedTable + " INNER JOIN " + joinTable + " ON (" + relatedTable + ".id = " + joinTable + ".treatment_category_id) WHERE " + joinTable + ".treatment_id = ?"
 	assert.Equal(t, expectedSQL, sql)
 	assert.Equal(t, []interface{}{1}, args)
 }
@@ -733,7 +733,7 @@ func TestBuilder_RawCondition_MixedIdentifierAndValuePlaceholders(t *testing.T) 
 
 	sql, args, err := builder.ToSQL()
 	require.NoError(t, err)
-	expectedSQL := "SELECT id, name FROM " + table + " WHERE " + table + ".name = ?"
+	expectedSQL := "SELECT id, name FROM " + table + " WHERE (" + table + ".name = ?)"
 	assert.Equal(t, expectedSQL, sql)
 	assert.Equal(t, []interface{}{"John"}, args)
 }

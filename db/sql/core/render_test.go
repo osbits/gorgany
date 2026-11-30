@@ -311,7 +311,7 @@ func TestRawConditionToSQLIsIdempotent(t *testing.T) {
 
 	originalSQL, originalArgs := original.ToSQL()
 	cloneSQL, cloneArgs := clone.ToSQL()
-	assert.Equal(t, "tags.id = post_tags.tag_id", originalSQL)
+	assert.Equal(t, "(tags.id = post_tags.tag_id)", originalSQL)
 	assert.Equal(t, originalSQL, cloneSQL)
 	assert.Equal(t, originalArgs, cloneArgs)
 }
@@ -335,18 +335,19 @@ func TestRawConditionMalformedFallsBackToOriginalArgs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := &dbCore.RawCondition{SQL: tc.sql, Args: append([]any(nil), tc.args...)}
 
+			// The SQL as written, parenthesised as every RawCondition is.
 			sql, args := raw.ToSQL()
-			assert.Equal(t, tc.sql, sql)
+			assert.Equal(t, "("+tc.sql+")", sql)
 			assert.Equal(t, tc.args, args, "every arg as given, not what the partial expansion left")
 			assert.Equal(t, tc.args, raw.Args)
 
 			sql, args = raw.ToSQL()
-			assert.Equal(t, tc.sql, sql)
+			assert.Equal(t, "("+tc.sql+")", sql)
 			assert.Equal(t, tc.args, args)
 
 			// A context that is not Strict falls back the same way.
 			sql, args = renderOK(t, raw, bracketContext(false))
-			assert.Equal(t, tc.sql, sql)
+			assert.Equal(t, "("+tc.sql+")", sql)
 			assert.Equal(t, tc.args, args)
 
 			// A Strict one refuses: the "?." left behind would reach the server as a value
@@ -380,8 +381,8 @@ func TestRenderContextQuotesEveryIdentifierSlot(t *testing.T) {
 		{"between field", &dbCore.BetweenCondition{Field: dbCore.Identifier("2024Orders.CreatedAt"), Lower: 1, Upper: 2}, "[2024Orders].[CreatedAt] BETWEEN ? AND ?", []any{1, 2}},
 		{"like field", &dbCore.LikeCondition{Field: "Name", Pattern: "a%"}, "[Name] LIKE ?", []any{"a%"}},
 		{"is null field", &dbCore.IsNullCondition{Field: "2024Orders.DeletedAt", Not: true}, "[2024Orders].[DeletedAt] IS NOT NULL", nil},
-		{"raw dot placeholders", &dbCore.RawCondition{SQL: "?.id = ?.?", Args: []any{"2024Orders", "post_tags", "tag_id"}}, "[2024Orders].[id] = [post_tags].[tag_id]", []any{}},
-		{"raw dot placeholder, reserved literal column", &dbCore.RawCondition{SQL: "?.Order = ?", Args: []any{"t", 1}}, "[t].[Order] = ?", []any{1}},
+		{"raw dot placeholders", &dbCore.RawCondition{SQL: "?.id = ?.?", Args: []any{"2024Orders", "post_tags", "tag_id"}}, "([2024Orders].[id] = [post_tags].[tag_id])", []any{}},
+		{"raw dot placeholder, reserved literal column", &dbCore.RawCondition{SQL: "?.Order = ?", Args: []any{"t", 1}}, "([t].[Order] = ?)", []any{1}},
 		{"composite reaches nested operands", &dbCore.CompositeCondition{Operator: "OR", Conditions: []dbCore.Condition{
 			eq("Order", 1),
 			&dbCore.CompositeCondition{Operator: "AND", Conditions: []dbCore.Condition{
@@ -850,41 +851,41 @@ func TestRenderContextRawQuotesDotPlaceholders(t *testing.T) {
 
 	// The join the ORM's many-to-many loaders build.
 	sql, args := renderOK(t, &dbCore.RawCondition{SQL: "?.id = ?.?", Args: []any{"2024Orders", "post_tags", "tag_id"}}, ctx)
-	assert.Equal(t, "[2024Orders].[id] = [post_tags].[tag_id]", sql)
+	assert.Equal(t, "([2024Orders].[id] = [post_tags].[tag_id])", sql)
 	assert.Equal(t, []any{}, args)
 
 	// The literal column sits in an identifier position too, and T-SQL wants a reserved or
 	// digit-leading name delimited even after a dot.
 	sql, _ = renderOK(t, &dbCore.RawCondition{SQL: "?.Order = 1 AND ?.2024Col = 2", Args: []any{"t", "t"}}, ctx)
-	assert.Equal(t, "[t].[Order] = 1 AND [t].[2024Col] = 2", sql)
+	assert.Equal(t, "([t].[Order] = 1 AND [t].[2024Col] = 2)", sql)
 
 	// A schema-qualified name is quoted part by part; a literal column the caller delimited is
 	// left as written, and so is the empty column of "?.*".
 	sql, args = renderOK(t, &dbCore.RawCondition{SQL: `?."Id" = ?`, Args: []any{"dbo.2024Orders", 1}}, ctx)
-	assert.Equal(t, `[dbo].[2024Orders]."Id" = ?`, sql)
+	assert.Equal(t, `([dbo].[2024Orders]."Id" = ?)`, sql)
 	assert.Equal(t, []any{1}, args)
 	sql, _ = renderOK(t, &dbCore.RawCondition{SQL: "EXISTS (SELECT ?.* FROM x)", Args: []any{"x"}}, ctx)
-	assert.Equal(t, "EXISTS (SELECT [x].* FROM x)", sql)
+	assert.Equal(t, "(EXISTS (SELECT [x].* FROM x))", sql)
 
 	// A core.Raw arg is the caller vouching for the text, as everywhere else.
 	sql, _ = renderOK(t, &dbCore.RawCondition{SQL: "?.id = 1", Args: []any{dbCore.Raw("[dbo].[2024Orders]")}}, ctx)
-	assert.Equal(t, "[dbo].[2024Orders].[id] = 1", sql)
+	assert.Equal(t, "([dbo].[2024Orders].[id] = 1)", sql)
 
 	// Raw runs before the expansion, on the text as written, on the fast path too.
 	rewritten = nil
 	sql, args = renderOK(t, &dbCore.RawCondition{SQL: "?.Email ilike ?", Args: []any{"users", "%@example.com"}}, ctx)
-	assert.Equal(t, "[users].[Email] LIKE ?", sql)
+	assert.Equal(t, "([users].[Email] LIKE ?)", sql)
 	assert.Equal(t, []any{"%@example.com"}, args)
 	sql, _ = renderOK(t, &dbCore.RawCondition{SQL: "Email ILIKE ?", Args: []any{"%@example.com"}}, ctx)
-	assert.Equal(t, "Email LIKE ?", sql)
+	assert.Equal(t, "(Email LIKE ?)", sql)
 	assert.Equal(t, []string{"?.Email ilike ?", "Email ILIKE ?"}, rewritten)
 
 	// Not Strict: a name that is not an identifier is still quoted, and cannot close its
 	// brackets; a literal column that is not one is left as the caller wrote it.
 	sql, _ = renderOK(t, &dbCore.RawCondition{SQL: "?.id = 1", Args: []any{"odd]name"}}, bracketContext(false))
-	assert.Equal(t, "[odd]]name].[id] = 1", sql)
+	assert.Equal(t, "([odd]]name].[id] = 1)", sql)
 	sql, _ = renderOK(t, &dbCore.RawCondition{SQL: "?.1 = 1", Args: []any{"t"}}, bracketContext(false))
-	assert.Equal(t, "[t].1 = 1", sql)
+	assert.Equal(t, "([t].1 = 1)", sql)
 
 	// Strict: both are refused.
 	_, _, err := dbCore.RenderCondition(&dbCore.RawCondition{SQL: "?.id = 1", Args: []any{"odd]name"}}, bracketContext(true))
@@ -896,7 +897,7 @@ func TestRenderContextRawQuotesDotPlaceholders(t *testing.T) {
 
 	// Without a context nothing is quoted, as at v2.4.3.
 	sql, _ = (&dbCore.RawCondition{SQL: "?.id = ?.?", Args: []any{"2024Orders", "post_tags", "tag_id"}}).ToSQL()
-	assert.Equal(t, "2024Orders.id = post_tags.tag_id", sql)
+	assert.Equal(t, "(2024Orders.id = post_tags.tag_id)", sql)
 }
 
 // TestRenderContextLikeEscapeValidation: under any context an ESCAPE has to be something that

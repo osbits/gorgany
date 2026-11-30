@@ -92,7 +92,7 @@ func TestConditionsRenderExpectedSQL(t *testing.T) {
 		{
 			name:     "Raw",
 			cond:     &dbCore.RawCondition{SQL: "a = 1"},
-			wantSQL:  "a = 1",
+			wantSQL:  "(a = 1)",
 			wantArgs: nil,
 		},
 	}
@@ -239,19 +239,19 @@ func TestRawConditionIdentifierPlaceholders(t *testing.T) {
 	// "?.<column>" consumes one arg as the table or alias.
 	one := &dbCore.RawCondition{SQL: "?.id = ?", Args: []interface{}{"users", 5}}
 	sql, args := one.ToSQL()
-	assert.Equal(t, "users.id = ?", sql)
+	assert.Equal(t, "(users.id = ?)", sql)
 	assert.Equal(t, []interface{}{5}, args)
 
 	// "?.?" consumes two, for a dynamic column as well.
 	two := &dbCore.RawCondition{SQL: "?.? = ?", Args: []interface{}{"users", "id", 5}}
 	sql, args = two.ToSQL()
-	assert.Equal(t, "users.id = ?", sql)
+	assert.Equal(t, "(users.id = ?)", sql)
 	assert.Equal(t, []interface{}{5}, args)
 
-	// Raw SQL with no "?." sequence takes the fast path and is passed through, which is
-	// what keeps every pre-existing raw condition rendering exactly as before.
+	// Raw SQL with no "?." sequence takes the fast path and is passed through as written,
+	// parenthesised like every RawCondition.
 	plain := &dbCore.RawCondition{SQL: "a = ? AND b = ?", Args: []interface{}{1, 2}}
 	sql, args = plain.ToSQL()
-	assert.Equal(t, "a = ? AND b = ?", sql)
+	assert.Equal(t, "(a = ? AND b = ?)", sql)
 	assert.Equal(t, []interface{}{1, 2}, args)
 }
