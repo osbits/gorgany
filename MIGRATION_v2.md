@@ -1,8 +1,9 @@
 # Migrating an app to gorgany v2
 
-> **Already on v2?** Read [§50: Upgrading to v2.6.0](#50-upgrading-to-v260)
-> for the new build requirements, ORM cancellation examples and `Init()` changes.
-> These changes are new in v2.6.0.
+> **Already on v2?** Read [§51: Upgrading to v2.6.1](#51-upgrading-to-v261) for the
+> security release's toolchain and behaviour changes, and
+> [§50: Upgrading to v2.6.0](#50-upgrading-to-v260) if you are coming from an earlier
+> v2 release, for its build requirements, ORM cancellation examples and `Init()` changes.
 >
 > **Sections 1–49 cover v1.5.1 → v2.2.0.** A second security audit of the v2.0.0 remediation found
 > thirteen further release blockers; closing them added §35–§49, several of which are
@@ -4060,7 +4061,7 @@ Only if you import chi directly. Most apps reach for `message.Request().PathPara
 
 For the historical v2.2.0 migration, `go.mod` moved to `toolchain go1.26.5` with a
 `go 1.24.0` consumer floor. Those versions are superseded by the
-[current upgrade requirements in §50](#50-upgrading-to-v260).
+[current upgrade requirements in §51](#51-upgrading-to-v261).
 
 ### Mechanical or judgement?
 
@@ -4254,6 +4255,121 @@ Also boot the app to exercise its actual singleton registrations and `Init()` me
 For services adopting cancellation, test a canceled or timed-out request against the
 database and verify the cancellation error is preserved. For bulk clients, check an empty
 batch, a valid batch and a batch over ten entries against the API validation response.
+
+---
+
+## 51. Upgrading to v2.6.1
+
+v2.6.1 is a security release. It adds and removes no API and needs no database/schema
+migration; coming from a release before v2.6.0, read §50 as well. Three of its fixes
+change what an application does without any compile error, so check each one below
+before deploying.
+
+### Build and deployment requirements
+
+The module now declares `toolchain go1.26.11`. Go 1.26.11 fixes GO-2026-6859, an HTTP
+server crash a remote client can trigger through `http.MaxBytesReader`, and the framework
+wraps every request body in one, so **every server built with an earlier Go 1.26 is
+affected until it is rebuilt**. The `go 1.26.0` floor is unchanged. The dependency update
+includes `golang.org/x/net` v0.62.0.
+
+```bash
+go get github.com/osbits/gorgany/v2@v2.6.1
+go get toolchain@go1.26.11 golang.org/x/net@v0.62.0
+go mod tidy
+go version
+```
+
+Update CI and Docker build images to `golang:1.26.11` (the app template's `GO_VERSION`
+build argument and CI image), commit `go.mod` and `go.sum`, then rebuild and redeploy the
+server, CLI and worker binaries/images. Updating module files alone does not patch a
+running binary.
+
+### `AllowedFields` now covers fields of embedded structs (behaviour, security)
+
+The API envelope inlines an anonymous embedded struct's fields the way `encoding/json`
+does, but it built those promoted fields as if the outer DTO allowed everything. A public
+DTO that embedded its entity sent every column of it:
+
+```go
+type PublicUserDto struct {
+    User            // ID, Email, PasswordHash, Role, ...
+    Nickname string `json:"nickname"`
+}
+
+func (PublicUserDto) AllowedProtectedFields() []string { return nil }
+func (PublicUserDto) AllowedFields() []string          { return []string{"ID", "Nickname"} }
+```
+
+Before v2.6.1 this sent `id`, `email`, `password_hash`, `role` and `nickname`. Now it
+sends `id` and `nickname`. A promoted field is emitted when `AllowedFields` names it by its
+Go name, or when `AllowedFields` names the embedded type itself (`"User"`), which admits
+all of that embed's fields. An embedded type that implements `LimitedFieldsMarshaller`
+still applies its own list, as before. A DTO without `AllowedFields`, or with `"*"`, is
+unchanged.
+
+**How to detect whether you are affected.** Find DTOs that declare `AllowedFields` and
+embed a struct, then compare their responses before and after the upgrade:
+
+```bash
+rg -n 'func \(.*\) AllowedFields\(\)' --glob '*.go' .
+```
+
+A field that disappears was being sent although the list excluded it. If a client needs
+it, add its Go name, or the embed's type name, to `AllowedFields` deliberately.
+
+### A field tagged `-` can no longer be set from a request (behaviour, security)
+
+The JSON, query-string and multipart binders read `json` and `scheme` tags themselves, and
+treated `-` as the wire name "-". A field tagged `json:"-"` or `scheme:"-"` to keep it out
+of client input, such as a role or an owner id, was set from any request carrying the key
+`"-"`, and an embedded struct tagged `-` was bound anyway. Both are now skipped, as
+`encoding/json` skips them. Also:
+
+- `json:"-,"` binds the field under the literal key `"-"`, as in `encoding/json`;
+- a tag with an empty name part, such as `json:",omitempty"`, binds under the default name
+  instead of the empty key;
+- a promoted field is bound in the embedded struct that declares it, never into an outer
+  field that happens to have the same Go name.
+
+**How to detect whether you are affected.** Only a client that sent the key `"-"`, or the
+empty key, on purpose sees a difference. A field that must be bindable needs a name in
+its tag.
+
+### `RawCondition` renders in parentheses (behaviour, security)
+
+A `RawCondition` now renders as `( … )`, one self-contained predicate, in `WHERE`,
+`HAVING`, `JOIN … ON` and inside a `CompositeCondition`, on every dialect. It used to be
+emitted exactly as written, so a raw predicate containing `OR`, such as a `DBFilter`
+`raw_sql`, absorbed the filters joined with it:
+
+```sql
+-- before: AND binds tighter than OR, so every public row of every tenant matched
+WHERE tenant_id = ? AND owner_id = ? OR is_public = true
+-- after
+WHERE tenant_id = ? AND (owner_id = ? OR is_public = true)
+```
+
+Queries mean what they meant before wherever the raw predicate had no top-level `OR`; only
+their text changes (`ON a.id = b.a_id` becomes `ON (a.id = b.a_id)`). A trailing `--`
+comment in a raw predicate is now a syntax error instead of commenting out the conditions
+after it.
+
+**How to detect whether you are affected.** Tests that compare generated SQL text fail
+where a `RawCondition` is rendered; update the expected strings. Review any `raw_sql`
+filter or `RawCondition` containing `OR`: its rows were too broad before this release.
+
+### Upgrade checks
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+```
+
+Then send a request with the key `"-"` to a route whose DTO has a field tagged `-`, and
+confirm the field is unchanged; and fetch a DTO route whose type embeds a struct and
+declares `AllowedFields`, and confirm only the listed fields come back.
 
 ---
 

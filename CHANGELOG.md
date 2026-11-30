@@ -9,6 +9,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.6.1] - 2026-12-01
+
+Security release: a patched Go toolchain, and three fixes. Request binding let a client set
+fields tagged `-`, the API envelope sent fields `AllowedFields` excluded, and a raw SQL
+condition containing `OR` could escape the tenant filters beside it. No API is added or
+removed and no database migration is needed, but responses can lose fields that were
+leaking and generated SQL gains parentheses. See the
+[2.6.1 migration guide](MIGRATION_v2.md#51-upgrading-to-v261).
+
 ### Security
 
 - Build with Go 1.26.11 to address GO-2026-6859, a remotely triggerable HTTP server crash
