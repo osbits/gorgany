@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Build and run a Docker container that pushes to GitHub using the id_osbits key
-# Canonical entrypoint: use this script instead of running github-push.sh directly on host.
+# Build and run a Docker container that publishes a release to GitHub using the id_osbits key.
+# Canonical entrypoint: `./.github/push.sh vX.Y.Z`; do not run github.sh directly on the host.
+# It rewrites local history, force-pushes github/develop with all local tags, and renames the
+# local develop afterwards. Read docs/RELEASING.md (pre-flight checks) before running it.
 
 set -euo pipefail
 

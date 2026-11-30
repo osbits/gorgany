@@ -1,89 +1,98 @@
 # gorgany
 
+Gorgany is an opinionated Go framework for HTTP servers and CLI applications. It brings
+dependency injection, authentication and authorisation, an ORM and query builder over
+several SQL engines, validation, events, background jobs, mail, i18n and server-side views.
+Applications are composed from providers in one composition root.
 
-
-## Getting started
-
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
-
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
-
-## Add your files
-
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/ee/gitlab-basics/add-file.html#add-a-file-using-the-command-line) or push an existing Git repository with the following command:
-
-```
-cd existing_repo
-git remote add origin https://github.com/osbits/gorgany
-git branch -M main
-git push -uf origin main
+```bash
+go get github.com/osbits/gorgany/v2@latest
 ```
 
-## Integrate with your tools
+The module is `github.com/osbits/gorgany/v2` and needs Go 1.26 or later. Build deployed
+binaries with the patched toolchain named in [`go.mod`](go.mod). Releases follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html), and
+[`CHANGELOG.md`](CHANGELOG.md) records every change.
 
-- [ ] [Set up project integrations](https://github.com/osbits/gorgany/-/settings/integrations)
+## Starting an application
 
-## Collaborate with your team
+Start from [`docs/app-template/`](docs/app-template/). It is a working application in the
+recommended layout, and its unit, integration and e2e tiers pass. The layout:
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Automatically merge when pipeline succeeds](https://docs.gitlab.com/ee/user/project/merge_requests/merge_when_pipeline_succeeds.html)
+- `cmd/app` (the server) and `cmd/cli` (the console);
+- one composition root in `pkg/provider`;
+- migrations and seeders registered in one place;
+- a Dockerfile, a Makefile and a pipeline.
 
-## Test and Deploy
+[`docs/PROJECT_STRUCTURE.md`](docs/PROJECT_STRUCTURE.md) explains the layout and walks
+through "Starting a new service from the template" step by step.
+[`docs/APP_TESTING.md`](docs/APP_TESTING.md), [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md)
+and [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) cover testing, the API contract and shipping
+such a service.
 
-Use the built-in continuous integration in GitLab.
+Coming from gorgany v1.5.1? Follow [`MIGRATION_v2.md`](MIGRATION_v2.md), or hand
+[`MIGRATE_TO_V2_PROMPT.md`](MIGRATE_TO_V2_PROMPT.md) to a coding agent working in your
+application's repository. Already on v2? Each release that needs action from applications
+has an "Upgrading to vX.Y.Z" section at the end of the migration guide.
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/index.html)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing(SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+## What is in the box
 
-***
+| Area | What you get | Where |
+|------|--------------|-------|
+| Application lifecycle | Server and console modes, a dev and a prod run mode, `.env` and Viper configuration, providers with `Register` and `Boot` phases | `app/`, `config/`, `provider/` |
+| Dependency injection | A container with singleton and transient scopes and struct-tag injection (`container:"inject"`) | `service/` |
+| HTTP | A router on chi, a middleware pipeline with include and exclude patterns, request binding from JSON, query strings and multipart forms, and an API envelope with field allowlists | `http/`, `decoder/`, `model/` |
+| Authentication | JWT (HS256) and session strategies, sessions in memory or in the database, and CSRF and same-origin protection | `auth/`, `http/middleware/` |
+| Authorisation | Role-based and field-level access control, with access rules applied to queries | `model/access_control.go` |
+| Data | An ORM over GORM, an engine-agnostic query builder that leaves all SQL to the dialects, migrations, seeders, and `VerifyModel` for tables owned by another application | `db/` |
+| SQL engines | PostgreSQL and MySQL built in. SQL Server and Azure SQL are opt-in, with optional Microsoft Entra ID sign-in | `db/sql/driver/` |
+| Validation | go-playground/validator with the framework's own rules, and error messages localised from a catalog | `validator/` |
+| Everything else | An event bus, a job scheduler, mail, i18n, Amber and Go-template views, rate limiting, and serving a single-page app | `event/`, `job/`, `mail/`, `i18n/`, `view/` |
+| Testing support | A database harness for Postgres, MySQL and SQL Server with several isolation strategies | `testsupport/` |
 
-# Editing this README
+SQL Server and the Azure SDK stay out of your binary unless you import their driver
+packages. A test (`db/sql/driver/builtin/split_test.go`) keeps it that way.
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thank you to [makeareadme.com](https://www.makeareadme.com/) for this template.
+## Documentation
 
-## Suggestions for a good README
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+[`docs/README.md`](docs/README.md) is the index. The feature guides:
 
-## Name
-Choose a self-explaining name for your project.
+- [Dialects](docs/DIALECTS.md): what each engine refuses or translates.
+- [SQL Server](docs/SQLSERVER.md).
+- [Testing](docs/TESTING.md): the `testsupport` database harness.
+- [Validation](docs/VALIDATION.md).
+- [CSRF](docs/CSRF.md).
+- [Rate limiting](docs/RATE_LIMITING.md).
+- [Serving a single-page app](docs/SPA.md).
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+## Working on the framework
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+```bash
+go build ./... && go vet ./... && go test ./...
+```
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+- **Golden files.** [`db/sql/core/testdata/`](db/sql/core/testdata/) and
+  [`db/sql/builder/testdata/`](db/sql/builder/testdata/) pin the SQL that Postgres and MySQL
+  render. `go test ./db/sql/core -run Golden -update` rewrites one. A changed golden is
+  changed SQL, so it needs a CHANGELOG entry.
+- **Live tests.** These run against real engines, under the `livedb` build tag:
+  `go test -tags=livedb ./e2e/tests ./testsupport`. `E2E_REQUIRE_LIVE=1` and
+  `E2E_REQUIRE_SQLSERVER=1` make a missing engine fail the run instead of being skipped.
+- **The e2e harness.** `sh e2e/run.sh` runs the whole stack in Docker: the fixture
+  application and the live engines. Add `E2E_REQUIRE_SQLSERVER=1` to include SQL Server.
+  [`docs/TESTING.md`](docs/TESTING.md) has the details.
+- **CI.** It runs the build, vet, the unit and race tests, the live suites on all three
+  engines, the e2e harness and `govulncheck` (`.github/workflows/`).
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+[`AGENTS.md`](AGENTS.md) (and its copy [`CLAUDE.md`](CLAUDE.md)) describes the architecture,
+the conventions and the test layout for anyone, human or agent, changing the code.
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+## Releasing
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+Maintainers cut releases as described in [`docs/RELEASING.md`](docs/RELEASING.md): choosing
+the version, the checks, the release commit, and publishing with `./.github/push.sh vX.Y.Z`,
+which tags the release and pushes it to GitHub. Coding agents follow the `release` skill in
+[`.claude/skills/release/`](.claude/skills/release/SKILL.md).
 
 ## License
 
@@ -92,6 +101,3 @@ Gorgany is open-source software owned by **osbits** / Gorgany contributors.
 Licensed under the **Apache License, Version 2.0**. See [`LICENSE`](LICENSE).
 
 SPDX: `Apache-2.0`
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.

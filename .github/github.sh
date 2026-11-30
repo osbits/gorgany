@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# GitHub push helper.
-# Two modes:
-#  1) Version mode: `./.github/push.sh v1.2.3`
-#     - Validate version, update `constants.go` FrameworkVersion to 1.2.3,
-#       commit the bump if changed, create annotated tag v1.2.3, push current
-#       branch to `github`, then push only that tag.
-#  2) Rewrite mode (default when no args):
-#     - Rewrite commit author/committer to osbits, replace old host strings,
-#       push rewritten history to github/develop with tags. WARNING: rewrites history.
+# GitHub release helper. Run it through the host wrapper: `./.github/push.sh vX.Y.Z`.
+# The procedure, pre-flight checks and recovery steps are in docs/RELEASING.md.
+#
+# With a version (the only supported use), in order:
+#   - set constants.go FrameworkVersion to X.Y.Z, committing only if it changed;
+#   - rewrite author/committer to osbits on EVERY local ref (filter-branch -- --all);
+#   - replace the private upstream's module path (OLD_BASE) in tracked files, committing
+#     if anything changed;
+#   - create the annotated tag vX.Y.Z on the result;
+#   - force-push (with lease) the result to github/develop together with ALL local tags.
+# The version argument does not skip the rewrite: both paths below run.
+#
+# Without a version the rewrite runs and the script then fails at the tag step
+# (VERSION_TAG is unset under `set -u`), leaving the checkout on a build-* branch.
 
 set -euo pipefail
 
@@ -116,7 +121,7 @@ update_framework_version() {
 
 VERSION_INPUT="${1:-}"
 if [ -n "$VERSION_INPUT" ]; then
-  # Version mode: bump + single-tag push, no history rewrite, no --tags
+  # Version given: set FrameworkVersion, then fall through to the rewrite and publish below.
   if ! VERSION_TAG=$(normalize_version "$VERSION_INPUT"); then
     echo "Invalid version format: '$VERSION_INPUT'. Expected like v1.2.3" >&2
     exit 1
@@ -135,7 +140,7 @@ if [ -n "$VERSION_INPUT" ]; then
   echo "Done (version mode)."
 fi
 
-# Rewrite mode (no args): original behavior
+# Rewrite and publish (always runs; needs VERSION_TAG from the version argument)
 original_branch=$(git rev-parse --abbrev-ref HEAD)
 
 # Ensure base branch exists locally

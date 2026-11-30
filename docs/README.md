@@ -22,6 +22,12 @@
 | [RATE_LIMITING.md](RATE_LIMITING.md) | The token-bucket middleware, its bucket key, and the per-instance caveat |
 | [SPA.md](SPA.md) | Serving a built single-page app: fallback, caching, exclusions, traversal |
 
+## Maintaining the framework
+
+| Document | What it covers |
+|----------|----------------|
+| [RELEASING.md](RELEASING.md) | Cutting a release: choosing the version, the checks, the release commit, publishing with `.github/push.sh` and its pre-flight checks, verifying, and recovering from a failed run |
+
 Upgrading from v1.5.1? Start with [`../MIGRATION_v2.md`](../MIGRATION_v2.md), or hand
 [`../MIGRATE_TO_V2_PROMPT.md`](../MIGRATE_TO_V2_PROMPT.md) to a coding agent running in
 your application's repository.
