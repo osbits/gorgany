@@ -45,9 +45,11 @@ func NewDataSource(config map[string]any) (core.IDataSource, error) {
 // NewDataSourceWithConfig creates a Postgres datasource from a typed config.
 //
 // Settings Postgres cannot honour are refused before anything is opened; see
-// refuseUnsupported. With lazy_connect the constructor opens nothing at all: gorm's initial
-// ping is skipped, so the first query makes the first connection. Without it, an unreachable
-// server fails the constructor, as it always has. With external_schema, the connection
+// refuseUnsupported. With lazy_connect the constructor opens nothing at all, so the first
+// query makes the first connection. Without it the constructor connects, and keeps trying
+// within the `connect` block's budget while the failure is one that may pass (see
+// connectFirst and dsconfig.Connect); a server still unreachable when the budget is spent, and
+// a login the server refuses, fail the constructor. With external_schema, the connection
 // refuses DDL (see guard.InstallExternalSchema) from before the first statement anyone can
 // send on it.
 //
@@ -78,11 +80,18 @@ func NewDataSourceWithConfig(cfg dsconfig.DataSource) (core.IDataSource, error) 
 	gormConfig := postgres.Config{DSN: dsn, PreferSimpleProtocol: cfg.PreferSimpleProtocol}
 	db, err := gorm.Open(postgres.New(gormConfig), &gorm.Config{
 		DisableForeignKeyConstraintWhenMigrating: true,
-		DisableAutomaticPing:                     cfg.LazyConnect,
-		Logger:                                   logger.Default.LogMode(logger.Silent),
+		// The first connection is connectFirst's to make, so that it can be retried.
+		DisableAutomaticPing: true,
+		Logger:               logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("postgres: cannot open connection to %s:%d/%s: %w", cfg.Host, cfg.Port, cfg.Database, err)
+	}
+	if !cfg.LazyConnect {
+		if err := connectFirst(db, cfg); err != nil {
+			return nil, closeAfter(db, fmt.Errorf("postgres: cannot open connection to %s:%d/%s: %w",
+				cfg.Host, cfg.Port, cfg.Database, err))
+		}
 	}
 
 	ds, err := fromOpened(db, cfg)

@@ -1,6 +1,7 @@
 package v2
 
 import (
+	"database/sql"
 	"fmt"
 	"net/url"
 	"sort"
@@ -70,10 +71,12 @@ func NewDataSource(config map[string]any) (dbCore.IDataSource, error) {
 // server as any other would. Both are a safety net; a user that can only read is the
 // guarantee.
 //
-// Without lazy_connect the constructor talks to the server twice, and an unreachable one
-// fails it, as it always has: gorm.io/driver/mysql asks for SELECT VERSION() while it
-// initialises, and gorm pings. With lazy_connect it does neither, so the first query makes the
-// first connection. Skipping the version query has a cost, because the driver uses the answer
+// Without lazy_connect the constructor talks to the server twice: it makes the first
+// connection, and keeps trying within the `connect` block's budget while the failure is one
+// that may pass (see connectFirst and dsconfig.Connect), and then gorm.io/driver/mysql asks
+// for SELECT VERSION() while it initialises. A server still unreachable when the budget is
+// spent, and a login the server refuses, fail the constructor. With lazy_connect it does
+// neither, so the first query makes the first connection. Skipping the version query has a cost, because the driver uses the answer
 // to choose some of the SQL it writes. Without it the driver assumes a current MySQL (8.0 or
 // later): its Migrator writes RENAME COLUMN, RENAME INDEX, ALTER TABLE … DROP CONSTRAINT and
 // DATETIME(3) columns, a shared lock is FOR SHARE, and nothing uses RETURNING. MariaDB and
@@ -92,14 +95,34 @@ func NewDataSourceWithConfig(cfg dsconfig.DataSource) (dbCore.IDataSource, error
 		return nil, err
 	}
 
-	dialector := mysql.New(mysql.Config{DSN: dsn, SkipInitializeWithVersion: cfg.LazyConnect})
+	cannotOpen := func(err error) error {
+		return fmt.Errorf("mysql: cannot open connection to %s:%d/%s: %w", cfg.Host, cfg.Port, cfg.Database, err)
+	}
+
+	// The pool is opened here rather than by gorm, so that the first connection can be made,
+	// and retried, before gorm asks the server anything (see connectFirst). sql.Open connects
+	// to nothing.
+	sqlDB, err := sql.Open(mysql.DefaultDriverName, dsn)
+	if err != nil {
+		return nil, cannotOpen(err)
+	}
+	if !cfg.LazyConnect {
+		if err := connectFirst(sqlDB, cfg); err != nil {
+			_ = sqlDB.Close()
+			return nil, cannotOpen(err)
+		}
+	}
+
+	dialector := mysql.New(mysql.Config{DSN: dsn, Conn: sqlDB, SkipInitializeWithVersion: cfg.LazyConnect})
 	db, err := gorm.Open(dialector, &gorm.Config{
 		DisableForeignKeyConstraintWhenMigrating: true,
-		DisableAutomaticPing:                     cfg.LazyConnect,
-		Logger:                                   logger.Default.LogMode(logger.Silent),
+		// connectFirst has made the first connection, or lazy_connect asked for none.
+		DisableAutomaticPing: true,
+		Logger:               logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("mysql: cannot open connection to %s:%d/%s: %w", cfg.Host, cfg.Port, cfg.Database, err)
+		_ = sqlDB.Close()
+		return nil, cannotOpen(err)
 	}
 
 	ds, err := fromOpened(db, cfg)

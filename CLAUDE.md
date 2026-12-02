@@ -75,7 +75,7 @@ db/            # Database layer
 db/migration/  # The framework's own migrations (the sessions table)
 db/orm/        # Custom ORM wrapper around GORM; VerifyModel checks a model against its table
 db/sql/builder/  # Engine-agnostic query builder; every byte of SQL comes from a dialect
-db/sql/config/   # Typed datasource config: flags (external_schema, read_only, lazy_connect), auth
+db/sql/config/   # Typed datasource config: flags (external_schema, read_only, lazy_connect), auth, connect
 db/sql/core/     # SQL interfaces, conditions and their rendering seam, datasource policy, SQL guards
 db/sql/driver/   # Driver-name registry
 db/sql/driver/{postgres,mysql,sqlserver}/  # Each registers one engine
@@ -84,6 +84,7 @@ db/sql/driver/sqlserver/azuread/  # Opt-in Entra ID sign-in for SQL Server (link
 db/sql/driver/sqlserver/azuread/persistentcache/  # Opt-in OS-keychain token cache (development)
 db/sql/gorm/{postgres,mysql,sqlserver}/v2/  # One engine each: dialect, datasource, session, executor
 db/sql/gorm/guard/  # gorm callbacks enforcing read_only and external_schema
+db/sql/gorm/connect/  # First-connection retry loop the engines share (connect.retry_for)
 db/sql/internal/goldentest/  # Golden-file helpers for the db/sql tests
 decoder/       # Query string and multipart form decoders
 docs/          # Guides; docs/app-template is a separate Go module, outside ./...

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -27,7 +28,10 @@ var (
 
 const unreachablePassword = "Gorgany-Test-1-unreachable"
 
-// unreachable is a SQL login to a server nobody runs.
+// unreachable is a SQL login to a server nobody runs, tried once: the tests that use it are
+// about what the constructor does and says when it fails, and connect.retry_for would have
+// each of them wait out its thirty seconds first. TestARefusedConnectionIsRetriedWithinTheBudget
+// is the one about the retrying.
 func unreachable() dsconfig.DataSource {
 	return dsconfig.DataSource{
 		Driver:   "sqlserver_gorm",
@@ -36,6 +40,7 @@ func unreachable() dsconfig.DataSource {
 		Database: "Example-db",
 		Username: "sa",
 		Password: unreachablePassword,
+		Connect:  dsconfig.Connect{RetryFor: dsconfig.NoConnectRetry},
 	}
 }
 
@@ -164,11 +169,44 @@ func TestEagerConnectFailsWithDescribeOnly(t *testing.T) {
 	start := time.Now()
 	_, err := NewDataSourceWithConfig(unreachable())
 	require.Error(t, err)
-	assert.Less(t, time.Since(start), 10*time.Second, "a refused connection is not retried")
+	assert.Less(t, time.Since(start), 10*time.Second, "with retry_for: 0 a refused connection is not retried")
 
 	assert.Contains(t, err.Error(), "sqlserver: cannot connect to 127.0.0.1:1/Example-db (auth: sql)")
 	assert.NotContains(t, err.Error(), unreachablePassword)
 	assert.NotContains(t, err.Error(), "sqlserver://")
+}
+
+// TestARefusedConnectionIsRetriedWithinTheBudget: nothing listening is what a container sees
+// while its network is being attached, so the constructor keeps trying for connect.retry_for,
+// warns for each attempt, and then fails with an error that says it did and names no secret.
+func TestARefusedConnectionIsRetriedWithinTheBudget(t *testing.T) {
+	var warnings []string
+	previous := warn
+	warn = func(msg string) { warnings = append(warnings, msg) }
+	t.Cleanup(func() { warn = previous })
+
+	cfg := unreachable()
+	cfg.Name = "reports"
+	cfg.Connect = dsconfig.Connect{RetryFor: 1500 * time.Millisecond}
+
+	start := time.Now()
+	_, err := NewDataSourceWithConfig(cfg)
+	require.Error(t, err)
+
+	assert.GreaterOrEqual(t, time.Since(start), 1500*time.Millisecond, "it kept trying for the budget")
+	assert.Less(t, time.Since(start), 10*time.Second, "and no longer")
+	assert.Contains(t, err.Error(), "sqlserver: cannot connect to 127.0.0.1:1/Example-db (auth: sql)")
+	assert.Contains(t, err.Error(), "still failing after 3 attempts")
+	assert.Contains(t, err.Error(), "connect.retry_for")
+	assert.ErrorIs(t, err, syscall.ECONNREFUSED, "the last error is wrapped")
+	assert.NotContains(t, err.Error(), unreachablePassword)
+
+	require.Len(t, warnings, 2, "one warning per failed attempt that is followed by another")
+	for _, warning := range warnings {
+		assert.Contains(t, warning, `datasource "reports" (127.0.0.1:1/Example-db)`)
+		assert.Contains(t, warning, "connection refused")
+		assert.NotContains(t, warning, unreachablePassword)
+	}
 }
 
 // TestAFakeAuthenticatorIsCalledOnceAndWarmedUp: the authenticator builds one source for the

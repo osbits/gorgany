@@ -92,6 +92,18 @@ func liveEnginePort(envKey string, fallback int) int {
 	return port
 }
 
+// connectOnce is the `connect` block every live config here carries: one attempt at the first
+// connection, as before v2.7.0.
+//
+// A datasource now keeps trying for connect.retry_for, thirty seconds by default. This suite
+// has waits of its own (waitForDatasource, reachSQLServer) and probes that must answer at once
+// (mysqlAvailable is asked by most cases), so with the default left on, a run without MySQL
+// would spend thirty seconds on each of them before skipping. The cases about the retry itself
+// set the block themselves; see live_connect_retry_test.go.
+func connectOnce() map[string]any {
+	return map[string]any{"retry_for": 0}
+}
+
 func pgConfig() map[string]any {
 	return map[string]any{
 		"driver":   "postgres_gorm",
@@ -101,6 +113,7 @@ func pgConfig() map[string]any {
 		"password": "test",
 		"db":       "gorgany_test",
 		"ssl":      "disable",
+		"connect":  connectOnce(),
 	}
 }
 
@@ -112,6 +125,7 @@ func mysqlConfig() map[string]any {
 		"username": "root",
 		"password": "test",
 		"db":       "gorgany_test",
+		"connect":  connectOnce(),
 	}
 }
 

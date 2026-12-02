@@ -22,11 +22,14 @@ import (
 
 var _ dbCore.PolicyReporter = (*gormMySQLDataSource)(nil)
 
-// unreachableConfig is a config for a server nobody runs.
+// unreachableConfig is a config for a server nobody runs, tried once: connect.retry_for would
+// have every test that fails against it wait out its thirty seconds first (connect_test.go is
+// where the retrying is tested).
 func unreachableConfig() dsconfig.DataSource {
 	cfg := mysqlConfig()
 	cfg.Host = "127.0.0.1"
 	cfg.Port = 1
+	cfg.Connect = dsconfig.Connect{RetryFor: dsconfig.NoConnectRetry}
 	return cfg
 }
 
@@ -166,6 +169,9 @@ func TestSQLAuthIsAccepted(t *testing.T) {
 // first query makes the first connection. Without it the same config fails to construct,
 // because the driver asks the server its version and gorm pings.
 func TestLazyConnectDisablesThePing(t *testing.T) {
+	// gorm's own ping is always off since v2.7.0: the constructor makes the first connection
+	// itself, so that it can be retried (see connectFirst), and with lazy_connect it makes
+	// none, which is what surviving an unreachable server shows.
 	ds := newDataSource(t, lazyConfig())
 	assert.True(t, gormOf(t, ds).Config.DisableAutomaticPing)
 

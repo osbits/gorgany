@@ -86,6 +86,7 @@ func mssqlConfig() map[string]any {
 		"password": mssqlPassword,
 		"db":       mssqlTestDatabase,
 		"options":  map[string]any{"trust_server_certificate": "true"},
+		"connect":  connectOnce(),
 	}
 }
 

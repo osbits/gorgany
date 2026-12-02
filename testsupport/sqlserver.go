@@ -87,7 +87,7 @@ func ensureSQLServerDatabase(target DatabaseConfig, open func(dsconfig.DataSourc
 		return err
 	}
 
-	parsed, err := dsconfig.Parse(sqlServerBootstrapConfig(target).datasourceConfig())
+	parsed, err := sqlServerBootstrapConfig(target).datasource()
 	if err != nil {
 		return err
 	}
@@ -116,7 +116,7 @@ func ensureSQLServerDatabase(target DatabaseConfig, open func(dsconfig.DataSourc
 // one that does not exist, which is why waitForEngine asks only after connecting to the
 // database itself has failed.
 func sqlServerDatabaseExists(target DatabaseConfig, open func(dsconfig.DataSource) (dbCore.IDataSource, error)) (exists bool, err error) {
-	parsed, err := dsconfig.Parse(sqlServerBootstrapConfig(target).datasourceConfig())
+	parsed, err := sqlServerBootstrapConfig(target).datasource()
 	if err != nil {
 		return false, err
 	}

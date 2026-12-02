@@ -239,23 +239,33 @@ databases:
 
 func TestEnvPlaceholder(t *testing.T) {
 	tests := map[string]struct {
-		name string
+		want placeholder
 		ok   bool
 	}{
-		"${FOO}":    {name: "FOO", ok: true},
-		"${A_B_C1}": {name: "A_B_C1", ok: true},
+		"${FOO}":    {want: placeholder{name: "FOO"}, ok: true},
+		"${A_B_C1}": {want: placeholder{name: "A_B_C1"}, ok: true},
 		"plain":     {ok: false},
 		"${}":       {ok: false},
 		"${FOO":     {ok: false},
 		"FOO}":      {ok: false},
 		"pre${FOO}": {ok: false},
 		"":          {ok: false},
+
+		"${FOO:-}":        {want: placeholder{name: "FOO", hasFallback: true}, ok: true},
+		"${FOO:-bar}":     {want: placeholder{name: "FOO", fallback: "bar", hasFallback: true}, ok: true},
+		"${FOO:-a:-b}":    {want: placeholder{name: "FOO", fallback: "a:-b", hasFallback: true}, ok: true},
+		"${FOO:-{\"a\"}}": {want: placeholder{name: "FOO", fallback: "{\"a\"}", hasFallback: true}, ok: true},
+		"${FOO:-${BAR}}":  {want: placeholder{name: "FOO", fallback: "${BAR}", hasFallback: true}, ok: true},
+		"${:-bar}":        {ok: false},
+		"${FOO-bar}":      {want: placeholder{name: "FOO-bar"}, ok: true},
+		"${FOO:bar}":      {want: placeholder{name: "FOO:bar"}, ok: true},
+		"pre${FOO:-bar}":  {ok: false},
 	}
 
 	for value, want := range tests {
-		name, ok := envPlaceholder(value)
+		got, ok := envPlaceholder(value)
 		assert.Equalf(t, want.ok, ok, "envPlaceholder(%q) ok", value)
-		assert.Equalf(t, want.name, name, "envPlaceholder(%q) name", value)
+		assert.Equalf(t, want.want, got, "envPlaceholder(%q)", value)
 	}
 }
 

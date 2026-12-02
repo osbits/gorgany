@@ -126,16 +126,43 @@ func registerJwtSecretPlaceholder() {
 	viper.SetDefault(JwtSecretKey, "${JWT_SECRET}")
 }
 
-// envPlaceholder reports the variable named by a `${VAR}` value.
-func envPlaceholder(value string) (string, bool) {
+// placeholder is a config value that names an environment variable: `${VAR}`, or
+// `${VAR:-default}` when the variable is optional.
+type placeholder struct {
+	// name is the variable.
+	name string
+	// fallback is the text after `:-`, which may be empty, and hasFallback says whether the
+	// value had a `:-` at all: `${VAR:-}` has an empty fallback, and `${VAR}` has none.
+	fallback    string
+	hasFallback bool
+}
+
+// String renders the placeholder for a message, without its fallback: on a key that must not
+// have one, the fallback may be the secret somebody wrote into the config file.
+func (p placeholder) String() string {
+	if p.hasFallback {
+		return "${" + p.name + ":-...}"
+	}
+	return "${" + p.name + "}"
+}
+
+// envPlaceholder reports the placeholder a config value is, if it is one.
+//
+// A placeholder is the whole value, as it always was. The name ends at the first `:-`, and
+// everything from there to the closing brace is the fallback, so a fallback may itself hold
+// `:-` or a brace. It is taken as written: a `${OTHER}` inside it is not resolved.
+func envPlaceholder(value string) (placeholder, bool) {
 	if !strings.HasPrefix(value, "${") || !strings.HasSuffix(value, "}") {
-		return "", false
+		return placeholder{}, false
 	}
-	name := strings.TrimSuffix(strings.TrimPrefix(value, "${"), "}")
-	if name == "" {
-		return "", false
+	found := placeholder{name: strings.TrimSuffix(strings.TrimPrefix(value, "${"), "}")}
+	if name, fallback, ok := strings.Cut(found.name, ":-"); ok {
+		found = placeholder{name: name, fallback: fallback, hasFallback: true}
 	}
-	return name, true
+	if found.name == "" {
+		return placeholder{}, false
+	}
+	return found, true
 }
 
 // Parse merges the given config files and resolves `${VAR}` placeholders from the
@@ -175,6 +202,15 @@ func envPlaceholder(value string) (string, bool) {
 // because an empty string is legitimate for some keys — a blank cookie domain, for
 // instance. It is indistinguishable from the blanked case in the config, but not in the
 // log: only an absent variable warns.
+//
+// `${VAR:-default}` marks a variable as optional (v2.7.0). It resolves to the default when
+// the variable is unset or empty, as it does in a shell, and it never warns: a key whose
+// absence is ordinary — a feature flag, a test hook, a tuning knob — used to log a warning at
+// every boot, which taught operators to skip the warnings, or it was read with os.Getenv
+// instead and left the config file. `${VAR:-}` is the same with an empty default. A
+// security-relevant key or datasource credential written that way stops the boot, whether or
+// not the variable is set: the default would be a secret, or a weakened setting, shared by
+// every deployment that forgot the variable.
 func Parse(files ...string) error {
 	return ParseWithOptions(files, nil)
 }
@@ -219,12 +255,16 @@ func KeepUnresolvedLiterals() ResolveOption {
 	return func(o *resolveOptions) { o.keepUnresolvedLiterals = true }
 }
 
-// ResolveEnvPlaceholders substitutes `${VAR}` values in the loaded config.
+// ResolveEnvPlaceholders substitutes `${VAR}` and `${VAR:-default}` values in the loaded
+// config.
 //
-// An unresolved placeholder is blanked by default; see KeepUnresolvedLiterals. A
+// An unresolved `${VAR}` is blanked by default; see KeepUnresolvedLiterals. A
 // security-relevant key (SecurityRelevantKeys) or a datasource credential
 // (databases.<name>.auth.client_secret and .certificate_password) whose placeholder cannot
-// be resolved stops the boot either way.
+// be resolved stops the boot either way, and so does one written with a default.
+//
+// `${VAR:-default}` takes the default when the variable is unset or empty, without a warning;
+// see Parse.
 //
 // It also registers the JWT secret's placeholder default before it looks at anything, which
 // is how an auth.jwt.secret that appears nowhere in the config file becomes visible to the
@@ -246,6 +286,7 @@ func ResolveEnvPlaceholders(opts ...ResolveOption) error {
 	var unresolvedSecurityKeys []string
 	var unresolvedWithoutFallback []string
 	var unresolvedSecrets []string
+	var defaulted []string
 
 	// Substitutions are collected and applied together through MergeConfigMap rather
 	// than written one at a time with viper.Set. viper.Set writes the *override* layer,
@@ -271,12 +312,27 @@ func ResolveEnvPlaceholders(opts ...ResolveOption) error {
 			continue
 		}
 
-		name, isPlaceholder := envPlaceholder(value)
+		found, isPlaceholder := envPlaceholder(value)
 		if !isPlaceholder {
 			continue
 		}
+		name := found.name
 
 		resolved, present := os.LookupEnv(name)
+		if found.hasFallback {
+			if isSecurityRelevant(key) || isSecretKey(key) {
+				// Refused even when the variable is set, so it is found on a developer's
+				// machine and not in the one environment that lacks the variable. Not
+				// substituted, as an unresolved one is not.
+				defaulted = append(defaulted, fmt.Sprintf("%s (%s)", key, found))
+				continue
+			}
+			if !present || resolved == "" {
+				resolved = found.fallback
+			}
+			setNested(substitutions, key, resolved)
+			continue
+		}
 		if !present {
 			unresolved[key] = name
 			if isSecurityRelevant(key) {
@@ -320,6 +376,10 @@ func ResolveEnvPlaceholders(opts ...ResolveOption) error {
 	// Both kinds are reported in one error, so an operator missing a signing key and a
 	// datasource secret learns about both from one failed deploy rather than two.
 	var failures []string
+	if len(defaulted) > 0 {
+		sort.Strings(defaulted)
+		failures = append(failures, defaultedKeyFailureAdvice(defaulted))
+	}
 	if len(unresolvedSecurityKeys) > 0 {
 		sort.Strings(unresolvedSecurityKeys)
 		failures = append(failures, securityKeyFailureAdvice(
@@ -474,6 +534,21 @@ func secretKeyFailureAdvice(described []string) string {
 			"There is no secure fallback for a credential, so the variable has to be set — "+
 			"removing the placeholder does not repair it, it leaves an empty credential that "+
 			"the sign-in reports as missing or unreadable without naming the variable",
+		strings.Join(described, ", "))
+}
+
+// defaultedKeyFailureAdvice builds the boot error for a security-relevant key or datasource
+// credential written as `${VAR:-default}`.
+//
+// The default is left out of the message, which may reach a log: on these keys it can be the
+// secret itself.
+func defaultedKeyFailureAdvice(described []string) string {
+	return fmt.Sprintf(
+		"security-relevant key(s) and datasource credential(s) must not have a default: %s. "+
+			"A default written in the config file is a signing key or a credential that every "+
+			"deployment missing the variable shares, or a security setting that quietly weakens "+
+			"there, so the boot stops here whether or not the variable is set. Write the "+
+			"placeholder without the `:-` part, as ${VAR}",
 		strings.Join(described, ", "))
 }
 

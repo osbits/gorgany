@@ -194,8 +194,15 @@ holds the HTTP drain ([Known limitations](#known-limitations)).
 
 **Resume and failover.** A serverless database resuming, or a gateway failing over, refuses
 logins for seconds. Without `lazy_connect`, the boot retries those errors (40613, 40501, 40197
-and others) for about 15 seconds. A failed login (18456) or a database the login cannot open
-(4060) fails at once.
+and others) for `connect.retry_for`, 30 seconds by default, with one attempt bounded by
+`connect.attempt_timeout`, 30 seconds by default on this engine. A failed login (18456) or a
+database the login cannot open (4060) fails at once.
+
+Since v2.7.0 the budget is the datasource's `connect` block, shared with Postgres and MySQL
+(DEPLOYMENT.md, "More than one datasource"), and it also covers a refused connection and a
+host name that does not resolve, which used to fail at once. Before v2.7.0 the retry is fixed
+at five attempts with about 15 seconds of pauses. `retry_for: 0` makes one attempt, so it
+switches the retry of the resume and failover errors off too.
 
 ## Signing in
 

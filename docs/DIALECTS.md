@@ -37,6 +37,42 @@ to a not-found response. This API is available from v2.6.0; upgrade the working 
 template's v2.2.1 dependency before using it. See the
 [2.6.0 migration guide](../MIGRATION_v2.md#50-upgrading-to-v260) for service and HTTP examples.
 
+## Timestamps in the ORM
+
+The ORM sets the fields gorm marks as auto-times, on every engine (v2.7.0):
+
+```go
+type Property struct {
+    orm.BaseEntity
+    ID        uint
+    CreatedAt time.Time                         // by name, as in gorm
+    UpdatedAt time.Time                         // by name
+    Imported  time.Time `gorm:"autoCreateTime"` // by tag
+    TouchedMs int64     `gorm:"autoUpdateTime:milli"`
+}
+```
+
+- **On create**, a zero `autoCreateTime` or `autoUpdateTime` field is set to now. A value the
+  caller set, or a `BeforeCreate` hook set, is kept.
+- **On update**, every `autoUpdateTime` field is set to now, whatever it held, and its column
+  is written even when `EntityMeta.DirtyColumns` names only other columns. A create time is
+  never changed. An update that writes nothing, because the dirty set names no writable
+  column, is not sent and moves no time.
+- The entity is set too, so after `Create` or `Update` it holds what the row holds, up to the
+  precision the column keeps.
+- The fields are the ones gorm's schema marks: a `time.Time`, `*time.Time` or integer field
+  named `CreatedAt` or `UpdatedAt`, or one tagged `autoCreateTime` or `autoUpdateTime`. An
+  integer takes unix seconds, or `:milli` or `:nano`.
+- To keep the name without the behaviour, tag the field `autoCreateTime:false` or
+  `autoUpdateTime:false`. A field gorm will not write (`gorm:"->"`, for a column the server
+  fills) is left alone.
+
+Before v2.7.0 none of this happens. The ORM builds its own `INSERT` and `UPDATE`, so gorm's
+callbacks never run, and a model that declares its timestamps this way stores the Go zero time
+(`0001-01-01`) in both columns with no error. An application on an earlier version sets them in
+`BeforeCreate` and `BeforeUpdate`; those hooks can go after the upgrade, and are harmless if
+they stay.
+
 ## The seam
 
 ```

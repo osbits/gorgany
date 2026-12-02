@@ -160,9 +160,29 @@ resource/public/storage/
 - **One file.** `config/config.yml` is the only configuration the framework reads, and there are
   no per-environment overlays. Every value that differs between environments is a `${VAR}`
   placeholder.
-- **A placeholder must be the whole value.** `url: ${APP_URL}` works. `url: https://${HOST}` and
-  `${VAR:-default}` do not.
-- **An unresolved placeholder becomes an empty string**, with a warning in the log. These keys
+- **A placeholder must be the whole value.** `url: ${APP_URL}` works. `url: https://${HOST}`
+  does not.
+- **`${VAR:-default}` marks a variable as optional** (v2.7.0). It resolves to the default when
+  the variable is unset or empty, as in a shell, and logs nothing. `${VAR:-}` is the same with
+  an empty default. Use it for a setting whose absence is ordinary, such as a feature flag, a
+  test hook or a tuning knob, so that it stays in `config.yml` without warning at every boot:
+
+  ```yaml
+  preview:
+    probe_host: ${PREVIEW_PROBE_HOST:-}        # optional, empty when unset
+  databases:
+    default:
+      connect:
+        retry_for: ${DB_RETRY_FOR:-30s}        # optional, with a default
+  ```
+
+  The default is the text up to the closing brace, taken as written: a `${OTHER}` inside it is
+  not resolved. Quote the value when the default holds `: ` or ` #`, which YAML reads itself.
+  The keys that stop the boot when unset (below) refuse this form, whether or not the variable
+  is set: a default there would be a signing key or a credential in the repository. Before
+  v2.7.0 the whole of `VAR:-default` is read as the variable's name, so the key is blanked with
+  a warning.
+- **An unresolved `${VAR}` becomes an empty string**, with a warning in the log. These keys
   stop the boot instead: `auth.jwt.secret`, `auth.session.cookie.secure`, and every
   datasource's `databases.<name>.auth.client_secret` and
   `databases.<name>.auth.certificate_password`. Every other key, `app.server.url`,
@@ -398,6 +418,38 @@ seeds `default` only, so keep seeders there.
 - Every `cli` run boots every datasource, the migrate and seed steps included. Set
   `lazy_connect: true` on a secondary external datasource, so that those steps neither dial it
   nor sign in to it (SQLSERVER.md, "Flags").
+- **A datasource waits for its server at boot** (v2.7.0). Each one keeps trying to make its
+  first connection for `connect.retry_for`, and only then fails the boot:
+
+  ```yaml
+  databases:
+    default:
+      connect:
+        retry_for: 30s        # the whole budget, and the default; 0 makes one attempt
+        attempt_timeout: 5s   # one attempt; the default on Postgres and MySQL, 30s on SQL Server
+  ```
+
+  - A value is a duration with a unit, or a number of seconds.
+  - Only a failure that can pass is retried: a refused, reset or timed-out connection, a name
+    that does not resolve, and a server that says it is starting, busy or failing over. That
+    covers a container whose network is attached a few seconds after it starts, and a database
+    or proxy sidecar that starts beside the app.
+  - A wrong password, a database that does not exist and a certificate that does not verify
+    fail on the first attempt.
+  - Each failed attempt logs one warning with the datasource's name, the error and the time
+    left. Pauses grow from one second to eight.
+  - No attempt starts after `retry_for`. One in flight ends by `attempt_timeout`, so a database
+    that is down fails the boot after at most the two together. A wrong host or port looks
+    like a server that is not up yet, so it also takes the budget to fail; the warnings name
+    the address from the first second.
+  - `retry_for: 0` is the behaviour before v2.7.0 on Postgres and MySQL: one attempt, with no
+    timeout of its own. On SQL Server it also switches off the retry of Azure SQL's resume and
+    failover errors, which that engine has always had.
+  - `lazy_connect: true` connects on the first query instead, so there is nothing to retry at
+    boot, and a database that is down fails requests rather than the deploy.
+  - Give the orchestrator's startup probe at least `retry_for` plus `attempt_timeout`. A test
+    that expects a closed port to fail at once sets `retry_for: 0`; `testsupport` does so
+    itself, since it has its own `EngineWait`.
 - The sessions table lives on `default`. `db:migrate` runs the sessions migrations only on a
   `default` without `external_schema` or `read_only`, and `auth.session.storage: database`
   refuses such a `default` at boot. Configure the database gorgany owns as `default` and the
@@ -485,6 +537,33 @@ row each time.
   `message.Context().Value(core.MessageContextKey).(core.IMessageContext).GetRequestId()`, but
   the framework neither sends it back nor logs it. An application that wants correlation adds a
   filter that sets `X-Request-Id` on the response and puts the ID in every log line.
+- **The server puts four deadlines on a connection**, each a duration with a unit under
+  `app.server.timeout`:
+
+  | Key | Default | Bounds |
+  |---|---|---|
+  | `read_header` | `10s` | Reading a request's headers. v2.7.0. |
+  | `read` | `60s` | Reading the whole request, headers and body. Raise it for large uploads. |
+  | `write` | `60s` | Writing the response, from the end of the request's headers. |
+  | `idle` | `120s` | A keep-alive connection waiting for its next request. v2.7.0. |
+
+  ```yaml
+  app:
+    server:
+      timeout:
+        read_header: 10s
+        read: 60s
+        write: 60s
+        idle: 120s
+        shutdown: 30s
+  ```
+
+  A key that is unset or `0` takes its default, and a negative value means no timeout. Before
+  v2.7.0 only `read` and `write` exist, and the other two fall back to `read`: a client has the
+  whole read timeout to send its headers, so many slow clients can hold many connections open
+  (slowloris) unless a load balancer in front reads the request first. Keep `idle` longer than
+  the idle timeout of the proxy in front, so that the proxy closes an idle connection and the
+  server never closes one under a request the proxy has just sent.
 - **Shutdown drains, within `app.server.timeout.shutdown` (default `30s`).** On `SIGTERM` or
   `SIGINT` the server does four things in order:
   1. It stops accepting connections and waits for in-flight requests.

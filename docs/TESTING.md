@@ -191,6 +191,13 @@ is a suite that fails intermittently. The harness also makes a real round trip b
 declaring the engine up: a lazily-connecting driver reports success and fails on first
 query.
 
+It is the only wait the harness uses. A datasource has a wait of its own at boot since
+v2.7.0, `connect.retry_for` (DEPLOYMENT.md, "More than one datasource"), and the harness opens
+its datasources with that switched off, so an engine that is not running is skipped after the
+engine wait and not after both. A test that opens a datasource itself and expects a closed
+port to fail at once sets `connect.retry_for: 0`, or
+`Connect: dsconfig.Connect{RetryFor: dsconfig.NoConnectRetry}` on a config built in code.
+
 `GORGANY_TEST_KEEP_DATA=1` leaves rows in place so you can inspect them after a failure.
 Tests will interfere with each other; it is for debugging by hand.
 

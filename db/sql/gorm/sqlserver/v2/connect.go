@@ -6,13 +6,11 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
-	"io"
-	"net"
-	"syscall"
 	"time"
 
 	mssql "github.com/microsoft/go-mssqldb"
 	dsconfig "github.com/osbits/gorgany/v2/db/sql/config"
+	"github.com/osbits/gorgany/v2/db/sql/gorm/connect"
 )
 
 // sessionInitSQL runs on every connection before it is used, the first time and each time the
@@ -180,55 +178,31 @@ func (a accessToken) expired(now time.Time) bool {
 	return !a.expiresOn.IsZero() && !now.Before(a.expiresOn)
 }
 
-// retryPolicy is how often, and how patiently, pingWithRetry tries.
-type retryPolicy struct {
-	// delays are the pauses between attempts; there is one attempt more than there are delays.
-	delays []time.Duration
-	// attemptTimeout bounds one attempt.
-	attemptTimeout time.Duration
-	// sleep pauses for d, or until ctx is done.
-	sleep func(ctx context.Context, d time.Duration) error
+// attemptTimeout bounds one attempt at the first connection, whether or not the constructor
+// retries. It is long because one attempt here is a TLS handshake and a login, to a server
+// that may be resuming.
+const attemptTimeout = 30 * time.Second
+
+// firstConnection is how the datasource makes its first connection: within the budget cfg's
+// `connect` block sets (see dsconfig.Connect), retrying what isTransient says may pass.
+//
+// Until v2.7.0 this engine had a budget of its own that nothing could set, five attempts
+// with fifteen seconds of pauses between them, and retried only what Azure SQL says while it
+// resumes or fails over. It now shares the other engines' budget, thirty seconds by default,
+// and their reading of the network. With retry_for: 0 it makes one attempt, so that covers
+// Azure SQL's errors too.
+func firstConnection(cfg dsconfig.DataSource, target string) connect.Policy {
+	policy := connect.PolicyFor(cfg, target, attemptTimeout, attemptTimeout, isTransient)
+	policy.Warn = func(msg string) { warn(msg) }
+	return policy
 }
 
-// defaultRetry tries five times over about fifteen seconds of pauses, which covers an Azure
-// SQL serverless database resuming and a gateway failing over, each of which refuses logins
-// for seconds with an error that says to retry.
-var defaultRetry = retryPolicy{
-	delays:         []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second},
-	attemptTimeout: 30 * time.Second,
-	sleep:          sleepContext,
-}
-
-func sleepContext(ctx context.Context, d time.Duration) error {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// pingWithRetry opens a connection and checks it, retrying an error that says the server is
-// briefly unavailable, and returning any other at once. A login that fails, or a database
-// that does not exist, fails the same way on every attempt, so retrying them would only delay
-// the boot error.
-func pingWithRetry(ctx context.Context, db *sql.DB, policy retryPolicy) error {
-	for attempt := 0; ; attempt++ {
-		attemptCtx, cancel := context.WithTimeout(ctx, policy.attemptTimeout)
-		err := db.PingContext(attemptCtx)
-		cancel()
-		if err == nil {
-			return nil
-		}
-		if attempt >= len(policy.delays) || !isTransient(err) || ctx.Err() != nil {
-			return err
-		}
-		if policy.sleep(ctx, policy.delays[attempt]) != nil {
-			return err
-		}
-	}
+// pingWithRetry opens a connection and checks it, retrying under policy an error that says
+// the server is briefly unavailable, and returning any other at once. A login that fails, or
+// a database that does not exist, fails the same way on every attempt, so retrying them would
+// only delay the boot error.
+func pingWithRetry(ctx context.Context, db *sql.DB, policy connect.Policy) error {
+	return policy.Do(ctx, db.PingContext)
 }
 
 // transientErrors are the SQL Server and Azure SQL error numbers that mean "try again
@@ -244,31 +218,23 @@ var transientErrors = map[int32]bool{
 	10928: true, 10929: true, 10936: true,
 }
 
-// isTransient reports whether err says the server is briefly unavailable: one of
-// transientErrors, a network timeout, or a connection dropped while it was being opened (see
-// droppedConnection). Anything else — a refused connection, a failed login (18456), a
-// database the login cannot open (4060, or 4063 when the server says so while falling back to
-// the login's default database) — is not.
+// isTransient reports whether err says the server is briefly unavailable.
+//
+// An error the server sent is judged by its number alone: one of transientErrors may pass,
+// and anything else — a failed login (18456), a database the login cannot open (4060, or 4063
+// when the server says so while falling back to the login's default database) — fails the
+// same way every time. Any other error is the network's (see connect.TransientNetworkError):
+// a timeout, a connection dropped while it was being opened, which is what an Azure SQL
+// gateway failing over does to one in flight, and since v2.7.0 a refused connection and a name
+// that does not resolve. Those two used to fail at once here, as a wrong host or port as often
+// as a server still starting; they are also what a container sees while its network is being
+// attached, and every engine now gives them the budget.
 func isTransient(err error) bool {
 	var serverErr mssql.Error
 	if errors.As(err, &serverErr) {
 		return transientErrors[serverErr.Number]
 	}
-	if droppedConnection(err) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
-}
-
-// droppedConnection reports whether err is a connection the other end reset or closed while
-// it was being opened: ECONNRESET, ECONNABORTED, or an EOF in the middle of the login. That is
-// what an Azure SQL gateway failing over does to a connection in flight, and the next attempt
-// reaches the new one. A refused connection (ECONNREFUSED) is not one: nothing is listening,
-// and that is a wrong host or port as often as a server still starting.
-func droppedConnection(err error) bool {
-	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	return connect.TransientNetworkError(err)
 }
 
 // warmUpGrace is how much longer than the login timeout the warm-up waits. A token source that

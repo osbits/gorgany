@@ -145,6 +145,9 @@ func TestNewDataSourceReturnsErrorInsteadOfPanicking(t *testing.T) {
 				"port":   1,
 				"db":     "nope",
 				"ssl":    "disable",
+				// One attempt: the case is about how the failure is reported, not how
+				// long the constructor waits for a server (connect_test.go).
+				"connect": map[string]any{"retry_for": 0},
 			},
 			// Parsing and validation succeed; only the connection fails, and it
 			// fails as an error rather than a nil-map panic.

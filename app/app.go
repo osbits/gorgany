@@ -64,7 +64,79 @@ const (
 	// DefaultShutdownTimeout is the shutdown deadline when nothing is configured. It
 	// matches Kubernetes' default termination grace period.
 	DefaultShutdownTimeout = 30 * time.Second
+
+	// ConfigReadTimeout bounds reading one whole request, headers and body.
+	ConfigReadTimeout = "app.server.timeout.read"
+
+	// ConfigReadHeaderTimeout bounds reading a request's headers alone. See ServerTimeouts.
+	ConfigReadHeaderTimeout = "app.server.timeout.read_header"
+
+	// ConfigWriteTimeout bounds writing one response, from the end of the request's headers.
+	ConfigWriteTimeout = "app.server.timeout.write"
+
+	// ConfigIdleTimeout bounds how long a keep-alive connection may wait for its next request.
+	ConfigIdleTimeout = "app.server.timeout.idle"
+
+	// DefaultReadTimeout and DefaultWriteTimeout are what the server has always used.
+	DefaultReadTimeout  = 60 * time.Second
+	DefaultWriteTimeout = 60 * time.Second
+
+	// DefaultReadHeaderTimeout is long enough for a slow mobile client to send its headers
+	// and short enough that holding a connection open costs the client more than the server.
+	DefaultReadHeaderTimeout = 10 * time.Second
+
+	// DefaultIdleTimeout is longer than the 60 seconds most proxies and load balancers keep an
+	// idle upstream connection for, so it is the proxy that closes one and never the server
+	// under a request the proxy has just sent.
+	DefaultIdleTimeout = 120 * time.Second
 )
+
+// ServerTimeouts are the four deadlines ServerApp puts on a connection.
+//
+// Until v2.7.0 the server set only Read and Write. net/http falls back to the read timeout
+// for the other two, so a client had the whole of it, 60 seconds by default, to send its
+// request headers, and an app that raised it for large uploads raised that with it. Many such
+// clients hold many connections open at no cost to themselves, which is the slowloris
+// pattern. An app behind a load balancer that reads the request first never saw it; the same
+// app behind a plain proxy, or none, was exposed.
+type ServerTimeouts struct {
+	Read       time.Duration
+	ReadHeader time.Duration
+	Write      time.Duration
+	Idle       time.Duration
+}
+
+// ConfiguredServerTimeouts reads app.server.timeout.read, read_header, write and idle. A key
+// that is unset or zero takes its default. A negative value is passed on as it is, and
+// net/http reads it as no timeout.
+func ConfiguredServerTimeouts() ServerTimeouts {
+	orDefault := func(key string, fallback time.Duration) time.Duration {
+		if configured := viper.GetDuration(key); configured != 0 {
+			return configured
+		}
+		return fallback
+	}
+	return ServerTimeouts{
+		Read:       orDefault(ConfigReadTimeout, DefaultReadTimeout),
+		ReadHeader: orDefault(ConfigReadHeaderTimeout, DefaultReadHeaderTimeout),
+		Write:      orDefault(ConfigWriteTimeout, DefaultWriteTimeout),
+		Idle:       orDefault(ConfigIdleTimeout, DefaultIdleTimeout),
+	}
+}
+
+// newHTTPServer builds the server ServerApp serves on. It is a function of its own so a test
+// can serve on exactly what production does.
+func newHTTPServer(addr string, handler http.Handler, timeouts ServerTimeouts) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		MaxHeaderBytes:    1 << 20,
+		ReadTimeout:       timeouts.Read,
+		ReadHeaderTimeout: timeouts.ReadHeader,
+		WriteTimeout:      timeouts.Write,
+		IdleTimeout:       timeouts.Idle,
+	}
+}
 
 // ShutdownTimeout is the configured ConfigShutdownTimeout, or DefaultShutdownTimeout when
 // that is unset or not positive.
@@ -272,27 +344,13 @@ func (s *ServerApp) Run() {
 		log.Log().Panicf("Failed to make router on start: %s", err.Error())
 	}
 
-	readTimeout := viper.GetDuration("app.server.timeout.read")
-	if readTimeout == 0 {
-		readTimeout = 60 * time.Second
-	}
-	writeTimeout := viper.GetDuration("app.server.timeout.write")
-	if writeTimeout == 0 {
-		writeTimeout = 60 * time.Second
-	}
-
 	maxRequestBytes := MaxRequestBodyBytes()
 
 	// Built here rather than on the serving goroutine, where it used to be: Shutdown reads
 	// the field from this goroutine, and a signal that arrived before the other one had
 	// assigned it would have found nil.
-	s.httpServer = &http.Server{
-		Addr:           fmt.Sprintf(":%d", port),
-		Handler:        limitRequestBodies(router, maxRequestBytes),
-		MaxHeaderBytes: 1 << 20,
-		ReadTimeout:    readTimeout,
-		WriteTimeout:   writeTimeout,
-	}
+	s.httpServer = newHTTPServer(fmt.Sprintf(":%d", port),
+		limitRequestBodies(router, maxRequestBytes), ConfiguredServerTimeouts())
 	s.resolveShutdownTargets()
 
 	listener, err := net.Listen("tcp", s.httpServer.Addr)

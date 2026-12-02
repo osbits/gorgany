@@ -454,3 +454,99 @@ func TestPostgresGuardedUpdateReadsItsOwnVersion(t *testing.T) {
 	require.NoError(t, g.Raw("SELECT name FROM pg_versioned_rows WHERE id = ?", created.ID).Row().Scan(&name))
 	assert.Equal(t, "C-wrote-this", name)
 }
+
+// stampedNote declares its times the two ways gorm reads them: CreatedAt by its name, and
+// the update time by its tag.
+type stampedNote struct {
+	orm.BaseEntity
+	ID        int64     `gorm:"column:id;primaryKey;autoIncrement"`
+	Body      string    `gorm:"column:body"`
+	CreatedAt time.Time `gorm:"column:created_at"`
+	Touched   time.Time `gorm:"column:touched_at;autoUpdateTime"`
+}
+
+func (stampedNote) TableName() string { return "stamped_notes" }
+
+// TestAutoTimestampsOnEveryEngine: a model that declares its timestamps the gorm way has them
+// stored. The ORM builds its own INSERT and UPDATE, so gorm's callbacks never set them, and
+// until v2.7.0 both columns were written as the Go zero time, 0001-01-01, on every engine,
+// with no error. The assertions read the row back rather than the entity, since the row is
+// what was wrong.
+func TestAutoTimestampsOnEveryEngine(t *testing.T) {
+	for _, engine := range ormEngines(t) {
+		t.Run(engine.name, func(t *testing.T) {
+			g := gormOf(t, engine.ds)
+			drop := func() { assert.NoError(t, g.Exec("DROP TABLE IF EXISTS stamped_notes").Error) }
+			drop()
+			t.Cleanup(drop)
+
+			autoPK, timeType := "BIGSERIAL PRIMARY KEY", "TIMESTAMPTZ"
+			switch engine.name {
+			case "mysql":
+				autoPK, timeType = "BIGINT AUTO_INCREMENT PRIMARY KEY", "DATETIME(6)"
+			case "sqlserver":
+				// DATETIME2 keeps no zone, so what it gives back depends on the zone of the
+				// process that wrote it; the offset type does not.
+				autoPK, timeType = "BIGINT IDENTITY(1,1) PRIMARY KEY", "DATETIMEOFFSET"
+			}
+			require.NoError(t, g.Exec(fmt.Sprintf(
+				"CREATE TABLE stamped_notes (id %s, body VARCHAR(50) NOT NULL, created_at %s NOT NULL, touched_at %s NOT NULL)",
+				autoPK, timeType, timeType)).Error)
+
+			session, err := engine.ds.NewSession()
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, session.Close()) })
+			notes := orm.New[*stampedNote](session)
+
+			// The engines keep microseconds or less, and a server may sit in another zone, so
+			// times are compared within a window rather than for equality.
+			near := func(want, got time.Time, what string) {
+				t.Helper()
+				assert.WithinDuration(t, want, got, 5*time.Second, what)
+			}
+
+			before := time.Now()
+			note := &stampedNote{Body: "first"}
+			require.NoError(t, notes.Create(note))
+			require.NotZero(t, note.ID)
+
+			stored, err := notes.Find(note.ID)
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			near(before, stored.CreatedAt, "a zero create time is stored as now")
+			near(before, stored.Touched, "a zero update time is stored as now on create")
+
+			earlier := time.Date(2019, 5, 6, 7, 8, 9, 0, time.UTC)
+			imported := &stampedNote{Body: "imported", CreatedAt: earlier, Touched: earlier}
+			require.NoError(t, notes.Create(imported))
+			kept, err := notes.Find(imported.ID)
+			require.NoError(t, err)
+			require.NotNil(t, kept)
+			near(earlier, kept.CreatedAt, "a create time the caller set is kept")
+			near(earlier, kept.Touched, "an update time the caller set is kept on create")
+
+			kept.Body = "edited"
+			require.NoError(t, notes.Update(kept))
+			updated, err := notes.Find(imported.ID)
+			require.NoError(t, err)
+			require.NotNil(t, updated)
+			assert.Equal(t, "edited", updated.Body)
+			near(earlier, updated.CreatedAt, "an update leaves the create time alone")
+			near(time.Now(), updated.Touched, "an update moves the update time to now")
+
+			// And when the caller narrows the write to a column that is not the update time.
+			require.NoError(t, g.Exec("UPDATE stamped_notes SET touched_at = created_at WHERE id = ?", imported.ID).Error)
+			narrowed, err := notes.Find(imported.ID)
+			require.NoError(t, err)
+			require.NotNil(t, narrowed)
+			narrowed.Body = "narrowed"
+			narrowed.GetMeta().DirtyColumns = map[string]bool{"body": true}
+			require.NoError(t, notes.Update(narrowed))
+			after, err := notes.Find(imported.ID)
+			require.NoError(t, err)
+			require.NotNil(t, after)
+			near(time.Now(), after.Touched, "the update time moves under a dirty set that does not name it")
+			near(earlier, after.CreatedAt, "and the create time still does not")
+		})
+	}
+}

@@ -220,6 +220,12 @@ func (o *ORM[T]) createEntity(entity T) error {
 		return err
 	}
 
+	// After the hooks, so a time one of them set is kept, and before the columns are read,
+	// so the INSERT carries the time (see stampCreateTimes).
+	if err := stampCreateTimes(o.context(), entitySchema, val); err != nil {
+		return err
+	}
+
 	// Extract field values using our new function that supports embedded structs
 	columns, values := extractFieldsForInsert(val, meta)
 	inserted := make(map[string]bool, len(columns))
@@ -412,11 +418,6 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 	// Extract field values using our new function that supports embedded structs
 	updateFields := extractFieldsForUpdate(val, meta)
 
-	// Add fields to SET clause
-	for columnName, value := range updateFields {
-		builder = builder.Set(columnName, value)
-	}
-
 	// A DirtyColumns set that named nothing writable leaves no SET clause, and so does a model
 	// whose every column is a key column, such as a join row. An UPDATE with no SET is a syntax
 	// error rather than a no-op. Nothing was asked for, so nothing is written, but the meta is
@@ -440,6 +441,17 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 	// at all rather than the entity's own row and then an error (see checkCascade).
 	if err := o.checkCascade(entity, entitySchema, val); err != nil {
 		return err
+	}
+
+	// Only now that the statement is going to be sent: an update with nothing to write does
+	// not move the row's update time (see stampUpdateTimes).
+	if err := stampUpdateTimes(o.context(), entitySchema, val, updateFields); err != nil {
+		return err
+	}
+
+	// Add fields to SET clause
+	for columnName, value := range updateFields {
+		builder = builder.Set(columnName, value)
 	}
 
 	// Add WHERE clause for primary key

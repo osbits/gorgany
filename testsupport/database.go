@@ -274,7 +274,7 @@ func connect(cfg Config, database DatabaseConfig) *engine {
 	// attempt, and retrying it for the whole engine wait only to skip reported it as an
 	// engine that was not running. resolved has already parsed it, so this failing means the
 	// harness itself is inconsistent, which is never a reason to skip either.
-	parsed, err := dsconfig.Parse(database.datasourceConfig())
+	parsed, err := database.datasource()
 	if err != nil {
 		e.err = configError{fmt.Errorf("testsupport: %s: %w", database.Label(), err)}
 		return e

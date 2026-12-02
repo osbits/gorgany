@@ -61,9 +61,10 @@ func NewDataSource(config map[string]any) (dbCore.IDataSource, error) {
 // guard and the external-schema guard, installed on the handle gorm.Open returned so that
 // every session, transaction and the handle GetDriver returns share them.
 //
-// Without lazy_connect it then signs in and connects, retrying the errors Azure SQL returns
-// while it resumes or fails over, and an unreachable server or a failed login fails the
-// constructor. With lazy_connect it opens nothing, and the first query signs in and then makes
+// Without lazy_connect it then signs in and connects, retrying within the `connect` block's
+// budget the errors Azure SQL returns while it resumes or fails over and the network's own
+// (see firstConnection), and a server still unreachable when the budget is spent or a failed
+// login fails the constructor. With lazy_connect it opens nothing, and the first query signs in and then makes
 // the first connection. Every connection takes its token before it dials (see
 // tokenFirstConnector).
 //
@@ -107,7 +108,7 @@ func NewDataSourceWithConfig(cfg dsconfig.DataSource) (dbCore.IDataSource, error
 			_ = ds.Close()
 			return nil, fmt.Errorf("sqlserver: cannot sign in to %s (auth: %s): %w", plan.target, plan.auth.method, err)
 		}
-		if err := pingWithRetry(context.Background(), ds.sqlDB, defaultRetry); err != nil {
+		if err := pingWithRetry(context.Background(), ds.sqlDB, firstConnection(cfg, plan.target)); err != nil {
 			_ = ds.Close()
 			return nil, connectError(plan.target, plan.auth.method, wrapServerError(err))
 		}

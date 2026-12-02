@@ -16,6 +16,7 @@ import (
 
 	mssql "github.com/microsoft/go-mssqldb"
 	dsconfig "github.com/osbits/gorgany/v2/db/sql/config"
+	"github.com/osbits/gorgany/v2/db/sql/gorm/connect"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -292,7 +293,9 @@ func TestIsTransientLoginError(t *testing.T) {
 	var timeout net.Error = timeoutError{}
 	assert.True(t, isTransient(&net.OpError{Op: "dial", Err: timeout}))
 	assert.True(t, isTransient(context.DeadlineExceeded), "an attempt that ran out of time")
-	assert.False(t, isTransient(&net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}), "nothing is listening")
+	assert.True(t, isTransient(&net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}),
+		"nothing is listening yet: what a container sees while its network is attached")
+	assert.True(t, isTransient(&net.DNSError{Err: "no such host", Name: "db.internal", IsNotFound: true}))
 	assert.False(t, isTransient(errors.New("plain")))
 }
 
@@ -343,16 +346,20 @@ func (p *pingServer) Connect(context.Context) (driver.Conn, error) {
 func (p *pingServer) Driver() driver.Driver            { return p }
 func (p *pingServer) Open(string) (driver.Conn, error) { return p.Connect(context.Background()) }
 
-// instantRetry is defaultRetry without the waiting, recording each pause it would take.
-func instantRetry(paused *[]time.Duration) retryPolicy {
-	return retryPolicy{
-		delays:         defaultRetry.delays,
-		attemptTimeout: time.Second,
-		sleep: func(_ context.Context, d time.Duration) error {
-			*paused = append(*paused, d)
-			return nil
-		},
+// instantRetry is the datasource's own policy under the default budget, without the waiting:
+// its clock moves only by the pauses it would take, each of which is recorded.
+func instantRetry(paused *[]time.Duration) connect.Policy {
+	at := time.Unix(0, 0)
+	policy := firstConnection(dsconfig.DataSource{Name: "default"}, "db.example:1433/app")
+	policy.AttemptTimeout = time.Second
+	policy.Now = func() time.Time { return at }
+	policy.Sleep = func(_ context.Context, d time.Duration) error {
+		*paused = append(*paused, d)
+		at = at.Add(d)
+		return nil
 	}
+	policy.Warn = func(string) {}
+	return policy
 }
 
 func openPing(t *testing.T, server *pingServer) *sql.DB {
@@ -380,38 +387,49 @@ func TestPingRetriesOnlyTransientErrors(t *testing.T) {
 	assert.Empty(t, paused)
 }
 
+// TestPingRetryIsBounded: the budget is the datasource's connect.retry_for, thirty seconds by
+// default, and the last pause is cut to what is left of it.
 func TestPingRetryIsBounded(t *testing.T) {
 	busy := mssql.Error{Number: 40501, Message: "The service is currently busy"}
-	server := &pingServer{errs: []error{busy, busy, busy, busy, busy, busy, busy}}
+	server := &pingServer{errs: []error{busy, busy, busy, busy, busy, busy, busy, busy, busy}}
 	var paused []time.Duration
 
 	err := pingWithRetry(ctx, openPing(t, server), instantRetry(&paused))
-	require.Error(t, err)
-	assert.Equal(t, 5, server.attempts)
-	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}, paused)
+	require.ErrorAs(t, err, new(mssql.Error), "the last error is still the server's")
+	assert.Contains(t, err.Error(), "connect.retry_for")
+	assert.Equal(t, 7, server.attempts)
+	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second,
+		8 * time.Second, 7 * time.Second}, paused)
+}
+
+// TestRetryForZeroIsOneAttempt: connect.retry_for: 0 switches the retrying off, Azure SQL's
+// errors included.
+func TestRetryForZeroIsOneAttempt(t *testing.T) {
+	resuming := mssql.Error{Number: 40613, Message: "Database is not currently available"}
+	server := &pingServer{errs: []error{resuming}}
+	cfg := dsconfig.DataSource{Connect: dsconfig.Connect{RetryFor: dsconfig.NoConnectRetry}}
+
+	policy := firstConnection(cfg, "db.example:1433/app")
+	assert.Equal(t, 30*time.Second, policy.AttemptTimeout, "one attempt is bounded as it always was")
+
+	err := pingWithRetry(ctx, openPing(t, server), policy)
+	require.ErrorAs(t, err, new(mssql.Error))
+	assert.Equal(t, 1, server.attempts)
 }
 
 func TestPingStopsWhenTheContextIsDone(t *testing.T) {
 	busy := mssql.Error{Number: 40501}
 	server := &pingServer{errs: []error{busy, busy, busy}}
 	cancelled, cancel := context.WithCancel(ctx)
-	policy := retryPolicy{delays: defaultRetry.delays, attemptTimeout: time.Second, sleep: func(context.Context, time.Duration) error {
+	var paused []time.Duration
+	policy := instantRetry(&paused)
+	policy.Sleep = func(context.Context, time.Duration) error {
 		cancel()
 		return context.Canceled
-	}}
+	}
 
 	require.Error(t, pingWithRetry(cancelled, openPing(t, server), policy))
 	assert.Equal(t, 1, server.attempts)
-}
-
-func TestSleepContextHonoursItsContext(t *testing.T) {
-	require.NoError(t, sleepContext(ctx, time.Millisecond))
-
-	cancelled, cancel := context.WithCancel(ctx)
-	cancel()
-	start := time.Now()
-	require.ErrorIs(t, sleepContext(cancelled, time.Hour), context.Canceled)
-	assert.Less(t, time.Since(start), time.Second)
 }
 
 // blockingTokens blocks every request until its context is done, and says so on entered.

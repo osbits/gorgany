@@ -198,6 +198,23 @@ func (c DatabaseConfig) datasourceConfig() map[string]any {
 	return cfg
 }
 
+// datasource is the typed config the harness opens a datasource from: datasourceConfig, parsed,
+// with the constructor's own connect retry switched off.
+//
+// A datasource keeps trying to make its first connection for connect.retry_for, thirty seconds
+// by default (dsconfig.Connect). The harness has a wait of its own, EngineWait, and it is the
+// one a test author sets: left on, the constructor's would add its thirty seconds to every
+// attempt of the harness's loop, and a suite that skips an engine that is not running would
+// take that long to say so.
+func (c DatabaseConfig) datasource() (dsconfig.DataSource, error) {
+	parsed, err := dsconfig.Parse(c.datasourceConfig())
+	if err != nil {
+		return parsed, err
+	}
+	parsed.Connect.RetryFor = dsconfig.NoConnectRetry
+	return parsed, nil
+}
+
 // trustServerCertificate is the options.trust_server_certificate a SQL Server datasource gets,
 // or "" for none; see DatabaseConfig.TrustServerCertificate.
 //

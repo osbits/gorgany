@@ -9,6 +9,81 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+Four fixes reported from production services. The ORM stores the timestamps a model declares
+the gorm way, a datasource waits for its server at boot instead of failing on the first
+refused connection, the HTTP server bounds slow headers and idle connections, and a config
+placeholder can be optional. Each changes a default; see the upgrade notes.
+
+### Added
+
+- `${VAR:-default}` in a config value marks an environment variable as optional. It resolves
+  to the default when the variable is unset or empty and logs nothing; `${VAR:-}` is the same
+  with an empty default. `${VAR}` is unchanged: a warning, or a stopped boot for a
+  security-relevant key. A security-relevant key or datasource credential
+  (`auth.jwt.secret`, `auth.session.cookie.secure`, `databases.<name>.auth.client_secret` and
+  `.certificate_password`) written with a default stops the boot whether or not the variable
+  is set, and the error does not print the default.
+- `databases.<name>.connect.retry_for` and `connect.attempt_timeout` set how patiently a
+  datasource makes its first connection, on every engine. `dsconfig.DataSource` gains
+  `Connect` and `Name`, and `db/sql/gorm/connect` holds the retry loop and the classification
+  of network errors for a driver of your own.
+- `app.server.timeout.read_header` (default `10s`) and `app.server.timeout.idle` (default
+  `120s`), and `app.ConfiguredServerTimeouts()` for an application that builds its own
+  `http.Server`.
+
+### Fixed
+
+- The ORM sets the fields gorm marks `autoCreateTime` and `autoUpdateTime`, by tag or by the
+  names `CreatedAt` and `UpdatedAt`. It builds its own `INSERT` and `UPDATE`, so gorm's
+  callbacks never ran, and both columns were stored as the Go zero time (`0001-01-01`) with no
+  error; an update wrote back whatever the entity held. On create a zero field is now set to
+  the current time and a value the caller or a `BeforeCreate` hook set is kept. On update
+  every `autoUpdateTime` field moves to the current time, also when `DirtyColumns` names only
+  other columns, and the create time is left alone. Integer fields take unix seconds, or
+  `:milli` or `:nano`. The same on Postgres, MySQL and SQL Server.
+- A datasource that cannot reach its server at boot keeps trying for `connect.retry_for`,
+  30 seconds by default, before it fails the boot. Postgres and MySQL made one attempt, so a
+  container whose network was attached a few seconds late, or a database or proxy sidecar
+  still starting, failed a rollout of a healthy application. A refused, reset or timed-out
+  connection, a name that does not resolve and a server that says it is starting, busy or
+  failing over are retried, with one warning per attempt that names the datasource and the
+  time left. A wrong password, a missing database and a certificate that does not verify
+  still fail on the first attempt. Each attempt is bounded (`connect.attempt_timeout`, 5
+  seconds on Postgres and MySQL), where a connection the network swallowed used to wait for
+  the operating system's TCP timeout.
+- The HTTP server sets `ReadHeaderTimeout` and `IdleTimeout`. It set only the read and write
+  timeouts, so a client had the whole read timeout, 60 seconds by default, to send its
+  headers, and many slow clients could hold many connections open (slowloris) wherever no
+  load balancer read the request first.
+
+### Upgrade notes
+
+- A model with a `time.Time` or integer field named `CreatedAt` or `UpdatedAt`, or tagged
+  `autoCreateTime` or `autoUpdateTime`, now has those columns written by the ORM. An
+  application that relied on `UpdatedAt` not moving on `Update`, or that writes a zero time
+  on purpose, tags the field `autoUpdateTime:false` or `autoCreateTime:false`. `BeforeCreate`
+  and `BeforeUpdate` hooks that set these fields can be removed; left in place, a value from
+  `BeforeCreate` is kept and one from `BeforeUpdate` is overwritten with the current time.
+  Rows already stored with `0001-01-01` are not repaired.
+- A database that is down now fails the boot after `connect.retry_for` (30 seconds) rather
+  than at once, with a warning per attempt, and so does a wrong host or port, which the
+  network cannot tell from a server that is not up yet. Set `connect.retry_for: 0` on a
+  datasource to make one attempt as before; tests that expect a closed port to fail fast
+  need it. `testsupport` sets it itself and keeps its own `EngineWait`. An application that
+  waits for its database in a provider of its own can remove that.
+- SQL Server's fixed boot retry (five attempts, about 15 seconds of pauses) is replaced by
+  the same `connect` block. It now also retries a refused connection and an unresolved host
+  name, and `retry_for: 0` switches all of its retrying off, Azure SQL's resume and failover
+  errors included.
+- Request headers must arrive within 10 seconds, independent of `app.server.timeout.read`,
+  and an idle keep-alive connection is closed after 120 seconds instead of after the read
+  timeout. Set `app.server.timeout.read_header` or `idle` to change either; keep `idle` above
+  the idle timeout of the proxy in front.
+- A config value that already contains `:-` inside `${…}` used to be read as a variable of
+  that whole name, and blanked with a warning. It is now a default.
+- `github.com/go-sql-driver/mysql` is a direct dependency in `go.mod`; the version is
+  unchanged.
+
 ## [2.6.1] - 2026-12-01
 
 Security release: a patched Go toolchain, and three fixes. Request binding let a client set

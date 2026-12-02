@@ -84,6 +84,9 @@ func configuredConnections() []func() (string, dbCore.IDataSource, error) {
 			if err != nil {
 				return name, nil, fmt.Errorf("database '%s': %w", name, err)
 			}
+			// Only for messages: the warning a datasource logs while it waits for its
+			// server names it the way the config does.
+			cfg.Name = name
 
 			ds, err := driver.New(cfg)
 			if err != nil {
@@ -141,6 +144,12 @@ func (p *DbProvider) Register(c core.IContainer) {
 	// Build and register every connection. One that fails to build is fatal:
 	// booting with a database silently missing turns every query against it into a
 	// nil dereference much later.
+	//
+	// "Fails to build" is no longer one refused dial. Each datasource keeps trying to make
+	// its first connection for its connect.retry_for, thirty seconds by default, while the
+	// failure is one that may pass, and warns for each attempt (dsconfig.Connect); a
+	// rollout used to fail here on a network that was a few seconds late. A database that is
+	// really down, a wrong password and a config that cannot work still end the boot.
 	connections := make(map[string]dbCore.IDataSource, len(ctors))
 	for _, ctor := range ctors {
 		name, conn, err := ctor()

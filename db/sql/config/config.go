@@ -32,6 +32,11 @@ type Pool struct {
 
 // DataSource is the driver-independent part of a datasource configuration.
 type DataSource struct {
+	// Name is the name the datasource is registered under, `default` for one. It is not a
+	// config key: the provider fills it in from the key the block sits under, and it is only
+	// ever used to name the datasource in a message. Empty is fine.
+	Name string
+
 	// Driver names the registered driver, e.g. "postgres_gorm" or "mysql_gorm".
 	Driver string
 	// Host is the server hostname.
@@ -161,6 +166,9 @@ type DataSource struct {
 	// which importing db/sql/driver/sqlserver/azuread does, and refuses the others.
 	Auth Auth
 
+	// Connect says how patiently the constructor makes the first connection.
+	Connect Connect
+
 	// Log turns on statement logging for this connection.
 	Log bool
 
@@ -272,6 +280,10 @@ func (c *DataSource) Validate() error {
 	if c.Auth.LoginTimeout < 0 {
 		return fmt.Errorf("datasource config: 'auth.login_timeout' must not be negative, got %s", c.Auth.LoginTimeout)
 	}
+	// Parse refuses a negative attempt_timeout too; a negative RetryFor is NoConnectRetry.
+	if c.Connect.AttemptTimeout < 0 {
+		return fmt.Errorf("datasource config: 'connect.attempt_timeout' must not be negative, got %s", c.Connect.AttemptTimeout)
+	}
 	switch c.Auth.TokenCache {
 	case "", TokenCacheMemory, TokenCachePersistent:
 	default:
@@ -296,7 +308,7 @@ var knownKeys = map[string]bool{
 	"options": true, "prefer_simple_protocol": true, "log": true,
 	"properties": true, "allow_unfaithful_upsert": true,
 	"instance": true, "external_schema": true, "read_only": true,
-	"lazy_connect": true, "auth": true,
+	"lazy_connect": true, "auth": true, "connect": true,
 }
 
 // Parse decodes a raw `databases.<name>` map into a DataSource.
@@ -373,6 +385,9 @@ func Parse(rawInput map[string]any) (DataSource, error) {
 		return cfg, err
 	}
 	if cfg.Auth, err = parseAuth(raw); err != nil {
+		return cfg, err
+	}
+	if cfg.Connect, err = parseConnect(raw); err != nil {
 		return cfg, err
 	}
 
@@ -741,6 +756,11 @@ var keyAliases = map[string]string{
 	"schema_owner": "external_schema",
 
 	"lazy": "lazy_connect",
+
+	"retry":           "connect.retry_for",
+	"retry_for":       "connect.retry_for",
+	"connect_retry":   "connect.retry_for",
+	"attempt_timeout": "connect.attempt_timeout",
 }
 
 // nearestKnownKey returns the top-level key closest to input; see nearestKey.
