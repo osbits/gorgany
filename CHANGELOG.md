@@ -9,10 +9,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-02
+
 Four fixes reported from production services. The ORM stores the timestamps a model declares
 the gorm way, a datasource waits for its server at boot instead of failing on the first
 refused connection, the HTTP server bounds slow headers and idle connections, and a config
-placeholder can be optional. Each changes a default; see the upgrade notes.
+placeholder can be optional. No API is removed and no database migration is needed, but each
+fix changes a default, so check the upgrade notes and the
+[2.7.0 migration guide](MIGRATION_v2.md#52-upgrading-to-v270) before deploying.
 
 ### Added
 

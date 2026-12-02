@@ -1,9 +1,11 @@
 # Migrating an app to gorgany v2
 
-> **Already on v2?** Read [§51: Upgrading to v2.6.1](#51-upgrading-to-v261) for the
-> security release's toolchain and behaviour changes, and
-> [§50: Upgrading to v2.6.0](#50-upgrading-to-v260) if you are coming from an earlier
-> v2 release, for its build requirements, ORM cancellation examples and `Init()` changes.
+> **Already on v2?** Read [§52: Upgrading to v2.7.0](#52-upgrading-to-v270) for the four
+> defaults that release changes (ORM timestamps, the wait for a database at boot, HTTP
+> server timeouts, `${VAR:-default}`). Coming from an earlier v2 release, read
+> [§51: Upgrading to v2.6.1](#51-upgrading-to-v261) for the security release's toolchain and
+> behaviour changes, and [§50: Upgrading to v2.6.0](#50-upgrading-to-v260) for its build
+> requirements, ORM cancellation examples and `Init()` changes.
 >
 > **Sections 1–49 cover v1.5.1 → v2.2.0.** A second security audit of the v2.0.0 remediation found
 > thirteen further release blockers; closing them added §35–§49, several of which are
@@ -4370,6 +4372,165 @@ go test ./...
 Then send a request with the key `"-"` to a route whose DTO has a field tagged `-`, and
 confirm the field is unchanged; and fetch a DTO route whose type embeds a struct and
 declares `AllowedFields`, and confirm only the listed fields come back.
+
+---
+
+## 52. Upgrading to v2.7.0
+
+v2.7.0 fixes four things reported from production services. It removes no API and needs no
+database/schema migration, and the toolchain is unchanged; coming from a release before
+v2.6.1, read §51 as well. Each fix changes a default, so an application behaves differently
+after the upgrade without any compile error. Check each one below before deploying.
+
+### Build and deployment requirements
+
+```bash
+go get github.com/osbits/gorgany/v2@v2.7.0
+go mod tidy
+```
+
+`github.com/go-sql-driver/mysql` is now a direct dependency of the framework, at the version
+it already used. Commit `go.mod` and `go.sum`, then rebuild and redeploy the server, CLI and
+worker binaries/images.
+
+### The ORM writes `CreatedAt` and `UpdatedAt` (behaviour)
+
+The ORM builds its own `INSERT` and `UPDATE`, so gorm's callbacks never ran, and nothing
+filled the fields gorm marks `autoCreateTime` and `autoUpdateTime`. A model that declared its
+timestamps the gorm way stored the Go zero time in both columns, with no error:
+
+```go
+type Note struct {
+    ID        int64
+    Body      string
+    CreatedAt time.Time // autoCreateTime by name
+    UpdatedAt time.Time // autoUpdateTime by name
+    SyncedAt  int64     `gorm:"autoUpdateTime:milli"`
+}
+```
+
+The ORM now sets them, by tag or by the names `CreatedAt` and `UpdatedAt`, on every engine:
+
+- **On create**, a zero field is set to the current time. A value the caller set, or a
+  `BeforeCreate` hook set, is kept.
+- **On update**, every `autoUpdateTime` field moves to the current time, whatever it held,
+  also when `EntityMeta.DirtyColumns` names only other columns. The create time is left
+  alone. An update that writes nothing is not sent and moves no time.
+- An integer field takes unix seconds, or milliseconds or nanoseconds when the tag says
+  `:milli` or `:nano`.
+- A field gorm will not write (`gorm:"->"`, `<-:update` on create, `<-:create` on update) is
+  left to the server.
+
+**How to detect whether you are affected.** Find the models:
+
+```bash
+rg -n 'CreatedAt|UpdatedAt|autoCreateTime|autoUpdateTime' --glob '*.go' .
+```
+
+For each one, decide:
+
+- A `BeforeCreate` or `BeforeUpdate` hook that set these fields can be removed. Left in
+  place, a value from `BeforeCreate` is kept and one from `BeforeUpdate` is overwritten with
+  the current time.
+- A model that must keep `UpdatedAt` still on `Update`, or that stores a zero time on
+  purpose, tags the field `gorm:"autoUpdateTime:false"` or `gorm:"autoCreateTime:false"`.
+- A column filled by a database default or trigger is unaffected only when its field is
+  tagged `gorm:"->"`; otherwise the ORM's time is now what the row holds.
+
+Rows already stored with the zero time are not repaired. Count them, then decide what they
+should hold:
+
+```sql
+SELECT count(*) FROM notes WHERE created_at < '1900-01-01';
+```
+
+### A datasource waits for its server at boot (behaviour)
+
+Postgres and MySQL made one attempt at their first connection, so a container whose network
+was attached a few seconds late, or a database or proxy sidecar still starting, failed a
+rollout of a healthy application. Every engine now keeps trying for `connect.retry_for`
+before it fails the boot:
+
+```yaml
+databases:
+  default:
+    connect:
+      retry_for: 30s        # the whole budget, and the default; 0 makes one attempt
+      attempt_timeout: 5s   # one attempt; the default on Postgres and MySQL, 30s on SQL Server
+```
+
+A refused, reset or timed-out connection, a name that does not resolve and a server that
+says it is starting, busy or failing over are retried, with one warning per attempt. A wrong
+password, a missing database and a certificate that does not verify still fail on the first
+attempt. [DEPLOYMENT.md](docs/DEPLOYMENT.md) has the full rules.
+
+**How to detect whether you are affected.** Every application with a datasource is:
+
+- **A database that is down now fails the boot after 30 seconds, not at once**, and so does
+  a wrong host or port, which the network cannot tell from a server that is not up yet. Give
+  the orchestrator's startup probe at least `retry_for` plus `attempt_timeout`.
+- **A test that expects a closed port to fail fast** now waits for the budget. Set
+  `connect.retry_for: 0` on its datasource. `testsupport` sets it itself and keeps its own
+  `EngineWait`.
+- **A provider of your own that waits for the database** before the framework connects can
+  be removed.
+- **SQL Server**: the fixed boot retry (five attempts, about 15 seconds of pauses) is
+  replaced by the same `connect` block. It now also retries a refused connection and an
+  unresolved host name, and `retry_for: 0` switches all of its retrying off, Azure SQL's
+  resume and failover errors included.
+
+`lazy_connect: true` is unchanged: it connects on the first query, so there is nothing to
+retry at boot.
+
+### The HTTP server bounds headers and idle connections (behaviour, security)
+
+The server set only its read and write timeouts, so a client had the whole read timeout, 60
+seconds by default, to send its headers, and many slow clients could hold many connections
+open (slowloris) wherever no load balancer read the request first. Two timeouts are added
+under `app.server.timeout`:
+
+| Key | Default | Bounds |
+|---|---|---|
+| `read_header` | `10s` | Reading a request's headers, independent of `read` |
+| `idle` | `120s` | A keep-alive connection waiting for its next request |
+
+**How to detect whether you are affected.** A client that takes more than 10 seconds to
+send its headers is disconnected; raise `read_header` if you have one. An idle keep-alive
+connection used to be closed after the read timeout and is now closed after 120 seconds.
+Keep `idle` above the idle timeout of the proxy in front, so that the proxy closes an idle
+connection first. An application that builds its own `http.Server` is unchanged, and can
+take the same values from `app.ConfiguredServerTimeouts()`.
+
+### `${VAR:-default}` is a default (behaviour)
+
+A config placeholder can now be optional: `${VAR:-default}` resolves to the default when the
+variable is unset or empty, and logs nothing. `${VAR}` is unchanged.
+
+**How to detect whether you are affected.** Only a config file that already contains `:-`
+inside `${…}` behaves differently. It used to be read as a variable of that whole name, and
+blanked with a warning; it is now a default:
+
+```bash
+rg -n '\$\{[^}]*:-' config/
+```
+
+A security-relevant key or datasource credential (`auth.jwt.secret`,
+`auth.session.cookie.secure`, `databases.<name>.auth.client_secret` and
+`.certificate_password`) written with a default stops the boot, whether or not the variable
+is set. Write those as plain `${VAR}`.
+
+### Upgrade checks
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+```
+
+Then create and update a row of a model with `CreatedAt` and `UpdatedAt` and confirm both
+columns hold real times; start the application with its database stopped and confirm it
+warns once per attempt and fails after `connect.retry_for`; and start the database a few
+seconds after the application and confirm the boot succeeds.
 
 ---
 
