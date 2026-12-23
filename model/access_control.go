@@ -462,7 +462,7 @@ func (rbac *RoleBasedAccessControl) validateFieldAccess(ctx context.Context, use
 	}
 
 	// Get field configuration
-	fieldConfig, exists := rbac.config.FieldAccess[strings.ToLower(field)]
+	fieldConfig, exists := rbac.config.fieldAccess(field)
 	if !exists {
 		// If no specific field config, check domain-level access
 		return rbac.validateDomainLevelAccess(ctx, operation, userRoles)
@@ -914,6 +914,34 @@ func (acc *AccessControlConfig) IsOperatorAllowed(operator string) bool {
 	return false
 }
 
+// fieldAccess returns the rule for a field, whatever the case of its key.
+//
+// AddFieldAccess lower-cases its keys, but a map literal or a config decoded from JSON keeps
+// the ones it was written with. A lookup of the lower-case name alone missed "Email", and a
+// field with no rule falls back to domain-level access, so the restriction was skipped.
+//
+// The keys are compared here rather than rewritten once, because the map belongs to the
+// application, which may share it between access controls or add to it later. Of several
+// spellings of one field the lower-case key wins, then the first in byte order, so the answer
+// does not depend on map order.
+func (acc *AccessControlConfig) fieldAccess(field string) (FieldAccessConfig, bool) {
+	lower := strings.ToLower(field)
+	if rule, ok := acc.FieldAccess[lower]; ok {
+		return rule, true
+	}
+
+	match, found := "", false
+	for key := range acc.FieldAccess {
+		if strings.ToLower(key) == lower && (!found || key < match) {
+			match, found = key, true
+		}
+	}
+	if !found {
+		return FieldAccessConfig{}, false
+	}
+	return acc.FieldAccess[match], true
+}
+
 // AddFieldAccess adds field access configuration
 func (acc *AccessControlConfig) AddFieldAccess(field string, operations map[string]OperationConfig) {
 	acc.FieldAccess[strings.ToLower(field)] = FieldAccessConfig{
@@ -1020,7 +1048,7 @@ func (rbac *RoleBasedAccessControl) canReadField(ctx context.Context, userCache 
 	}
 
 	// Get field configuration
-	fieldConfig, exists := rbac.config.FieldAccess[strings.ToLower(field)]
+	fieldConfig, exists := rbac.config.fieldAccess(field)
 	if !exists {
 		// If no specific field config, check domain-level access
 		domainConfig, exists := rbac.config.DomainOperations["read"]
@@ -1075,7 +1103,7 @@ func (rbac *RoleBasedAccessControl) canReadField(ctx context.Context, userCache 
 
 // ownerRuleFor returns the `owner` operation a field declares, if it declares one.
 func (rbac *RoleBasedAccessControl) ownerRuleFor(field string) (OperationConfig, bool) {
-	fieldConfig, exists := rbac.config.FieldAccess[strings.ToLower(field)]
+	fieldConfig, exists := rbac.config.fieldAccess(field)
 	if !exists {
 		return OperationConfig{}, false
 	}
@@ -1305,7 +1333,7 @@ func (rbac *RoleBasedAccessControl) GetReadableFieldsForCollection(ctx context.C
 	// rather than per entity, since field-level permissions are typically consistent
 	for _, field := range allFields {
 		// Check if the field is generally readable by this user
-		fieldConfig, exists := rbac.config.FieldAccess[strings.ToLower(field)]
+		fieldConfig, exists := rbac.config.fieldAccess(field)
 		if !exists {
 			// If no specific field config, check domain-level access
 			domainConfig, exists := rbac.config.DomainOperations["read"]
@@ -1429,7 +1457,7 @@ func (rbac *RoleBasedAccessControl) inheritedFieldPermissions(userCache *UserCon
 
 	// Check each field for read access with inheritance
 	for _, field := range allFields {
-		fieldConfig, exists := rbac.config.FieldAccess[strings.ToLower(field)]
+		fieldConfig, exists := rbac.config.fieldAccess(field)
 		if !exists {
 			// No field config - inherit from entity roles
 			if rbac.hasAnyRole(userCache.roles, entityRoles) {

@@ -67,7 +67,7 @@ first commit.
    - `pkg/provider/domains.go`: delete the `domain.Note` line by hand first, because the
      console does not compile while the file names a type that is gone. Once your new entity
      exists, start the dev database and run `go run ./cmd/cli domains:register` (see
-     "Generated code" for the v2.2.1 caveats);
+     "Generated code");
    - `publicAPI` in `routes_test.go`, the `paths` in `api/openapi.yaml`, and `api/routes.txt`
      (`go test ./pkg/provider -run TestRouteInventory -update`);
    - `test/e2e/notes_test.go`; `test/e2e/security_test.go`, whose three tests POST to

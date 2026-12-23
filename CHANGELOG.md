@@ -25,6 +25,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `{"LimitedFieldsMarshaller": {...}, "Entity": {...}, ...}` to the DTO's own.
 - `LangMiddleware` redirected to another site for a path such as `/en//evil.example` or
   `/en/%5Cevil.example`. The target is now always a path on the same host, and is escaped.
+- A `FieldAccess` rule applies whatever the case of its key. Lookups use the lower-case name,
+  which `AddFieldAccess` stores, but a map literal or a config decoded from JSON kept a key
+  such as `"Email"`. The rule was never found, and the field fell back to domain-level access.
+  **Upgrade note:** a rule that was silently skipped now takes effect, so a request that used
+  to pass may be refused; check any config with upper-case keys.
+- `github.com/go-chi/chi/v5` moves to 5.5.0 for GO-2026-6823 (client IP spoofing in
+  `ClientIPFromXFF`) and GO-2026-6824. The framework calls neither function, but an application
+  that uses chi's middleware gets the framework's version. The app template moves to it too,
+  and from gorgany v2.2.1 to v2.7.0.
 - Rate limits could be bypassed behind a reverse proxy, and `message.Request().IP()` returned
   whatever address the caller put in a header. With `TrustForwardedFor` (or
   `CsrfController.TrustRateLimitForwardedFor`) set, `RateLimitMiddleware` keyed on the left-most

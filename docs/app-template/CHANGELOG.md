@@ -14,6 +14,9 @@ the release can be rolled back without restoring a backup.
 
 ### Deployment notes
 
+- The framework moves from v2.2.1 to v2.7.0 for its security fixes. An application already
+  started from this template should read the framework's `CHANGELOG.md` for every release in
+  between before it upgrades.
 - Build with Go 1.26.12 and the updated dependencies to receive the October to
   December 2026 security fixes. The minimum Go version is now 1.26. Rebuild and redeploy
   the image; updating module files alone does not patch an existing binary.
