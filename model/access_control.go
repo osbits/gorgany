@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/osbits/gorgany/v2/app/core"
 	dbCore "github.com/osbits/gorgany/v2/db/sql/core"
@@ -914,32 +915,74 @@ func (acc *AccessControlConfig) IsOperatorAllowed(operator string) bool {
 	return false
 }
 
-// fieldAccess returns the rule for a field, whatever the case of its key.
+// fieldAccess returns the rule for a field, whichever way the name is written.
 //
 // AddFieldAccess lower-cases its keys, but a map literal or a config decoded from JSON keeps
-// the ones it was written with. A lookup of the lower-case name alone missed "Email", and a
-// field with no rule falls back to domain-level access, so the restriction was skipped.
+// the ones it was written with, and a request may name a field by its Go name or by its
+// column: gorm resolves PasswordHash and password_hash to the same one. A field with no rule
+// falls back to domain-level access, so a spelling that missed its rule skipped the
+// restriction. See foldFieldName for what counts as the same name.
 //
 // The keys are compared here rather than rewritten once, because the map belongs to the
-// application, which may share it between access controls or add to it later. Of several
-// spellings of one field the lower-case key wins, then the first in byte order, so the answer
-// does not depend on map order.
+// application, which may share it between access controls or add to it later. The exact
+// lower-case key wins, then a key that differs only in case, then any other spelling, each
+// time the first in byte order, so the answer does not depend on map order.
 func (acc *AccessControlConfig) fieldAccess(field string) (FieldAccessConfig, bool) {
 	lower := strings.ToLower(field)
 	if rule, ok := acc.FieldAccess[lower]; ok {
 		return rule, true
 	}
 
-	match, found := "", false
+	folded := foldFieldName(field)
+	sameCase, sameName := "", ""
+	foundCase, foundName := false, false
 	for key := range acc.FieldAccess {
-		if strings.ToLower(key) == lower && (!found || key < match) {
-			match, found = key, true
+		switch {
+		case strings.ToLower(key) == lower:
+			if !foundCase || key < sameCase {
+				sameCase, foundCase = key, true
+			}
+		case foldFieldName(key) == folded:
+			if !foundName || key < sameName {
+				sameName, foundName = key, true
+			}
 		}
 	}
-	if !found {
-		return FieldAccessConfig{}, false
+
+	switch {
+	case foundCase:
+		return acc.FieldAccess[sameCase], true
+	case foundName:
+		return acc.FieldAccess[sameName], true
 	}
-	return acc.FieldAccess[match], true
+	return FieldAccessConfig{}, false
+}
+
+// foldFieldName reduces the spellings of one field to one: PasswordHash, password_hash,
+// users.password_hash and "password_hash" are all passwordhash.
+func foldFieldName(name string) string {
+	name = name[strings.LastIndexByte(name, '.')+1:]
+	return strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return unicode.ToLower(r)
+		}
+		return -1
+	}, name)
+}
+
+// ruledNames returns the names of one field that have a rule. A field whose column is set by
+// a tag has two names that no spelling rule connects, so a caller that knows both asks here.
+func (rbac *RoleBasedAccessControl) ruledNames(names ...string) []string {
+	var ruled []string
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		if _, ok := rbac.config.fieldAccess(name); ok {
+			ruled = append(ruled, name)
+		}
+	}
+	return ruled
 }
 
 // AddFieldAccess adds field access configuration
@@ -1485,9 +1528,14 @@ func (rbac *RoleBasedAccessControl) inheritedFieldPermissions(userCache *UserCon
 		fieldRoles := operationConfig.RequiredRoles
 		if len(fieldRoles) == 0 {
 			fieldRoles = entityRoles // Inherit from entity
-		} else {
-			// Field roles can only restrict, not expand entity access
+		} else if len(entityRoles) > 0 {
+			// Field roles can only restrict, not expand entity access. No role in common
+			// means nobody qualifies. It used to read as "no roles required" below, and the
+			// field was handed to everyone.
 			fieldRoles = rbac.intersectRoles(entityRoles, fieldRoles)
+			if len(fieldRoles) == 0 {
+				continue
+			}
 		}
 
 		// Check if user has any of the effective roles

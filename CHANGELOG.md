@@ -25,11 +25,32 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `{"LimitedFieldsMarshaller": {...}, "Entity": {...}, ...}` to the DTO's own.
 - `LangMiddleware` redirected to another site for a path such as `/en//evil.example` or
   `/en/%5Cevil.example`. The target is now always a path on the same host, and is escaped.
-- A `FieldAccess` rule applies whatever the case of its key. Lookups use the lower-case name,
-  which `AddFieldAccess` stores, but a map literal or a config decoded from JSON kept a key
-  such as `"Email"`. The rule was never found, and the field fell back to domain-level access.
-  **Upgrade note:** a rule that was silently skipped now takes effect, so a request that used
-  to pass may be refused; check any config with upper-case keys.
+- A `FieldAccess` rule applies however its key and the request spell the field. A key such as
+  `"Email"` from a map literal or JSON was never found, and a rule on `PasswordHash` was
+  missed by a request that filtered or sorted on `password_hash`, or the other way round. The
+  field then fell back to domain-level access. Names now match without regard to case,
+  underscores or a table prefix, and `NewFilterWithAccess` also checks the name a `column:` tag
+  gives. `NewPaginationParamsWithAccess` has no model to read tags from, so for such a column
+  write a rule under both names. **Upgrade note:** a rule that was silently skipped now takes
+  effect, so a request that used to pass may be refused.
+- `GetInheritedFieldPermissions` and `GetAccessibleEntitiesWithFields` listed a field to every
+  caller when its required roles and the domain's had none in common, the domain having none
+  included. With no domain roles the field's own now decide, and with nothing in common nobody
+  gets the field. **Upgrade note:** a field whose roles do not overlap with the domain's is no
+  longer listed; give the two a role in common.
+- `RateLimitMiddleware` keys on the route pattern instead of the path. On `/{lang}/login`,
+  `/aa/login` and `/ab/login` each had a budget of their own, so a client was never limited.
+  Requests that match no route share one bucket per client. **Upgrade note:** every value of a
+  path parameter now shares one budget, so raise a limit that relied on one per value, or set
+  `KeyFunc`.
+- `github.com/jackc/pgx/v5` moves to 5.13.0 (GHSA-j38q-h3ph-jjpq, SQL injection in
+  simple-protocol batches; GHSA-95fj-3fxw-g62g, `require_auth` bypass; GHSA-w9rp-vfrh-q8vv, a
+  panic on malformed rows), `github.com/go-sql-driver/mysql` to 1.11.0 (GHSA-9qjq-77h9-895w, a
+  crash before TLS starts; GHSA-4v5x-9mc8-gr98) and `github.com/gabriel-vasile/mimetype` to
+  1.4.16 (GHSA-jjmc-jx7j-hp68, CPU exhaustion). `govulncheck` reports none of them.
+  **Upgrade note:** pgx 5.11 returns `timestamptz` values read under the simple protocol in the
+  local time zone, as it always did otherwise, and refuses impossible dates; the MySQL driver
+  supports MySQL 8.0 and MariaDB 10.11 upwards.
 - `github.com/go-chi/chi/v5` moves to 5.5.0 for GO-2026-6823 (client IP spoofing in
   `ClientIPFromXFF`) and GO-2026-6824. The framework calls neither function, but an application
   that uses chi's middleware gets the framework's version. The app template moves to it too,

@@ -54,12 +54,14 @@ Two details of the route half that matter:
 
 - The method is part of the key, so `GET /widgets` and `POST /widgets` have separate
   budgets.
-- Numeric and UUID-shaped path segments collapse to `*`, so `/widgets/1`, `/widgets/2`
-  and `/widgets/3` share one bucket. Without that, walking ids would bypass the limit
-  entirely.
+- The route is its pattern, so `/widgets/1` and `/widgets/2` share the bucket of
+  `/widgets/{id}`, and `/en/login` and `/de/login` that of `/{lang}/login`. Keyed on the path,
+  walking the values of a parameter would bypass the limit entirely.
 
-  The chi route *pattern* would be the ideal key, but it is not reachable from the message
-  scope. This is the closest approximation available.
+Requests that match no route share one bucket per client. A limiter registered as a filter sees
+the path before later filters rewrite it, so register it after `CaseSensitiveMiddleware` and
+`SupportEndSlashMiddleware`; before them, a path they would still correct lands in that shared
+bucket.
 
 To key on something else — a tenant, an API key, a username from the body — set
 `KeyFunc`:

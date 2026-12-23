@@ -181,12 +181,37 @@ func NewFilter(field string, operator string, value string, domain any) (*Filter
 func NewFilterWithAccess(field string, operator string, value string, domain any, accessControl AccessControl, ctx context.Context) (*Filter, error) {
 	// Validate access control
 	if accessControl != nil {
-		if err := accessControl.ValidateFilterAccess(ctx, field, operator); err != nil {
-			return nil, fmt.Errorf("Filter: %w", err)
+		for _, name := range filterRuleNames(field, domain, accessControl) {
+			if err := accessControl.ValidateFilterAccess(ctx, name, operator); err != nil {
+				return nil, fmt.Errorf("Filter: %w", err)
+			}
 		}
 	}
 
 	return NewFilter(field, operator, value, domain)
+}
+
+// filterRuleNames returns the names to check a filter's field under: each of its names, Go or
+// column, that has a rule, or the requested one when none has. NewFilter accepts both names,
+// so a rule on PasswordHash has to hold for a request that filters on its column.
+func filterRuleNames(field string, domain any, accessControl AccessControl) []string {
+	rules, ok := accessControl.(interface {
+		ruledNames(names ...string) []string
+	})
+	if !ok {
+		return []string{field}
+	}
+
+	names := []string{field}
+	if sc := cache.GetDomainSchemeCache().ParseDomain(domain); sc != nil {
+		if f := sc.LookUpField(field); f != nil {
+			names = []string{f.Name, f.DBName}
+		}
+	}
+	if ruled := rules.ruledNames(names...); len(ruled) > 0 {
+		return ruled
+	}
+	return []string{field}
 }
 
 func (thiz Filter) GetValue() any {

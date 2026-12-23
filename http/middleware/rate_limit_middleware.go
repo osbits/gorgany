@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/osbits/gorgany/v2/app/core"
 	grghttp "github.com/osbits/gorgany/v2/http"
 	"github.com/osbits/gorgany/v2/service/dto"
@@ -243,10 +244,16 @@ func (thiz *RateLimitMiddleware) proxies() *grghttp.TrustedProxies {
 // routeKey identifies the route, so exhausting the budget on one endpoint does not lock
 // a client out of the whole app.
 //
-// The chi route *pattern* would be the ideal key — /widgets/{id} rather than
-// /widgets/17 — but it is not reachable from the message scope, and using the raw path
-// would give every id its own bucket. Method plus path with numeric and UUID-shaped
-// segments collapsed is the closest approximation available here.
+// It is the method and the chi route pattern, /{lang}/login rather than /en/login. Keyed on
+// the path, every value of a parameter had a bucket of its own, so a client that changed a
+// parameter the handler does not check was never limited.
+//
+// A path that matches no route shares one bucket per client. It is not keyed on the path,
+// because a filter that runs after this one may still rewrite it, to lower case for one, and
+// each spelling would then be a new bucket for the same route.
+//
+// Outside a chi router there is no pattern, and the path is used with its numeric and
+// UUID-shaped segments collapsed.
 func routeKey(message core.HttpMessage) string {
 	req := message.Request()
 	if req == nil {
@@ -258,6 +265,13 @@ func routeKey(message core.HttpMessage) string {
 		return "unknown"
 	}
 
+	if route := chi.RouteContext(raw.Context()); route != nil {
+		if pattern := routePattern(route, raw); pattern != "" {
+			return raw.Method + " " + pattern
+		}
+		return "unmatched"
+	}
+
 	segments := strings.Split(raw.URL.Path, "/")
 	for i, segment := range segments {
 		if looksLikeAnIdentifier(segment) {
@@ -266,6 +280,29 @@ func routeKey(message core.HttpMessage) string {
 	}
 
 	return raw.Method + " " + strings.Join(segments, "/")
+}
+
+// routePattern is the pattern of the route a request matches, or "" when it matches none.
+//
+// A middleware attached to a route runs after routing and finds the pattern in the context. A
+// filter runs before it, so the router is asked which route it would choose.
+func routePattern(route *chi.Context, raw *http.Request) string {
+	if pattern := route.RoutePattern(); pattern != "" {
+		return pattern
+	}
+	if route.Routes == nil {
+		return ""
+	}
+
+	// The path chi itself routes on.
+	path := raw.URL.RawPath
+	if path == "" {
+		path = raw.URL.Path
+	}
+	if path == "" {
+		path = "/"
+	}
+	return route.Routes.Find(chi.NewRouteContext(), raw.Method, path)
 }
 
 // looksLikeAnIdentifier reports whether a path segment is probably a parameter value
