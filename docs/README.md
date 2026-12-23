@@ -7,7 +7,7 @@
 | [PROJECT_STRUCTURE.md](PROJECT_STRUCTURE.md) | The recommended layout: `cmd/app` and `cmd/cli`, the composition root, what goes where, import rules, generated code, migrations, the docs an app keeps |
 | [APP_TESTING.md](APP_TESTING.md) | Test tiers and build tags, route-contract tests, the integration tier, the e2e harness against the production image |
 | [API_CONTRACT.md](API_CONTRACT.md) | `api/openapi.yaml` and `api/routes.txt`, the tests that keep them true, the envelope, versioning |
-| [DEPLOYMENT.md](DEPLOYMENT.md) | The image, ignore files, configuration and `${VAR}` placeholders, the Makefile, the pipeline, releasing with migrations, the boot connection retry, server timeouts, health |
+| [DEPLOYMENT.md](DEPLOYMENT.md) | The image, ignore files, configuration and `${VAR}` placeholders, the Makefile, the pipeline, releasing with migrations, the boot connection retry, server timeouts, reverse proxies, health |
 | [app-template/](app-template/) | A working application in that layout. It builds and lints clean, and its unit, integration and e2e tiers pass. To start a service from it, follow "Starting a new service from the template" in PROJECT_STRUCTURE.md |
 
 ## Framework features
@@ -19,7 +19,7 @@
 | [TESTING.md](TESTING.md) | The `testsupport` database harness: isolation strategies, Postgres, MySQL and SQL Server, skip-or-fail, the targets it refuses; running the framework's live suite, SQL Server included |
 | [VALIDATION.md](VALIDATION.md) | The validation error shape a client receives, the message catalog, and localisation |
 | [CSRF.md](CSRF.md) | The client contract: fetch on boot, re-read the header, send on every mutating request |
-| [RATE_LIMITING.md](RATE_LIMITING.md) | The token-bucket middleware, its bucket key, and the per-instance caveat |
+| [RATE_LIMITING.md](RATE_LIMITING.md) | The token-bucket middleware, its bucket key behind a proxy, and the per-instance caveat |
 | [SPA.md](SPA.md) | Serving a built single-page app: fallback, caching, exclusions, traversal |
 
 ## Maintaining the framework

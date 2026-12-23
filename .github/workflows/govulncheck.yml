@@ -34,7 +34,11 @@ jobs:
       # filter in here when you do. An exception with no expiry is a permanent waiver nobody
       # revisits.
       - name: scan
-        run: govulncheck ./... 2>&1 | tee govulncheck.log
+        # pipefail, because the default shell is `bash -e` and the step would otherwise take
+        # tee's exit code: the scan listed reachable vulnerabilities and the job stayed green.
+        run: |
+          set -o pipefail
+          govulncheck ./... 2>&1 | tee govulncheck.log
 
       - uses: actions/upload-artifact@v4
         if: always()

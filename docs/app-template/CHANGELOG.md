@@ -14,8 +14,8 @@ the release can be rolled back without restoring a backup.
 
 ### Deployment notes
 
-- Build with Go 1.26.11 and the updated dependencies to receive the October and
-  November 2026 security fixes. The minimum Go version is now 1.26. Rebuild and redeploy
+- Build with Go 1.26.12 and the updated dependencies to receive the October to
+  December 2026 security fixes. The minimum Go version is now 1.26. Rebuild and redeploy
   the image; updating module files alone does not patch an existing binary.
 - New migration `20260926_120000.create_notes_and_users`, and a new reference seeder
   `welcome_note`. The deploy runs `backup`, `migrate` and `seed` before the new version

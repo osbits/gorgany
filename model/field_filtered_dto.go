@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 
 	"github.com/osbits/gorgany/v2/app/core"
 )
@@ -36,36 +37,36 @@ func NewFieldFilteredDto(dto interface{}, accessControl AccessControl, ctx conte
 // the fields are not cached here on purpose, because the DTO wrapper is per row and would
 // have nowhere to cache them that the next row could see.
 func (ffd *FieldFilteredDto) MarshalJSON() ([]byte, error) {
+	// A DTO with an allowlist of its own is held to that as well as to the access control.
+	if marshaller, ok := ffd.dto.(core.LimitedFieldsMarshaller); ok {
+		return json.Marshal(NewFieldFilteringMarshaller(marshaller, ffd.accessControl, ffd.ctx, ffd.entity))
+	}
+
 	// Get readable fields for the current user
 	readableFields := ffd.accessControl.GetReadableFields(ffd.ctx, ffd.entity)
 
-	// Create a new DTO instance to avoid modifying the original
-	dtoValue := reflect.ValueOf(ffd.dto)
+	return marshalReadableFields(ffd.dto, readableFields)
+}
+
+// marshalReadableFields marshals a copy of dto that holds only the readable fields, so the
+// original is not modified and a field left out ships as its zero value.
+func marshalReadableFields(dto interface{}, readableFields []string) ([]byte, error) {
+	dtoValue := reflect.ValueOf(dto)
 	if dtoValue.Kind() == reflect.Ptr {
+		if dtoValue.IsNil() {
+			return []byte("null"), nil
+		}
 		dtoValue = dtoValue.Elem()
 	}
 
-	// Create a new instance of the same type
 	newDto := reflect.New(dtoValue.Type()).Interface()
+	copyReadableFields(dto, newDto, readableFields)
 
-	// Copy only the readable fields
-	ffd.copyReadableFields(ffd.dto, newDto, readableFields)
-
-	// Use the existing DTO marshaling logic with field filtering
-	if marshaller, ok := newDto.(core.LimitedFieldsMarshaller); ok {
-		// Create a field filtering marshaller
-		fieldFilteringMarshaller := NewFieldFilteringMarshaller(marshaller, ffd.accessControl, ffd.ctx, ffd.entity)
-
-		// Use the field filtering marshaller for JSON marshaling
-		return json.Marshal(fieldFilteringMarshaller)
-	}
-
-	// Fallback to standard JSON marshaling
 	return json.Marshal(newDto)
 }
 
 // copyReadableFields copies only the readable fields from source to destination
-func (ffd *FieldFilteredDto) copyReadableFields(source, dest interface{}, readableFields []string) {
+func copyReadableFields(source, dest interface{}, readableFields []string) {
 	sourceValue := reflect.ValueOf(source)
 	destValue := reflect.ValueOf(dest)
 
@@ -79,10 +80,11 @@ func (ffd *FieldFilteredDto) copyReadableFields(source, dest interface{}, readab
 	sourceType := sourceValue.Type()
 	destType := destValue.Type()
 
-	// Create a map of readable field names for quick lookup
+	// Create a map of readable field names for quick lookup. Lower case, because the access
+	// control stores its field names that way and AllowedFields is case-insensitive too.
 	readableMap := make(map[string]bool)
 	for _, field := range readableFields {
-		readableMap[field] = true
+		readableMap[strings.ToLower(field)] = true
 	}
 
 	// Copy fields that are readable
@@ -91,7 +93,7 @@ func (ffd *FieldFilteredDto) copyReadableFields(source, dest interface{}, readab
 		fieldName := sourceField.Name
 
 		// Check if this field is readable
-		if !readableMap[fieldName] {
+		if !readableMap[strings.ToLower(fieldName)] {
 			continue
 		}
 
@@ -202,6 +204,54 @@ func NewFieldFilteringMarshaller(marshaller core.LimitedFieldsMarshaller, access
 		Ctx:                     ctx,
 		Entity:                  entity,
 	}
+}
+
+// MarshalJSON writes the wrapped DTO, holding only the fields that both the access control and
+// the DTO's own AllowedFields admit.
+//
+// Without it encoding/json wrote this struct's exported fields instead, and Entity, normally
+// the signed-in user with its password hash, went out in the response. The receiver is a
+// value so that a FieldFilteringMarshaller passed by value is covered too.
+func (ffm FieldFilteringMarshaller) MarshalJSON() ([]byte, error) {
+	if ffm.LimitedFieldsMarshaller == nil {
+		return []byte("null"), nil
+	}
+	if value := reflect.ValueOf(ffm.LimitedFieldsMarshaller); value.Kind() == reflect.Ptr && value.IsNil() {
+		return []byte("null"), nil
+	}
+
+	own := ffm.LimitedFieldsMarshaller.AllowedFields()
+	fields := own
+	if ffm.AccessControl != nil {
+		fields = intersectFields(ffm.AllowedFields(), own)
+	} else if allowsEveryField(own) {
+		return json.Marshal(ffm.LimitedFieldsMarshaller)
+	}
+
+	return marshalReadableFields(ffm.LimitedFieldsMarshaller, fields)
+}
+
+// allowsEveryField reports whether an AllowedFields list is the ["*"] wildcard.
+func allowsEveryField(allowed []string) bool {
+	return len(allowed) > 0 && allowed[0] == "*"
+}
+
+// intersectFields returns the readable fields that a DTO's AllowedFields list also names.
+func intersectFields(readable []string, allowed []string) []string {
+	if allowsEveryField(allowed) {
+		return readable
+	}
+
+	var both []string
+	for _, field := range readable {
+		for _, name := range allowed {
+			if strings.EqualFold(field, name) {
+				both = append(both, field)
+				break
+			}
+		}
+	}
+	return both
 }
 
 // AllowedFields returns the fields allowed for the current user

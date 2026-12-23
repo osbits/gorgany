@@ -293,36 +293,64 @@ func (thiz *MockDBConnection) Close() error {
 	return nil
 }
 
+// TestHTTPRequestScope_IP. IP used to return the first X-Forwarded-For entry, else X-Real-IP,
+// from any caller. It now answers under DefaultTrustedProxies, which trusts no proxy until
+// one is configured.
 func TestHTTPRequestScope_IP(t *testing.T) {
+	previous := SetDefaultTrustedProxies(nil)
+	t.Cleanup(func() { SetDefaultTrustedProxies(previous) })
+
 	tests := []struct {
 		name       string
+		trusted    *TrustedProxies
 		headers    map[string]string
 		remoteAddr string
 		expectedIP string
 	}{
 		{
-			name: "X-Forwarded-For header",
-			headers: map[string]string{
-				"X-Forwarded-For": "192.168.1.1, 10.0.0.1",
-			},
-			expectedIP: "192.168.1.1",
+			name:       "X-Forwarded-For with no proxy trusted",
+			headers:    map[string]string{"X-Forwarded-For": "192.168.1.1, 10.0.0.1"},
+			remoteAddr: "192.0.2.1:1234",
+			expectedIP: "192.0.2.1",
 		},
 		{
-			name: "X-Real-IP header",
-			headers: map[string]string{
-				"X-Real-IP": "192.168.1.2",
-			},
-			expectedIP: "192.168.1.2",
+			name:       "X-Real-IP with no proxy trusted",
+			headers:    map[string]string{"X-Real-IP": "192.168.1.2"},
+			remoteAddr: "192.0.2.1:1234",
+			expectedIP: "192.0.2.1",
 		},
 		{
 			name:       "RemoteAddr",
 			remoteAddr: "192.168.1.3:8080",
 			expectedIP: "192.168.1.3",
 		},
+		{
+			name:       "X-Forwarded-For from a trusted proxy",
+			trusted:    MustTrustedProxies([]string{"10.0.0.0/8"}, ForwardedForHeader),
+			headers:    map[string]string{"X-Forwarded-For": "192.168.1.1, 203.0.113.9, 10.0.0.1"},
+			remoteAddr: "10.0.0.2:8080",
+			expectedIP: "203.0.113.9",
+		},
+		{
+			name:       "X-Real-IP from a trusted proxy",
+			trusted:    MustTrustedProxies([]string{"10.0.0.2"}, RealIPHeader),
+			headers:    map[string]string{"X-Real-IP": "203.0.113.8", "X-Forwarded-For": "192.168.1.1"},
+			remoteAddr: "10.0.0.2:8080",
+			expectedIP: "203.0.113.8",
+		},
+		{
+			name:       "X-Forwarded-For from a peer that is not trusted",
+			trusted:    MustTrustedProxies([]string{"10.0.0.0/8"}, ForwardedForHeader),
+			headers:    map[string]string{"X-Forwarded-For": "203.0.113.9"},
+			remoteAddr: "198.51.100.4:8080",
+			expectedIP: "198.51.100.4",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			SetDefaultTrustedProxies(tt.trusted)
+
 			req := httptest.NewRequest("GET", "/", nil)
 			for k, v := range tt.headers {
 				req.Header.Set(k, v)

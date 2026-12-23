@@ -9,6 +9,90 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Security
+
+- Build with Go 1.26.12 to address GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051 and
+  GO-2026-7052 in `net/http` and `mime/multipart`, which multipart parsing, form parsing and
+  outgoing requests reach. `golang.org/x/net` moves to 0.64.0 for the last two. The toolchain
+  directive, the e2e image and the app template pin 1.26.12. Rebuild deployed binaries and
+  images.
+- `FieldFilteredDto`, `FieldFilteredCollection` and `FieldFilteredPagination` put the entity
+  they were given, normally the signed-in user with its password hash, in the response when
+  the DTO implements `LimitedFieldsMarshaller`. `FieldFilteringMarshaller` had no
+  `MarshalJSON`, so `encoding/json` wrote its own exported fields. It now writes the DTO
+  alone, holding only the fields both the access control and the DTO's `AllowedFields` admit;
+  the others are zero, as for any other filtered DTO. The response shape changes from
+  `{"LimitedFieldsMarshaller": {...}, "Entity": {...}, ...}` to the DTO's own.
+- `LangMiddleware` redirected to another site for a path such as `/en//evil.example` or
+  `/en/%5Cevil.example`. The target is now always a path on the same host, and is escaped.
+- Rate limits could be bypassed behind a reverse proxy, and `message.Request().IP()` returned
+  whatever address the caller put in a header. With `TrustForwardedFor` (or
+  `CsrfController.TrustRateLimitForwardedFor`) set, `RateLimitMiddleware` keyed on the left-most
+  `X-Forwarded-For` entry from any peer. A proxy that appends to the header, such as nginx's
+  `$proxy_add_x_forwarded_for` or AWS ALB, leaves what the client sent on the left. So a client
+  that sent a new value with every request got a new bucket every time, and was never limited.
+  Three more defects compounded it:
+  - The header was read with `header.Get`, which returns only the first line. A client's line
+    ahead of the proxy's won, even for a reader taking the right-most entry.
+  - An entry with a port (`203.0.113.50:50112`) was a new bucket per connection.
+  - `X-Forwarded-For` was preferred over `X-Real-IP`, so behind a proxy that sets only
+    `X-Real-IP` the key was the client's own `X-Forwarded-For`.
+
+  `IP()` read both headers from anyone, with or without the flag.
+
+  The client address now comes from one policy, `http.security.trustedProxies` (CIDR ranges or
+  addresses) and `http.security.clientIPHeader` (`X-Forwarded-For`, `X-Real-IP`, or another
+  single-address header). Every rate limiter, `GET /csrf`'s included, and `IP()` use it. A
+  header is read only on a connection from a listed proxy:
+  - `X-Forwarded-For` is read right to left across all its lines, past each listed address.
+    The first address that is not listed is the client.
+  - A single-address header must arrive exactly once.
+  - Ports are dropped, `[v6]:port` included. An entry that is not an address makes the peer the
+    client.
+  - The header is never defaulted.
+
+  With nothing listed, the default, forwarded headers are ignored and the client is the
+  connection's peer. `TestTheLeftmostForwardedForEntryIsTheClient`, which pinned the old
+  behaviour, is replaced by tests of the new one, including one behind a real appending proxy.
+
+  **Upgrade notes:**
+  - Behind a proxy, list it (`docs/DEPLOYMENT.md`, "Behind a reverse proxy"). Until you do,
+    every client shares the proxy's rate-limit bucket, and `IP()` and `GetIp()` return the
+    proxy's address instead of a header value.
+  - An app that sets `TrustForwardedFor` or `TrustRateLimitForwardedFor` without listing a
+    proxy no longer boots, because the router refuses the limiter. List the proxies and remove
+    the flag.
+  - List every hop, CDN egress ranges included. An unlisted hop is taken for the client, so
+    every client of one CDN edge would share one bucket.
+  - A custom `KeyFunc` that calls `ClientIP` gets the new answer too.
+
+### Fixed
+
+- The field-filtered DTOs match readable field names case-insensitively. The access control
+  stores its field names in lower case and the filter compared them with the Go names, so
+  every field configured through `AddFieldAccess` or the builder came out empty.
+- The nightly `govulncheck` workflow fails when it finds a reachable vulnerability. It took
+  the exit code of `tee` and always passed.
+
+### Added
+
+- `http.TrustedProxies` (`NewTrustedProxies`, `MustTrustedProxies`, `TrustedProxiesFromConfig`)
+  and the framework-wide default (`DefaultTrustedProxies`, `SetDefaultTrustedProxies`,
+  `LoadTrustedProxies`), which `RouteProvider.Boot` installs from configuration. A malformed
+  entry stops the boot, and so do a range that covers every address, a list with no header
+  named, and the unsupported `Forwarded` header.
+- `RateLimitMiddleware.Proxies`, to give one limiter a policy of its own.
+- `core.IMiddlewareConfigCheck`, an optional interface the router calls when it registers a
+  middleware; an error stops the boot. `RateLimitMiddleware` implements it, so a limiter with a
+  zero `Rate` that the router registers now stops the boot as well, instead of panicking on its
+  first request.
+
+### Deprecated
+
+- `RateLimitMiddleware.TrustForwardedFor` and `CsrfController.TrustRateLimitForwardedFor`. They
+  switch nothing on. Set without a trusted proxy they stop the boot; with one they change
+  nothing.
+
 ## [2.7.0] - 2026-12-02
 
 Four fixes reported from production services. The ORM stores the timestamps a model declares

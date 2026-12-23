@@ -61,6 +61,8 @@ type IRequestScope interface {
 	FormFile(key string) (IFile, error)
 	GetFiles(key string) ([]IFile, error)
 	GetMultipartFormValues() *multipart.Form
+	// IP is the client's address. Forwarded headers count only from a proxy listed in
+	// http.security.trustedProxies; with none listed it is the connection's peer.
 	IP() string
 	Query() QueryParams
 
@@ -132,7 +134,7 @@ type IMessageContext interface {
 	GetRequest() *http.Request
 	// GetRequestId returns the unique request identifier
 	GetRequestId() string
-	// GetIp returns the client's IP address
+	// GetIp returns the client's IP address, as IRequestScope.IP resolved it
 	GetIp() string
 	// GetRequestContext returns the request context
 	GetRequestContext() context.Context

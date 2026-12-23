@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
-	"strings"
 
 	"github.com/google/uuid"
 	err2 "github.com/osbits/gorgany/v2/err"
@@ -530,19 +529,16 @@ func (s *HTTPRequestScope) GetMultipartFormValues() *multipart.Form {
 	return s.R.MultipartForm
 }
 
-// IP resolves real client IP.
+// IP is the client's address under the framework's trusted-proxy policy,
+// DefaultTrustedProxies.
+//
+// It used to return the first X-Forwarded-For entry, else X-Real-IP, whoever sent them. A
+// client can send both, so the answer was whatever the caller chose. A header now counts only
+// when the connection's peer is listed in http.security.trustedProxies, and only the part such
+// a proxy wrote. With no proxy listed this is the peer's address, which behind a proxy is the
+// proxy's.
 func (s *HTTPRequestScope) IP() string {
-	if x := s.R.Header.Get("X-Forwarded-For"); x != "" {
-		return strings.TrimSpace(strings.Split(x, ",")[0])
-	}
-	if x := s.R.Header.Get("X-Real-IP"); x != "" {
-		return x
-	}
-	h, _, e := net.SplitHostPort(s.R.RemoteAddr)
-	if e != nil {
-		return s.R.RemoteAddr
-	}
-	return h
+	return DefaultTrustedProxies().ClientIP(s.R)
 }
 
 func (s *HTTPRequestScope) parseQuery() error {

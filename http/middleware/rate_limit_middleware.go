@@ -2,7 +2,6 @@ package middleware
 
 import (
 	"fmt"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -97,12 +96,26 @@ type RateLimitMiddleware struct {
 	// KeyFunc derives the bucket key from the request. Nil means IP plus route.
 	KeyFunc func(core.HttpMessage) string
 
-	// TrustForwardedFor makes the client IP come from X-Forwarded-For or X-Real-IP.
+	// Proxies decides which peers may report the client's address, and in which header. Nil
+	// means the framework's policy, grghttp.DefaultTrustedProxies: http.security.trustedProxies
+	// and http.security.clientIPHeader, which RouteProvider installs at boot. With no proxy
+	// listed there, the client is the connection's peer and forwarded headers are ignored.
 	//
-	// Off by default, and that default matters: those headers are caller-supplied, so
-	// trusting them when the app is *not* behind a proxy lets any client pick its own
-	// bucket and rotate through an unlimited number of them — which is the same as not
-	// rate-limiting at all. Turn it on only when a trusted proxy sets the header.
+	// Set it only for a limiter that must depart from that policy. &grghttp.TrustedProxies{}
+	// keys on the peer whatever the configuration says.
+	Proxies *grghttp.TrustedProxies
+
+	// Deprecated: list the proxies in http.security.trustedProxies instead. The policy applies
+	// to every limiter, so this switches nothing on.
+	//
+	// It used to key on the left-most X-Forwarded-For entry, or X-Real-IP, from any peer.
+	// Behind a proxy that appends to X-Forwarded-For (nginx's $proxy_add_x_forwarded_for,
+	// AWS ALB) the left-most entry is the one the client sent, so a client that changed it
+	// on every request got a new bucket every time and was never limited.
+	//
+	// What it still does is refuse to run without a policy. Set while no proxy is trusted,
+	// CheckConfig fails, so the router stops the boot, and Handle panics. Keying on the peer
+	// instead would quietly put every client behind the proxy into one bucket.
 	TrustForwardedFor bool
 
 	once          sync.Once
@@ -121,7 +134,27 @@ func NewRateLimitMiddleware(rate RateLimit) *RateLimitMiddleware {
 	return &RateLimitMiddleware{Rate: rate}
 }
 
-var _ core.IMiddleware = (*RateLimitMiddleware)(nil)
+var (
+	_ core.IMiddleware            = (*RateLimitMiddleware)(nil)
+	_ core.IMiddlewareConfigCheck = (*RateLimitMiddleware)(nil)
+)
+
+// CheckConfig reports a rate or a proxy setting the limiter cannot serve with. The router calls
+// it when the limiter is registered, so the mistake stops the boot.
+func (thiz *RateLimitMiddleware) CheckConfig() error {
+	if err := thiz.Rate.Validate(); err != nil {
+		return err
+	}
+
+	if thiz.TrustForwardedFor && !thiz.proxies().Enabled() {
+		return fmt.Errorf("rate limit: TrustForwardedFor (CsrfController.TrustRateLimitForwardedFor) "+
+			"is set, but no proxy is trusted. List your proxies in %s and name the header they "+
+			"write in %s (docs/DEPLOYMENT.md, \"Behind a reverse proxy\"), then remove the flag",
+			grghttp.ConfigTrustedProxies, grghttp.ConfigClientIPHeader)
+	}
+
+	return nil
+}
 
 // Rate-limit response headers, as the de-facto convention has them.
 const (
@@ -137,9 +170,10 @@ var TooManyRequestsHttpStatus = core.HttpStatus{Status: http.StatusTooManyReques
 func (thiz *RateLimitMiddleware) Handle(next func(core.HttpMessage)) func(core.HttpMessage) {
 	return func(message core.HttpMessage) {
 		rate := thiz.Rate
-		if err := rate.Validate(); err != nil {
+		if err := thiz.CheckConfig(); err != nil {
 			// A zero-value middleware constructed by hand rather than through
-			// NewRateLimitMiddleware. Refusing every request would be worse than
+			// NewRateLimitMiddleware, or a trust setting with no policy behind it, on a
+			// limiter the router never saw. Refusing every request would be worse than
 			// saying so, and letting every request through silently would defeat the
 			// point of installing it.
 			panic(err)
@@ -180,7 +214,9 @@ func (thiz *RateLimitMiddleware) key(message core.HttpMessage) string {
 	return thiz.ClientIP(message) + "\x00" + routeKey(message)
 }
 
-// ClientIP resolves the address to key on.
+// ClientIP resolves the address to key on, under Proxies (see grghttp.TrustedProxies). The
+// port is never part of it: keyed on the port, every connection would get its own bucket,
+// which is the same as no limit at all.
 //
 // Exported because a custom KeyFunc almost always wants it — keying on a username alone
 // lets one attacker lock out every account by guessing against each in turn.
@@ -190,32 +226,18 @@ func (thiz *RateLimitMiddleware) ClientIP(message core.HttpMessage) string {
 		return "unknown"
 	}
 
-	if thiz.TrustForwardedFor {
-		if header := req.Header(); header != nil {
-			// The left-most entry is the original client; the rest are proxies.
-			if forwarded := header.Get("X-Forwarded-For"); forwarded != "" {
-				if first, _, found := strings.Cut(forwarded, ","); found {
-					return strings.TrimSpace(first)
-				}
-				return strings.TrimSpace(forwarded)
-			}
-			if real := strings.TrimSpace(header.Get("X-Real-IP")); real != "" {
-				return real
-			}
-		}
+	if ip := thiz.proxies().ClientIP(req.RawRequest()); ip != "" {
+		return ip
 	}
+	return "unknown"
+}
 
-	raw := req.RawRequest()
-	if raw == nil || raw.RemoteAddr == "" {
-		return "unknown"
+// proxies is the trusted-proxy policy in effect for this limiter.
+func (thiz *RateLimitMiddleware) proxies() *grghttp.TrustedProxies {
+	if thiz.Proxies != nil {
+		return thiz.Proxies
 	}
-
-	// RemoteAddr is host:port. Keying on it with the port would give every connection
-	// its own bucket, which is the same as no limit at all.
-	if host, _, err := net.SplitHostPort(raw.RemoteAddr); err == nil {
-		return host
-	}
-	return raw.RemoteAddr
+	return grghttp.DefaultTrustedProxies()
 }
 
 // routeKey identifies the route, so exhausting the budget on one endpoint does not lock

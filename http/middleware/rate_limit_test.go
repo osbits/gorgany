@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/osbits/gorgany/v2/app/core"
+	grghttp "github.com/osbits/gorgany/v2/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -284,49 +285,194 @@ func TestForwardedForIsIgnoredByDefault(t *testing.T) {
 	assert.Equal(t, 2, allowed, "a spoofed X-Forwarded-For must not mint a fresh bucket")
 }
 
-// TestForwardedForIsHonouredWhenTrusted, for an app actually behind a proxy.
-func TestForwardedForIsHonouredWhenTrusted(t *testing.T) {
-	mw := NewRateLimitMiddleware(PerMinute(2))
-	mw.TrustForwardedFor = true
+// behindTheProxyAt trusts one appending proxy, the way an app behind nginx or a load balancer
+// is configured.
+func behindTheProxyAt(addr string) *grghttp.TrustedProxies {
+	return grghttp.MustTrustedProxies([]string{addr}, grghttp.ForwardedForHeader)
+}
+
+// countAllowed sends one request per header value and reports how many reached the handler.
+func countAllowed(mw *RateLimitMiddleware, remoteAddr string, forwarded []string) int {
 	handler := mw.Handle(func(core.HttpMessage) {})
+
+	allowed := 0
+	for _, value := range forwarded {
+		message := rateLimitMessage(http.MethodPost, "/session/login", remoteAddr,
+			map[string]string{"X-Forwarded-For": value})
+		handler(message)
+		if !message.recorded.Written {
+			allowed++
+		}
+	}
+	return allowed
+}
+
+// TestForwardedForIsHonouredFromATrustedProxy, for an app actually behind one.
+func TestForwardedForIsHonouredFromATrustedProxy(t *testing.T) {
+	mw := NewRateLimitMiddleware(PerMinute(2))
+	mw.Proxies = behindTheProxyAt("10.0.1.5")
 
 	// Same RemoteAddr (the proxy), different real clients.
 	for _, client := range []string{"203.0.113.1", "203.0.113.2"} {
-		allowed := 0
-		for i := 0; i < 4; i++ {
-			message := rateLimitMessage(http.MethodPost, "/session/login", "10.0.1.5:1",
-				map[string]string{"X-Forwarded-For": client})
-			handler(message)
-			if !message.recorded.Written {
-				allowed++
-			}
-		}
+		allowed := countAllowed(mw, "10.0.1.5:1", []string{client, client, client, client})
 		assert.Equalf(t, 2, allowed, "client %s", client)
 	}
 }
 
-// TestTheLeftmostForwardedForEntryIsTheClient: the rest of the list is proxies.
-func TestTheLeftmostForwardedForEntryIsTheClient(t *testing.T) {
-	mw := NewRateLimitMiddleware(PerMinute(10))
-	mw.TrustForwardedFor = true
+// TestRotatingTheLeftmostEntryDoesNotMintBuckets is the reported bypass, and replaces the test
+// that pinned it (TestTheLeftmostForwardedForEntryIsTheClient). Behind a proxy that appends,
+// the left-most entry is whatever the client sent, so a client that changed it every request
+// got a fresh bucket every time.
+func TestRotatingTheLeftmostEntryDoesNotMintBuckets(t *testing.T) {
+	mw := NewRateLimitMiddleware(PerMinute(2))
+	mw.Proxies = behindTheProxyAt("10.0.1.6")
 
-	message := rateLimitMessage(http.MethodGet, "/widgets", "10.0.1.6:1", map[string]string{
-		"X-Forwarded-For": "203.0.113.9, 10.1.1.1, 10.2.2.2",
-	})
+	var rotating []string
+	for i := 0; i < 6; i++ {
+		rotating = append(rotating, fmt.Sprintf("192.0.2.%d, 203.0.113.9", i))
+	}
 
-	assert.Equal(t, "203.0.113.9", mw.ClientIP(message))
+	assert.Equal(t, 2, countAllowed(mw, "10.0.1.6:1", rotating))
+	assert.Equal(t, "203.0.113.9", mw.ClientIP(rateLimitMessage(http.MethodGet, "/widgets",
+		"10.0.1.6:1", map[string]string{"X-Forwarded-For": "192.0.2.1, 203.0.113.9"})))
 }
 
-// TestARealIpHeaderIsTheFallback, for a proxy that sets only that one.
-func TestARealIpHeaderIsTheFallback(t *testing.T) {
-	mw := NewRateLimitMiddleware(PerMinute(10))
-	mw.TrustForwardedFor = true
+// TestAClientLineAheadOfTheProxyLineIsNotTheKey. header.Get returns only the first line of a
+// repeated header, which is the client's when the proxy adds a line rather than extending one.
+func TestAClientLineAheadOfTheProxyLineIsNotTheKey(t *testing.T) {
+	mw := NewRateLimitMiddleware(PerMinute(2))
+	mw.Proxies = behindTheProxyAt("10.0.1.7")
+	handler := mw.Handle(func(core.HttpMessage) {})
 
-	message := rateLimitMessage(http.MethodGet, "/widgets", "10.0.1.7:1", map[string]string{
+	allowed := 0
+	for i := 0; i < 6; i++ {
+		message := rateLimitMessage(http.MethodPost, "/session/login", "10.0.1.7:1", nil)
+		raw := message.req.raw
+		raw.Header.Add("X-Forwarded-For", fmt.Sprintf("192.0.2.%d", i))
+		raw.Header.Add("X-Forwarded-For", "203.0.113.9")
+		handler(message)
+		if !message.recorded.Written {
+			allowed++
+		}
+	}
+
+	assert.Equal(t, 2, allowed)
+}
+
+// TestForwardedPortsDoNotMintBuckets. A proxy that writes address:port would otherwise give
+// every connection its own bucket.
+func TestForwardedPortsDoNotMintBuckets(t *testing.T) {
+	mw := NewRateLimitMiddleware(PerMinute(2))
+	mw.Proxies = behindTheProxyAt("10.0.1.8")
+
+	var ports []string
+	for port := 50000; port < 50006; port++ {
+		ports = append(ports, fmt.Sprintf("203.0.113.50:%d", port))
+	}
+	assert.Equal(t, 2, countAllowed(mw, "10.0.1.8:1", ports))
+
+	var v6ports []string
+	for port := 50000; port < 50006; port++ {
+		v6ports = append(v6ports, fmt.Sprintf("[2001:db8::50]:%d", port))
+	}
+	assert.Equal(t, 2, countAllowed(mw, "10.0.1.8:1", v6ports))
+}
+
+// TestAMalformedEntryKeysOnTheProxy rather than on anything the client chose.
+func TestAMalformedEntryKeysOnTheProxy(t *testing.T) {
+	mw := NewRateLimitMiddleware(PerMinute(2))
+	mw.Proxies = behindTheProxyAt("10.0.1.9")
+
+	var garbage []string
+	for i := 0; i < 6; i++ {
+		garbage = append(garbage, fmt.Sprintf("203.0.113.9, not-an-address-%d", i))
+	}
+	assert.Equal(t, 2, countAllowed(mw, "10.0.1.9:1", garbage))
+}
+
+// TestARealIpHeaderIsReadOnlyWhenNamed. The limiter used to fall back from X-Forwarded-For to
+// X-Real-IP, so behind a proxy that sets only X-Real-IP the client's own X-Forwarded-For won.
+func TestARealIpHeaderIsReadOnlyWhenNamed(t *testing.T) {
+	mw := NewRateLimitMiddleware(PerMinute(10))
+	mw.Proxies = grghttp.MustTrustedProxies([]string{"10.0.1.10"}, grghttp.RealIPHeader)
+
+	message := rateLimitMessage(http.MethodGet, "/widgets", "10.0.1.10:1", map[string]string{
+		"X-Real-IP":       "203.0.113.8",
+		"X-Forwarded-For": "192.0.2.66",
+	})
+	assert.Equal(t, "203.0.113.8", mw.ClientIP(message))
+
+	mw.Proxies = behindTheProxyAt("10.0.1.10")
+	message = rateLimitMessage(http.MethodGet, "/widgets", "10.0.1.10:1", map[string]string{
 		"X-Real-IP": "203.0.113.8",
 	})
+	assert.Equal(t, "10.0.1.10", mw.ClientIP(message), "X-Real-IP was not named")
+}
 
-	assert.Equal(t, "203.0.113.8", mw.ClientIP(message))
+// TestTheFrameworkPolicyAppliesByDefault. A limiter with no Proxies of its own uses the policy
+// RouteProvider installs from http.security.trustedProxies, so CsrfController's built-in
+// limiter, which an app cannot reach, keys per client behind a proxy too.
+func TestTheFrameworkPolicyAppliesByDefault(t *testing.T) {
+	previous := grghttp.SetDefaultTrustedProxies(behindTheProxyAt("10.0.1.11"))
+	t.Cleanup(func() { grghttp.SetDefaultTrustedProxies(previous) })
+
+	mw := NewRateLimitMiddleware(PerMinute(2))
+	message := rateLimitMessage(http.MethodGet, "/widgets", "10.0.1.11:1", map[string]string{
+		"X-Forwarded-For": "192.0.2.1, 203.0.113.9",
+	})
+	assert.Equal(t, "203.0.113.9", mw.ClientIP(message))
+
+	// A limiter can still opt out and key on the peer.
+	mw.Proxies = &grghttp.TrustedProxies{}
+	assert.Equal(t, "10.0.1.11", mw.ClientIP(message))
+}
+
+// TestTrustForwardedForWithoutAPolicyIsRefused. The flag used to switch on the left-most
+// entry. Honouring it now would need a policy; ignoring it would quietly put every client
+// behind the proxy in one bucket. So it stops the boot instead.
+func TestTrustForwardedForWithoutAPolicyIsRefused(t *testing.T) {
+	previous := grghttp.SetDefaultTrustedProxies(nil)
+	t.Cleanup(func() { grghttp.SetDefaultTrustedProxies(previous) })
+
+	mw := NewRateLimitMiddleware(PerMinute(2))
+	mw.TrustForwardedFor = true
+
+	err := mw.CheckConfig()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), grghttp.ConfigTrustedProxies)
+	assert.Contains(t, err.Error(), grghttp.ConfigClientIPHeader)
+
+	// A limiter the router never saw fails on its first request instead.
+	handler := mw.Handle(func(core.HttpMessage) {})
+	assert.Panics(t, func() {
+		handler(rateLimitMessage(http.MethodGet, "/widgets", "10.0.1.12:1", nil))
+	})
+}
+
+// TestTrustForwardedForWithAPolicyChangesNothing: the deprecated flag is satisfied by the
+// policy and reads nothing the policy would not.
+func TestTrustForwardedForWithAPolicyChangesNothing(t *testing.T) {
+	mw := NewRateLimitMiddleware(PerMinute(2))
+	mw.TrustForwardedFor = true
+	mw.Proxies = behindTheProxyAt("10.0.1.13")
+	require.NoError(t, mw.CheckConfig())
+
+	message := rateLimitMessage(http.MethodGet, "/widgets", "10.0.1.13:1", map[string]string{
+		"X-Forwarded-For": "192.0.2.1, 203.0.113.9",
+	})
+	assert.Equal(t, "203.0.113.9", mw.ClientIP(message), "right-most, not left-most")
+
+	previous := grghttp.SetDefaultTrustedProxies(behindTheProxyAt("10.0.1.13"))
+	t.Cleanup(func() { grghttp.SetDefaultTrustedProxies(previous) })
+	mw.Proxies = nil
+	assert.NoError(t, mw.CheckConfig(), "the framework policy satisfies it too")
+}
+
+// TestCheckConfigReportsAnInvalidRate, so the router refuses a zero-value limiter at boot
+// rather than on its first request.
+func TestCheckConfigReportsAnInvalidRate(t *testing.T) {
+	assert.Error(t, (&RateLimitMiddleware{}).CheckConfig())
+	assert.NoError(t, NewRateLimitMiddleware(PerMinute(1)).CheckConfig())
 }
 
 // TestACustomKeyFuncTakesOver, for keying on a tenant or an API key.

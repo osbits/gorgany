@@ -48,6 +48,28 @@ type IMiddleware interface {
 	Handle(func(message HttpMessage)) func(message HttpMessage)
 }
 
+// IMiddlewareConfigCheck is an optional interface for a middleware that can tell, before it
+// serves a request, that its configuration cannot work.
+//
+// The router calls CheckConfig when the middleware is registered, which is at boot, and an
+// error stops the boot. Handle runs per request, so without this a mistake such as a rate
+// limiter told to trust a proxy that is not configured would show only as failing requests in
+// production. Optional, because absence is a truthful answer: a middleware with nothing to
+// misconfigure has nothing to report.
+type IMiddlewareConfigCheck interface {
+	// CheckConfig returns why the middleware cannot serve with its configuration, or nil.
+	CheckConfig() error
+}
+
+// CheckMiddlewareConfig asks a middleware whether it can serve with its configuration. One
+// that does not implement IMiddlewareConfigCheck answers nil.
+func CheckMiddlewareConfig(middleware IMiddleware) error {
+	if checked, ok := middleware.(IMiddlewareConfigCheck); ok {
+		return checked.CheckConfig()
+	}
+	return nil
+}
+
 // Router defines the interface for HTTP routing
 type Router interface {
 	http.Handler

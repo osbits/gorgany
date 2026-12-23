@@ -74,18 +74,19 @@ type CsrfController struct {
 	// DisableRateLimit removes the limiter, for an app that meters at the edge instead.
 	DisableRateLimit bool
 
-	// TrustRateLimitForwardedFor keys the limit on X-Forwarded-For / X-Real-IP.
+	// Deprecated: list the proxies in http.security.trustedProxies instead. The limiter keys
+	// on the client that policy resolves (see grghttp.TrustedProxies), so this switches
+	// nothing on.
 	//
-	// Read this before deploying behind a proxy. Off by default, because those headers are
-	// caller-supplied and trusting them when there is no proxy lets any client pick its own
-	// bucket and rotate through unlimited ones — which is the same as no limit at all. But
-	// left off *behind* a proxy, every request appears to come from the proxy and the whole
-	// app shares one bucket, so the limit becomes global rather than per-client. Set it when
-	// a trusted proxy sets the header, and note that DefaultCsrfRate is deliberately loose
-	// enough to survive the misconfiguration either way.
+	// It used to key the limit on the left-most X-Forwarded-For entry, or X-Real-IP, from any
+	// peer. Behind a proxy that appends to X-Forwarded-For, the left-most entry is the one the
+	// client sent, so rotating it gave every request a fresh bucket. It is passed on as the
+	// limiter's TrustForwardedFor, which still refuses to run without a policy: set while no
+	// proxy is trusted, the router stops the boot at this route.
 	//
-	// Not routed through message.Request().IP(), which trusts both headers unconditionally
-	// and so cannot be used for anything an attacker should not be able to choose.
+	// Behind a proxy that is not listed, every request appears to come from the proxy and the
+	// whole app shares one bucket. DefaultCsrfRate is loose enough to survive that, but list
+	// the proxy so the limit is per client.
 	TrustRateLimitForwardedFor bool
 }
 
@@ -95,8 +96,8 @@ type CsrfController struct {
 // publishes the token on every session-carrying response, so this endpoint is the fallback,
 // not the steady state. The number therefore has to clear the worst *plausible* legitimate
 // burst rather than the average: an office behind one NAT whose staff all open the app at
-// 09:00, or an app behind a proxy with TrustRateLimitForwardedFor left off, where every
-// request shares a single bucket.
+// 09:00, or an app behind a proxy that http.security.trustedProxies does not list, where
+// every request shares a single bucket.
 //
 // 300/minute clears both by a wide margin while still capping an abusive loop four orders of
 // magnitude below what it could otherwise do, and — with H4's sweep — bounding the table at
@@ -214,9 +215,9 @@ func (thiz CsrfController) GetRoutes() []core.IRouteConfig {
 // middlewares returns the limiter, or nothing when it is disabled.
 //
 // Attached to the route rather than consulted inside Token, so it inherits the middleware's
-// own client-IP derivation — which defaults to RemoteAddr and only reads X-Forwarded-For when
-// asked. Deriving the key here instead would mean a second copy of security-sensitive code,
-// and the obvious shortcut, message.Request().IP(), trusts the header unconditionally.
+// own client-IP derivation: the framework's trusted-proxy policy, which is RemoteAddr until
+// http.security.trustedProxies lists a proxy. Deriving the key here instead would mean a
+// second copy of security-sensitive code.
 //
 // It meters every call, not only the ones that create a session. Metering just the creation
 // branch would spare a client that already holds a session, but the burst that matters — a

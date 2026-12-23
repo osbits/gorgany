@@ -14,6 +14,7 @@ import (
 
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/osbits/gorgany/v2/auth"
+	grghttp "github.com/osbits/gorgany/v2/http"
 	"github.com/osbits/gorgany/v2/http/middleware"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -413,8 +414,8 @@ func TestTheTokenRouteIsRateLimitedByDefault(t *testing.T) {
 
 // TestTheDefaultRateIsLooseEnoughForRealTraffic. The number has to clear the worst plausible
 // legitimate burst, not the average: an office behind one NAT opening the app at 09:00, or an
-// app behind a proxy with TrustRateLimitForwardedFor left off, where every request shares a
-// single bucket. Tightening this to something that looks more "secure" breaks those and
+// app behind a proxy that http.security.trustedProxies does not list, where every request
+// shares a single bucket. Tightening this to something that looks more "secure" breaks those and
 // inconveniences an attacker who can just use more addresses.
 func TestTheDefaultRateIsLooseEnoughForRealTraffic(t *testing.T) {
 	require.NoError(t, DefaultCsrfRate.Validate())
@@ -457,16 +458,52 @@ func TestTheRateLimitCanBeTurnedOff(t *testing.T) {
 // with no proxy in front lets a client pick its own bucket and rotate through unlimited ones —
 // which is the same as not rate-limiting at all.
 func TestForwardedForIsNotTrustedByDefault(t *testing.T) {
+	previous := grghttp.SetDefaultTrustedProxies(nil)
+	t.Cleanup(func() { grghttp.SetDefaultTrustedProxies(previous) })
+
 	limiter, ok := NewCsrfController().GetRoutes()[0].GetMiddlewares()[0].(*middleware.RateLimitMiddleware)
 	require.True(t, ok)
 	assert.False(t, limiter.TrustForwardedFor)
+	assert.Nil(t, limiter.Proxies, "the limiter must follow the framework's policy")
+
+	message := newStubMessage()
+	message.req.raw.Header.Set("X-Forwarded-For", "192.0.2.1")
+	assert.Equal(t, "203.0.113.7", limiter.ClientIP(message))
+}
+
+// TestTheLimitIsPerClientBehindATrustedProxy. The app cannot reach this controller's limiter,
+// since RouteProvider constructs the controller itself, so the framework's policy is the only
+// way it can key on the client rather than on the proxy.
+func TestTheLimitIsPerClientBehindATrustedProxy(t *testing.T) {
+	previous := grghttp.SetDefaultTrustedProxies(
+		grghttp.MustTrustedProxies([]string{"203.0.113.7"}, grghttp.ForwardedForHeader))
+	t.Cleanup(func() { grghttp.SetDefaultTrustedProxies(previous) })
+
+	limiter, ok := NewCsrfController().GetRoutes()[0].GetMiddlewares()[0].(*middleware.RateLimitMiddleware)
+	require.True(t, ok)
+
+	message := newStubMessage() // RemoteAddr 203.0.113.7, the proxy
+	message.req.raw.Header.Set("X-Forwarded-For", "192.0.2.1, 198.51.100.20")
+	assert.Equal(t, "198.51.100.20", limiter.ClientIP(message), "the right-most entry, which the proxy wrote")
+}
+
+// TestTheDeprecatedFlagNeedsAPolicy. TrustRateLimitForwardedFor used to key on the left-most
+// entry, which the client chooses. It now only asserts that the app is behind a proxy, so with
+// no proxy trusted the router must refuse the route at boot rather than quietly key on the
+// proxy.
+func TestTheDeprecatedFlagNeedsAPolicy(t *testing.T) {
+	previous := grghttp.SetDefaultTrustedProxies(nil)
+	t.Cleanup(func() { grghttp.SetDefaultTrustedProxies(previous) })
 
 	c := NewCsrfController()
 	c.TrustRateLimitForwardedFor = true
 	behindProxy, ok := c.GetRoutes()[0].GetMiddlewares()[0].(*middleware.RateLimitMiddleware)
 	require.True(t, ok)
-	assert.True(t, behindProxy.TrustForwardedFor,
-		"an app behind a trusted proxy must be able to key on the real client")
+	assert.True(t, behindProxy.TrustForwardedFor)
+	assert.Error(t, core.CheckMiddlewareConfig(behindProxy))
+
+	grghttp.SetDefaultTrustedProxies(grghttp.MustTrustedProxies([]string{"10.0.0.0/8"}, grghttp.ForwardedForHeader))
+	assert.NoError(t, core.CheckMiddlewareConfig(behindProxy))
 }
 
 // TestTheLimitActuallyRefusesSessionCreation exercises the limiter over the real handler, so

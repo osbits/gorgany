@@ -2,6 +2,7 @@ package router
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -489,4 +490,63 @@ func TestAWellFormedRouteStillRegisters(t *testing.T) {
 		})
 	})
 	require.NotNil(t, r.RouteByName("widgets.show"))
+}
+
+// ------------------------------------------------------ middleware config checks
+
+// misconfiguredMiddleware stands in for a middleware that can tell its configuration cannot
+// work, such as a rate limiter told to trust a proxy that is not configured.
+type misconfiguredMiddleware struct{ err error }
+
+func (m misconfiguredMiddleware) Handle(next func(core.HttpMessage)) func(core.HttpMessage) {
+	return next
+}
+
+func (m misconfiguredMiddleware) CheckConfig() error { return m.err }
+
+// TestAMisconfiguredMiddlewareFailsAtRegistration. Handle only runs per request, so without
+// the check the mistake would surface as failing requests in production.
+func TestAMisconfiguredMiddlewareFailsAtRegistration(t *testing.T) {
+	broken := misconfiguredMiddleware{err: errors.New("no proxy is trusted")}
+
+	assert.PanicsWithError(t,
+		"middleware router.misconfiguredMiddleware on /api/**: no proxy is trusted",
+		func() {
+			newTestRouter(t).RegisterMiddleware(grghttp.NewMiddlewareConfigBuilder().
+				WithPattern("/api/**").
+				AsFilter().
+				WithMiddleware(broken).
+				Build())
+		})
+
+	assert.PanicsWithError(t,
+		"route GET /csrf (gorgany.csrf.token): middleware router.misconfiguredMiddleware: no proxy is trusted",
+		func() {
+			newTestRouter(t).RegisterRoute(handlerRoute{
+				pattern:     "/csrf",
+				method:      core.Method(http.MethodGet),
+				name:        "gorgany.csrf.token",
+				handler:     func(msg core.HttpMessage) {},
+				middlewares: []core.IMiddleware{broken},
+			})
+		})
+}
+
+func TestAWellConfiguredMiddlewareStillRegisters(t *testing.T) {
+	r := newTestRouter(t)
+	fine := misconfiguredMiddleware{}
+
+	require.NotPanics(t, func() {
+		r.RegisterMiddleware(grghttp.NewMiddlewareConfigBuilder().
+			WithPattern("/**").
+			WithMiddleware(fine).
+			Build())
+		r.RegisterRoute(handlerRoute{
+			pattern:     "/widgets",
+			method:      core.Method(http.MethodGet),
+			name:        "widgets.index",
+			handler:     func(msg core.HttpMessage) {},
+			middlewares: []core.IMiddleware{fine},
+		})
+	})
 }

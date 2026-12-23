@@ -2014,8 +2014,12 @@ Only if useful to you.
 
   Note the two things worth knowing before relying on it: limits are **per-instance**
   (the default store is in process memory, so N replicas allow N times the rate), and
-  `X-Forwarded-For` is **ignored** unless you set `TrustForwardedFor` — trusting it when
-  the app is not behind a proxy lets any client pick its own bucket. `docs/RATE_LIMITING.md`.
+  `X-Forwarded-For` is **ignored** until `http.security.trustedProxies` lists the proxy in
+  front of the app and `http.security.clientIPHeader` names the header it writes. Reading
+  the header from anyone lets any client pick its own bucket. Do not set the deprecated
+  `TrustForwardedFor` (or `CsrfController.TrustRateLimitForwardedFor`). If the app sets
+  either, list its proxies and remove the flag: without a trusted proxy the flag stops the
+  boot. `docs/RATE_LIMITING.md`, and "Behind a reverse proxy" in `docs/DEPLOYMENT.md`.
 
 - **Serving a built SPA.** `PublicController` serves `/public/*` and returns 400 for
   anything else, so a deep link could not work at all. `controller.NewSpaController("web/dist")`

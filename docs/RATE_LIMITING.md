@@ -76,18 +76,45 @@ one attacker lock out every account by guessing against each in turn.
 
 ## Behind a proxy
 
-`X-Forwarded-For` and `X-Real-IP` are **ignored by default**, and that default is the
-security-relevant one: those headers are caller-supplied, so trusting them when the app is
-not actually behind a proxy lets any client pick its own bucket and rotate through an
-unlimited number of them — which is the same as not rate-limiting at all.
+The client IP comes from the framework's trusted-proxy policy, which every limiter shares
+with `CsrfController` and `message.Request().IP()`. By default no proxy is trusted:
+`X-Forwarded-For` and `X-Real-IP` are **ignored**, and the client is the connection's peer.
+A client can send either header, so reading it from anyone lets a client choose its own
+bucket, and choosing a new one for every request is the same as no limit at all.
 
-Turn it on only when a trusted proxy sets the header:
+Behind a reverse proxy, list the proxy and name the header it writes:
 
-```go
-limiter.TrustForwardedFor = true
+```yaml
+http:
+  security:
+    trustedProxies: ["10.0.0.0/8"]      # CIDR ranges or single addresses
+    clientIPHeader: X-Forwarded-For     # or X-Real-IP; required, never assumed
 ```
 
-The left-most `X-Forwarded-For` entry is taken as the client; the rest are proxies.
+Forwarded headers are then read only on a connection from a listed proxy. `X-Forwarded-For`
+is read **right to left**, across all of its lines, skipping every address that is itself a
+listed proxy. The first address that is not a proxy is the client. The left-most entry is
+not used: an appending proxy (nginx's `$proxy_add_x_forwarded_for`, AWS ALB) adds its own
+entry after whatever the client sent, so the left-most entry is the client's choice. Ports
+are dropped, and an entry that is not an address makes the limiter key on the proxy.
+[DEPLOYMENT.md](DEPLOYMENT.md#behind-a-reverse-proxy) covers which addresses to list for
+nginx, a load balancer and a CDN.
+
+**Every proxy hop must be listed.** An unlisted hop is taken for the client, so behind a CDN
+whose edge addresses are not listed, every client of one edge location shares one bucket.
+
+A limiter that must depart from the policy sets its own:
+
+```go
+limiter.Proxies = http.MustTrustedProxies([]string{"10.0.0.2"}, http.ForwardedForHeader)
+limiter.Proxies = &http.TrustedProxies{} // key on the peer, whatever the configuration says
+```
+
+`TrustForwardedFor` is **deprecated**. Before this change it keyed on the left-most
+`X-Forwarded-For` entry from any peer, which let a client behind an appending proxy get a new
+bucket on every request. Now it only asserts that a proxy is in front. With no proxy listed
+the router refuses the limiter and the boot stops. With the proxies listed it changes
+nothing, so remove it.
 
 ## Multiple instances
 
@@ -119,6 +146,8 @@ keeping it.
 `Window` of 0 (which would allow every one). Both are misconfigurations with no valid
 reading, and boot is where a developer sees them.
 
-A zero-value `RateLimitMiddleware{}` built by hand also panics on first use, rather than
-silently allowing everything: a middleware installed to limit requests that limits nothing
-is worse than no middleware at all.
+A zero-value `RateLimitMiddleware{}` built by hand is refused too, rather than silently
+allowing everything: a middleware installed to limit requests that limits nothing is worse
+than no middleware at all. The router checks every limiter it registers (`CheckConfig`), so
+this and `TrustForwardedFor` without a trusted proxy stop the boot. A limiter the router
+never sees panics on its first request instead.

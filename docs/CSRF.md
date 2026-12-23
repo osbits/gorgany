@@ -63,20 +63,33 @@ rather than merely slowing its growth.
 csrf := controller.NewCsrfController()
 csrf.Rate = middleware.PerMinute(60)   // tighter
 csrf.DisableRateLimit = true           // or meter at the edge instead
-
-// Behind a proxy or load balancer, read this one:
-csrf.TrustRateLimitForwardedFor = true
 ```
 
-`TrustRateLimitForwardedFor` is off by default because `X-Forwarded-For` is caller-supplied:
-trusting it with no proxy in front lets any client pick its own bucket and rotate through
-unlimited ones, which is the same as no limit. Left off *behind* a proxy, every request appears
-to come from the proxy and your whole app shares one bucket. The 300/minute default is loose
-enough to survive either mistake — but set the flag when a trusted proxy sets the header, so
-the limit is actually per-client.
+The limiter keys on the client address the framework's trusted-proxy policy resolves. **Behind
+a proxy or load balancer, configure that policy**, or every request appears to come from the
+proxy and the whole app shares one bucket:
 
-Note that `message.Request().IP()` trusts both headers unconditionally. It is fine for logging
-and useless for anything a caller should not be able to choose.
+```yaml
+http:
+  security:
+    trustedProxies: ["10.0.0.0/8"]      # the proxies' own addresses or ranges
+    clientIPHeader: X-Forwarded-For     # the header they write
+```
+
+`X-Forwarded-For` and `X-Real-IP` are ignored until then, because a client can send them
+itself: read from anyone, they let a client choose its own bucket and a new one for every
+request. Once the proxies are listed, the header is read only on a connection from one of
+them, and `X-Forwarded-For` is read from the right, so the entry used is the one the proxy
+wrote rather than the one the client sent. This needs no code, which matters here:
+`RouteProvider` constructs this controller itself, so your app never gets a handle on it. The
+300/minute default is loose enough to survive an unlisted proxy, but list it so the limit is
+per client. [DEPLOYMENT.md](DEPLOYMENT.md#behind-a-reverse-proxy) has the details.
+
+`TrustRateLimitForwardedFor` is **deprecated**. Before this change it keyed on the left-most
+`X-Forwarded-For` entry, which the client chooses when the proxy appends to the header. Now
+set without a trusted proxy it stops the boot, and with one it changes nothing.
+
+`message.Request().IP()` follows the same policy.
 
 If your app authenticates with bearer tokens only, `GET /csrf` answers **400** naming the
 reason. A JWT is not sent automatically by the browser, so there is no CSRF exposure and no

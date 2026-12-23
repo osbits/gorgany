@@ -24,7 +24,7 @@ runs against the image this Dockerfile builds.
 ```dockerfile
 # syntax=docker/dockerfile:1
 # GO_VERSION must equal go.mod's toolchain directive; test/arch enforces it.
-ARG GO_VERSION=1.26.11
+ARG GO_VERSION=1.26.12
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION} AS build
 # GOTOOLCHAIN=local: never download a second toolchain in the middle of a build.
@@ -498,6 +498,65 @@ seeds `default` only, so keep seeders there.
 - **Uploads need shared storage.** The `uploads` volume in `compose.prod.yml` exists on one host
   only.
 
+## Behind a reverse proxy
+
+Behind nginx, a load balancer or a CDN, the connection's peer is the proxy, and the client's
+address arrives in a header the proxy writes. A client can send the same header itself, so the
+framework reads none until you list the proxies:
+
+```yaml
+http:
+  security:
+    trustedProxies: ${TRUSTED_PROXIES}    # "172.18.0.1" or "10.0.0.0/8, 192.0.2.10"
+    clientIPHeader: X-Forwarded-For
+```
+
+`trustedProxies` takes CIDR ranges or single addresses, as a YAML list or as one string
+separated by commas or spaces. A placeholder has to be the whole value, and it resolves to a
+string. List a new variable in `.env.sample` and `docs/configuration.md`. The list governs
+every consumer of the client address: each rate limiter, `GET /csrf`'s built-in limiter, and
+`message.Request().IP()`. A header is read only on a connection from a listed address.
+`X-Forwarded-For` is read right to left, past every listed address, and the first address that
+is not listed is the client. With nothing listed the client is the peer, so behind a proxy
+every client shares the proxy's rate-limit bucket: a login limit of 5 a minute becomes 5 a
+minute for the whole app.
+
+- **List every hop, and only the hops.** An unlisted proxy is taken for the client, so a CDN
+  whose edge ranges are not listed puts every client of one edge location in one bucket. A
+  listed address that is really a client is taken for a proxy, and whatever it put in the
+  header is believed. So never list the network your users sit in, only the proxies' own
+  addresses. A range that covers every address (`0.0.0.0/0`, `::/0`) is refused.
+- **Name the header your proxies write; it is never assumed.** Use `X-Forwarded-For` when
+  every listed proxy adds the address it received the request from as the last entry, whether
+  it appends to what arrived or replaces it. nginx appends with
+  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, and AWS ALB appends by
+  default. A proxy that passes the header on untouched is the one to avoid. Use `X-Real-IP`
+  when the proxy replaces it (`proxy_set_header X-Real-IP $remote_addr;`). An nginx that sets
+  only `X-Real-IP` passes the client's own `X-Forwarded-For` through untouched, which is why the
+  framework never falls back from one header to the other. A single-address header must arrive
+  exactly once, holding one address; otherwise the peer is the client. A CDN's own header, such
+  as `CF-Connecting-IP`, can be named too, but only when the origin accepts nothing except that
+  CDN's traffic. The RFC 7239 `Forwarded` header is not supported.
+- **The template's layout.** `compose.prod.yml` publishes the app on `127.0.0.1:8080`, for a
+  reverse proxy on the host. Inside the container the peer is usually not `127.0.0.1`. Docker
+  forwards a published port from the Compose network's gateway, for example `172.18.0.1`. List
+  the address the app actually sees. With nothing listed, `message.Request().IP()` is the peer,
+  so log it once for a request made through the proxy.
+- **A load balancer.** List the subnets the load balancer runs in, not the whole VPC. Anything
+  else in the VPC that can reach the app would count as a proxy.
+- **A CDN in front of the load balancer.** List the CDN's published egress ranges as well,
+  and keep them current, because CDN providers change them.
+- **Keep the app port reachable only from the proxy.** A header from any other peer is ignored,
+  but a client that reaches the port directly is keyed on its own address, apart from everyone
+  behind the proxy.
+- **A mistake stops the boot.** `RouteProvider.Boot` refuses a malformed entry, a list with no
+  header named, and the deprecated `TrustForwardedFor` or
+  `CsrfController.TrustRateLimitForwardedFor` flag when nothing is listed.
+- **`X-Forwarded-Proto` is not covered by this list.** HSTS trusts it by default
+  (`SecurityHeadersOptions.TrustForwardedProto`). A spoofed value only sends HSTS on a response
+  the browser ignores. The same-origin check trusts it only when told
+  (`SameOriginOptions.TrustForwardedProto`).
+
 ## Upgrading the framework and dependencies
 
 - **Upgrade gorgany in a merge request of its own.** First read the framework's `CHANGELOG.md`,
@@ -609,6 +668,9 @@ row each time.
   and build output.
 - Mutating routes that a session cookie authenticates sit behind the CSRF filter and the
   same-origin check.
+- Behind a reverse proxy, `http.security.trustedProxies` lists every proxy hop and nothing
+  else, `http.security.clientIPHeader` names the header they write, and the app's port accepts
+  connections only from the proxy.
 - Seeders, fixtures and golden files never hold real personal data. Anything that ever did is
   purged from history, and any credentials it held are rotated.
 - Anything secret that was ever committed is rotated. Deleting it from the tree does not remove

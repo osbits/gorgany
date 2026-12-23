@@ -166,6 +166,13 @@ func (p *RouteProvider) standardControllers() []core.IController {
 }
 
 func (p *RouteProvider) Boot(c core.IContainer) {
+	// Before anything is registered: the router asks each rate limiter whether it can work
+	// with the policy, and every message served afterwards resolves its client with it. A
+	// malformed list, or proxies with no header named, stops the boot here.
+	if err := http.LoadTrustedProxies(); err != nil {
+		panic(err)
+	}
+
 	_ = c.Invoke(func(wc core.IWebContext, grgRouter core.Router) {
 		for _, mw := range p.standardMiddlewares() {
 			m := mw.GetMiddleware()

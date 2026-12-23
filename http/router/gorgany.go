@@ -252,6 +252,11 @@ func (r *ChiRouterAdapter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *ChiRouterAdapter) RegisterMiddleware(mw core.IMiddlewareConfig) {
+	// At boot, like the handler check in RegisterRoute: Handle only runs per request.
+	if err := core.CheckMiddlewareConfig(mw.GetMiddleware()); err != nil {
+		panic(fmt.Errorf("middleware %T on %s: %w", mw.GetMiddleware(), mw.GetPattern(), err))
+	}
+
 	r.webCtx.AddMiddleware(mw)
 	if mw.IsFilter() {
 		r.engine.Use(r.adaptFilter(mw))
@@ -297,6 +302,10 @@ func (r *ChiRouterAdapter) RegisterRoute(rc core.IRouteConfig) {
 	// on the PUT request as well — twice, if PUT declared it too. Nothing else in
 	// the framework reads webCtx.GetMiddlewares(), so they no longer go in.
 	for _, mw := range rc.GetMiddlewares() {
+		if err := core.CheckMiddlewareConfig(mw); err != nil {
+			panic(fmt.Errorf("route %s %s (%s): middleware %T: %w", method, pattern, rc.GetName(), mw, err))
+		}
+
 		cfg := grghttp.NewMiddlewareConfigBuilder().
 			WithMiddleware(mw).
 			WithPattern(pattern).
