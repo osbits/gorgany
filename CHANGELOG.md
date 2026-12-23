@@ -23,6 +23,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   alone, holding only the fields both the access control and the DTO's `AllowedFields` admit;
   the others are zero, as for any other filtered DTO. The response shape changes from
   `{"LimitedFieldsMarshaller": {...}, "Entity": {...}, ...}` to the DTO's own.
+- The same types ignored the `AllowedFields` of a DTO nested in the one they filter, in a
+  field, a pointer, a slice, a map or an embed, so a field that DTO left out of its own
+  responses was written there. Each nested DTO is now held to its own list, and what the list
+  leaves out is written as its zero value.
 - `LangMiddleware` redirected to another site for a path such as `/en//evil.example` or
   `/en/%5Cevil.example`. The target is now always a path on the same host, and is escaped.
 - A `FieldAccess` rule applies however its key and the request spell the field. A key such as

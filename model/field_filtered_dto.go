@@ -59,10 +59,15 @@ func marshalReadableFields(dto interface{}, readableFields []string) ([]byte, er
 		dtoValue = dtoValue.Elem()
 	}
 
-	newDto := reflect.New(dtoValue.Type()).Interface()
-	copyReadableFields(dto, newDto, readableFields)
+	newDto := reflect.New(dtoValue.Type())
+	copyReadableFields(dto, newDto.Interface(), readableFields)
 
-	return json.Marshal(newDto)
+	// The fields of a DTO nested in this one answer to its own AllowedFields.
+	if err := restrictChildren(newDto.Elem(), 0); err != nil {
+		return nil, err
+	}
+
+	return json.Marshal(newDto.Interface())
 }
 
 // copyReadableFields copies only the readable fields from source to destination
@@ -225,7 +230,11 @@ func (ffm FieldFilteringMarshaller) MarshalJSON() ([]byte, error) {
 	if ffm.AccessControl != nil {
 		fields = intersectFields(ffm.AllowedFields(), own)
 	} else if allowsEveryField(own) {
-		return json.Marshal(ffm.LimitedFieldsMarshaller)
+		var dto any = ffm.LimitedFieldsMarshaller
+		if err := restrictNested(reflect.ValueOf(&dto).Elem(), 0); err != nil {
+			return nil, err
+		}
+		return json.Marshal(dto)
 	}
 
 	return marshalReadableFields(ffm.LimitedFieldsMarshaller, fields)
@@ -244,11 +253,8 @@ func intersectFields(readable []string, allowed []string) []string {
 
 	var both []string
 	for _, field := range readable {
-		for _, name := range allowed {
-			if strings.EqualFold(field, name) {
-				both = append(both, field)
-				break
-			}
+		if containsFold(allowed, field) {
+			both = append(both, field)
 		}
 	}
 	return both
