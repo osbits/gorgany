@@ -26,6 +26,7 @@ package testsupport
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -33,7 +34,9 @@ import (
 	"time"
 
 	"github.com/osbits/gorgany/v2/app/core"
+	"github.com/osbits/gorgany/v2/db/orm"
 	dsconfig "github.com/osbits/gorgany/v2/db/sql/config"
+	dbCore "github.com/osbits/gorgany/v2/db/sql/core"
 	"github.com/osbits/gorgany/v2/db/sql/driver"
 	// The harness links only Postgres and MySQL, so this suite registers SQL Server itself, as
 	// an app's suite does. It is a test file behind a build tag, so testsupport's own imports,
@@ -263,6 +266,83 @@ func TestRollbackLeavesNothingCommitted(t *testing.T) {
 		var count int64
 		require.NoError(t, handle.Table("ts_widgets").Where("id = ?", 42).Count(&count).Error)
 		assert.Equal(t, int64(0), count, "the rolled-back row must not be visible on a fresh connection")
+	}
+}
+
+// tsWidget is the row as a model.
+type tsWidget struct {
+	orm.BaseEntity
+	ID    int `gorm:"primaryKey;autoIncrement:false"`
+	Label string
+}
+
+func (tsWidget) TableName() string { return "ts_widgets" }
+
+// TestTheSessionIsTheTestsTransaction: Session was a session beside the transaction. What the code
+// under test wrote through it was committed, and stayed for the tests after it.
+func TestTheSessionIsTheTestsTransaction(t *testing.T) {
+	harness := liveHarness(t, IsolateByRollback)
+	ctx := context.Background()
+
+	for _, round := range []string{"first", "second"} {
+		t.Run(round, func(t *testing.T) {
+			harness.EachDatabase(t, func(t *testing.T, db *Database) {
+				require.Zero(t, db.CountRows(t, "ts_widgets"), "the previous round must have rolled back")
+				session := db.Session()
+				widgets := orm.New[*tsWidget](session)
+
+				require.NoError(t, widgets.Save(&tsWidget{ID: 1, Label: "by the ORM"}))
+				require.NoError(t, session.Executor().ExecRaw(ctx,
+					"INSERT INTO ts_widgets (id, label) VALUES (?, ?)", 2, "by hand").Error)
+				insertWidget(t, db, 3, "by the test")
+
+				// A transaction of the code under test that works, and one inside another that does not.
+				require.NoError(t, session.Transaction(ctx, func(tx dbCore.IDBTransaction) error {
+					return tx.ExecRaw(ctx, "INSERT INTO ts_widgets (id, label) VALUES (?, ?)", 4, "kept").Error
+				}))
+				failure := errors.New("no")
+				widget := &tsWidget{ID: 5, Label: "taken back"}
+				require.NoError(t, orm.Transaction(ctx, session, func(session dbCore.ISession) error {
+					return orm.New[*tsWidget](session).Save(&tsWidget{ID: 6, Label: "kept too"})
+				}))
+				assert.ErrorIs(t, orm.Transaction(ctx, session, func(session dbCore.ISession) error {
+					require.NoError(t, orm.New[*tsWidget](session).Save(widget))
+					return failure
+				}), failure)
+				// A statement that fails ends a transaction on Postgres, but only the inner one. On SQL
+				// Server it ends all of it, and nothing the harness does could bring that back.
+				if !db.IsSQLServer() {
+					assert.Error(t, session.Transaction(ctx, func(tx dbCore.IDBTransaction) error {
+						return tx.ExecRaw(ctx, "INSERT INTO ts_widgets (id, label) VALUES (?, ?)", 1, "twice").Error
+					}))
+				}
+				assert.PanicsWithValue(t, "stop", func() {
+					_ = session.Transaction(ctx, func(tx dbCore.IDBTransaction) error {
+						_ = tx.ExecRaw(ctx, "INSERT INTO ts_widgets (id, label) VALUES (?, ?)", 7, "taken back")
+						panic("stop")
+					})
+				})
+				over, cancel := context.WithCancel(ctx)
+				assert.ErrorIs(t, session.Transaction(over, func(tx dbCore.IDBTransaction) error {
+					cancel()
+					return tx.ExecRaw(ctx, "INSERT INTO ts_widgets (id, label) VALUES (?, ?)", 8, "taken back").Error
+				}), context.Canceled)
+
+				assert.Equal(t, 5, db.CountRows(t, "ts_widgets"))
+				require.NoError(t, widgets.Save(widget), "what was taken back can be saved again")
+				require.NoError(t, session.Close())
+				assert.Equal(t, 6, db.CountRows(t, "ts_widgets"), "the harness ends the transaction, not the code")
+
+				if db.IsSQLServer() {
+					return // a reader there waits for the test's locks
+				}
+				other, err := db.DataSource().NewSession()
+				require.NoError(t, err)
+				committed, err := other.Executor().CountRaw(ctx, "SELECT COUNT(*) FROM ts_widgets")
+				require.NoError(t, err)
+				assert.Zero(t, committed)
+			})
+		})
 	}
 }
 

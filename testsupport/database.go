@@ -48,7 +48,9 @@ type Database struct {
 // Session is the database session the test should use.
 //
 // Under IsolateByRollback the test *must* use this one: anything opening its own
-// connection will not see the uncommitted rows.
+// connection will not see the uncommitted rows. It is the test's transaction there. A
+// Transaction of it is a savepoint in that one, so it can fail without ending the test's, and
+// it is one connection, which goroutines cannot use at the same time.
 func (d *Database) Session() dbCore.ISession {
 	return d.session
 }

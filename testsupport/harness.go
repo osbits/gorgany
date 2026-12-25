@@ -254,8 +254,9 @@ func (d *Database) beginRollbackScope(t *testing.T) {
 	release := make(chan struct{})
 	done := make(chan error, 1)
 
+	session := d.session
 	go func() {
-		done <- d.session.Transaction(context.Background(), func(tx dbCore.IDBTransaction) error {
+		done <- session.Transaction(context.Background(), func(tx dbCore.IDBTransaction) error {
 			ready <- tx
 			<-release
 			return errRollbackScope
@@ -265,6 +266,7 @@ func (d *Database) beginRollbackScope(t *testing.T) {
 	select {
 	case tx := <-ready:
 		d.tx = tx
+		d.session = &transactionSession{ISession: d.session, tx: tx, driver: d.config.Driver}
 	case err := <-done:
 		t.Fatalf("testsupport: could not begin the test transaction: %v", err)
 	}
@@ -279,6 +281,7 @@ func (d *Database) beginRollbackScope(t *testing.T) {
 			t.Errorf("testsupport: rolling back the test transaction: %v", err)
 		}
 		d.tx = nil
+		d.session = session
 	})
 }
 

@@ -91,6 +91,17 @@ rollback isolation, anything that opens its own connection — a goroutine, a se
 resolves its own session — will not see the test's uncommitted rows, and that looks like a
 bug in the code rather than in the harness.
 
+Under rollback isolation, `db.Session()` is the test's transaction. When the code under test calls
+`Transaction` on it, directly or through `orm.Transaction`, it gets a savepoint, so a transaction that
+fails takes back its own writes and the test goes on. Three things to know:
+
+- On SQL Server, a statement that fails ends the whole transaction, as it does in production. A
+  test that expects one to fail there and then goes on needs `IsolateByTruncation`.
+- On every engine, a statement that is cut off because its context ends, by a timeout say, closes the
+  connection. Later statements of the test fail with `driver: bad connection`, so a test of such a
+  timeout needs `IsolateByTruncation` too.
+- It is one connection. Goroutines of the code under test must not use it at the same time.
+
 Truncation also runs **before** the first test as well as after each one. A previous run
 that was interrupted (a panic, a `^C`, a `go test -timeout` kill) leaves rows behind, and a
 test that fails because of the *last* run's data is the worst kind to debug.
