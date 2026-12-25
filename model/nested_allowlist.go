@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"unsafe"
 
 	"github.com/osbits/gorgany/v2/app/core"
+	dbfield "github.com/osbits/gorgany/v2/db/field"
 )
 
 // untrackedDepth is how deep a value may nest before what it points to is remembered, to find
@@ -105,6 +107,9 @@ func restrictNested(v reflect.Value, inPlace bool, path *nesting) error {
 
 	switch v.Kind() {
 	case reflect.Struct:
+		if isNullField(v.Type()) {
+			return restrictNested(v.FieldByName("V"), false, path)
+		}
 		// A type that marshals itself decides what it writes.
 		if marshalsItself(v.Type(), inPlace) {
 			return nil
@@ -341,6 +346,14 @@ func marshalsItself(t reflect.Type, inPlace bool) bool {
 	}
 	pointer := reflect.PointerTo(t)
 	return inPlace && (pointer.Implements(jsonMarshalerType) || pointer.Implements(textMarshalerType))
+}
+
+var nullFieldPackage = reflect.TypeFor[dbfield.NullField[int]]().PkgPath()
+
+// isNullField reports whether t is a field.NullField. It marshals itself, by giving encoding/json
+// the value it holds, so a DTO in it has to be held to its list like any other.
+func isNullField(t reflect.Type) bool {
+	return t.Kind() == reflect.Struct && t.PkgPath() == nullFieldPackage && strings.HasPrefix(t.Name(), "NullField[")
 }
 
 // mayHoldDto reports whether a value of type t can hold a struct at all, which spares copying

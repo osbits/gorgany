@@ -183,6 +183,9 @@ func (thiz *ApiReturnObject) buildBodyElementWithin(element reflect.Value, inher
 	// dereferenced value this gets: every field of such a DTO was written.
 	element = addressable(element)
 
+	if isNullField(element.Type()) {
+		return restricted(element)
+	}
 	if marshaller, ok := element.Addr().Interface().(json.Marshaler); ok {
 		fieldContent, e := marshaller.MarshalJSON()
 		if e != nil {

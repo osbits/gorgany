@@ -185,6 +185,8 @@ func formatAddressList(field string, addresses []string) (string, error) {
 	return strings.Join(formatted, ",\r\n "), nil
 }
 
+// Send delivers mail through the configured server. A deadline of ctx bounds the delivery; that
+// ctx is cancelled does not stop it, see deliver.
 func (thiz MailService) Send(ctx context.Context, mail core.IMail) error {
 	body, err := thiz.buildBody(ctx, mail)
 	if err != nil {
@@ -200,9 +202,12 @@ func (thiz MailService) Send(ctx context.Context, mail core.IMail) error {
 		}
 	}
 
-	recipients := util.MergeSlice(mail.GetRecipients(), mail.GetCc(), mail.GetBcc())
+	var recipients []string
+	for _, address := range util.MergeSlice(mail.GetRecipients(), mail.GetCc(), mail.GetBcc()) {
+		recipients = append(recipients, envelopeAddress(address))
+	}
 
-	return smtp.SendMail(thiz.buildSmtpAddress(), thiz.buildAuth(), thiz.sender, recipients, body)
+	return thiz.deliver(ctx, envelopeAddress(thiz.sender), recipients, body)
 }
 
 func (thiz MailService) buildBody(ctx context.Context, mail core.IMail) ([]byte, error) {
@@ -315,6 +320,11 @@ func (thiz MailService) buildSmtpAddress() string {
 	return thiz.host + ":" + thiz.port
 }
 
+// buildAuth returns nil without credentials: a relay inside a private network asks for none, and
+// often does not offer AUTH at all.
 func (thiz MailService) buildAuth() smtp.Auth {
+	if thiz.username == "" && thiz.password == "" {
+		return nil
+	}
 	return smtp.PlainAuth("", thiz.username, thiz.password, thiz.host)
 }

@@ -111,6 +111,10 @@ func marshalReadableFields(dto interface{}, readableFields []string) ([]byte, er
 	newDto := reflect.New(dtoValue.Type())
 	copyReadableFields(dto, newDto.Interface(), readableFields)
 
+	if written, some := withoutUnwritable(dtoValue.Type(), readableFields); some {
+		return writeStruct(newDto.Elem(), written, true, &nesting{})
+	}
+
 	// The fields of a DTO nested in this one answer to its own AllowedFields.
 	// The copy is written as it is when one of them hides a field that has no zero value.
 	restrictedDto := reflect.New(dtoValue.Type())
@@ -125,6 +129,24 @@ func marshalReadableFields(dto interface{}, readableFields []string) ([]byte, er
 	}
 
 	return json.Marshal(restrictedDto.Interface())
+}
+
+// withoutUnwritable returns the fields of the struct type t to write when some have to be left out:
+// those the caller may not read whose zero value encoding/json cannot write, such as an enum that
+// refuses to be empty. The whole response failed for them.
+func withoutUnwritable(t reflect.Type, readableFields []string) (written []string, some bool) {
+	if marshalsItself(t, true) {
+		return nil, false
+	}
+	for i := 0; i < t.NumField(); i++ {
+		field := t.Field(i)
+		if isMarshalled(field) && !containsFold(readableFields, field.Name) && !zeroIsWritable(field) {
+			some = true
+			continue
+		}
+		written = append(written, field.Name)
+	}
+	return written, some
 }
 
 // copyReadableFields copies only the readable fields from source to destination

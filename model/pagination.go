@@ -182,9 +182,16 @@ func newFilter(field string, operator string, value any, domain any) (*Filter, e
 	}
 
 	operator = strings.ToLower(strings.Join(strings.Fields(operator), " "))
-	if operator == "" || (operator != "=" && operator != "!=" && operator != "like" && operator != "not like" &&
-		operator != "in" && operator != "not in" && operator != ">" && operator != ">=" && operator != "<" && operator != "<=") {
+	switch operator {
+	case "=", "!=", "like", "not like", "in", "not in", ">", ">=", "<", "<=":
+	case "", "==", "eq":
 		operator = "="
+	default:
+		// Read as = before, so a filter with <> found the opposite of what it asked for.
+		return nil, err2.ValidationError{
+			Field: "filter." + field,
+			Err:   fmt.Sprintf("Unknown operator %q, use one of =, !=, >, >=, <, <=, like, not like, in, not in", operator),
+		}
 	}
 
 	sc := cache.GetDomainSchemeCache().ParseDomain(domain)

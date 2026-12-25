@@ -5,6 +5,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/osbits/gorgany/v2/app/core"
 	grghttp "github.com/osbits/gorgany/v2/http"
 	"github.com/osbits/gorgany/v2/http/router"
+	"github.com/osbits/gorgany/v2/internal/caseless"
 )
 
 // SpaController serves a built single-page app: real files where they exist, and the
@@ -141,13 +143,18 @@ func (thiz *SpaController) Serve(message core.HttpMessage) {
 		return
 	}
 
-	if content, err := os.ReadFile(resolved); err == nil {
-		thiz.writeAsset(message, resolved, content)
-		return
-	} else if !os.IsNotExist(err) {
-		grghttp.WriteNegotiatedError(message, core.InternalErrorHttpStatus,
-			"Internal server error")
-		return
+	// Another spelling of an excluded path names no file, so the client router gets it.
+	if !thiz.isExcludedFile(requestPath) {
+		content, err := os.ReadFile(resolved)
+		if err == nil {
+			thiz.writeAsset(message, resolved, content)
+			return
+		}
+		if !os.IsNotExist(err) {
+			grghttp.WriteNegotiatedError(message, core.InternalErrorHttpStatus,
+				"Internal server error")
+			return
+		}
 	}
 
 	// No such file, so this is the deep-link fallback: the client-side router owns the path
@@ -185,7 +192,22 @@ func (thiz *SpaController) Serve(message core.HttpMessage) {
 
 // isExcluded reports whether this path must never be answered by the SPA.
 func (thiz *SpaController) isExcluded(requestPath string) bool {
+	return hasAnyPrefix(requestPath, thiz.exclusions())
+}
+
+// isExcludedFile reports whether the file a path leads to is under an excluded prefix. The path
+// may be spelled in another way than the prefix: //api/keys.json and /x/../api/keys.json are
+// cleaned up to it, and /API/keys.json is the same file where the file system ignores case.
+func (thiz *SpaController) isExcludedFile(requestPath string) bool {
+	var prefixes []string
 	for _, prefix := range thiz.exclusions() {
+		prefixes = append(prefixes, caseless.Fold(prefix))
+	}
+	return hasAnyPrefix(caseless.Fold(path.Clean("/"+requestPath)), prefixes)
+}
+
+func hasAnyPrefix(requestPath string, prefixes []string) bool {
+	for _, prefix := range prefixes {
 		if strings.HasSuffix(prefix, "/") {
 			if strings.HasPrefix(requestPath, prefix) {
 				return true
@@ -239,10 +261,10 @@ func (thiz *SpaController) resolve(requestPath string) (string, bool) {
 }
 
 // writeAsset sends a real file with a content type and a cache policy.
-func (thiz *SpaController) writeAsset(message core.HttpMessage, path string, content []byte) {
-	message.Response().SetHeader("Content-Type", contentTypeFor(path))
+func (thiz *SpaController) writeAsset(message core.HttpMessage, file string, content []byte) {
+	message.Response().SetHeader("Content-Type", contentTypeFor(file))
 
-	base := filepath.Base(path)
+	base := filepath.Base(file)
 	switch {
 	case base == thiz.indexFile():
 		// Reached when the client asks for /index.html by name. Same policy as the
@@ -282,8 +304,8 @@ func (thiz *SpaController) writeIndex(message core.HttpMessage) {
 }
 
 // contentTypeFor resolves a content type from the extension.
-func contentTypeFor(path string) string {
-	ext := filepath.Ext(path)
+func contentTypeFor(file string) string {
+	ext := filepath.Ext(file)
 	if ext == "" {
 		return "application/octet-stream"
 	}

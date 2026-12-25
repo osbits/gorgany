@@ -65,15 +65,26 @@ func (thiz attachmentContent) format(disposition string) (*bytes.Buffer, error) 
 	}
 	buf.WriteString("\r\n")
 
-	b := make([]byte, base64.StdEncoding.EncodedLen(len(thiz.Content)))
-	base64.StdEncoding.Encode(b, thiz.Content)
-	buf.Write(b)
+	writeBase64(buf, thiz.Content)
 
 	return buf, nil
 }
 
 func (thiz attachmentContent) FormatEmail() (*bytes.Buffer, error) {
 	return thiz.format("attachment")
+}
+
+// writeBase64 writes content in lines of 76 characters, the most RFC 2045 allows. It used to be
+// one line, and a server may refuse or cut one over 998 characters, which some 750 bytes make.
+func writeBase64(buf *bytes.Buffer, content []byte) {
+	const line = 76
+	encoded := base64.StdEncoding.EncodeToString(content)
+	for len(encoded) > line {
+		buf.WriteString(encoded[:line])
+		buf.WriteString("\r\n")
+		encoded = encoded[line:]
+	}
+	buf.WriteString(encoded)
 }
 
 type inlineContent struct {
@@ -93,9 +104,7 @@ func (thiz htmlContent) FormatEmail() (*bytes.Buffer, error) {
 	buf.WriteString("Content-Type: text/html; charset=\"UTF-8\"\r\n")
 	buf.WriteString("Content-Transfer-Encoding: base64\r\n\r\n")
 
-	mailBodyBuffer := make([]byte, base64.StdEncoding.EncodedLen(len(thiz.Content)))
-	base64.StdEncoding.Encode(mailBodyBuffer, thiz.Content)
-	buf.Write(mailBodyBuffer)
+	writeBase64(buf, thiz.Content)
 	buf.WriteString("\r\n")
 
 	return buf, nil

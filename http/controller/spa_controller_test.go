@@ -674,3 +674,26 @@ func TestAJsonAssetIsStillServed(t *testing.T) {
 	require.Equal(t, http.StatusOK, message.rec.status)
 	assert.Contains(t, string(message.rec.body), `"name":"app"`)
 }
+
+// TestAnExcludedFileIsNotServedUnderAnotherSpelling: the exclusion looked at the path as sent, and
+// the file was the one it is cleaned up to, or the same one in another case on a file system that
+// ignores it.
+func TestAnExcludedFileIsNotServedUnderAnotherSpelling(t *testing.T) {
+	root := builtApp(t)
+	require.NoError(t, os.Mkdir(filepath.Join(root, "api"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "api", "keys.json"), []byte("secret"), 0o600))
+	controller := NewSpaController(root)
+
+	for path, status := range map[string]int{
+		"/api/keys.json":      http.StatusNotFound,
+		"//api/keys.json":     http.StatusOK, // the index: the client router may own the path
+		"/x/../api/keys.json": http.StatusOK,
+		"/API/keys.json":      http.StatusOK,
+	} {
+		message := spaRequestFor("/")
+		message.req.raw.URL.Path = path
+		controller.Serve(message)
+		assert.Equal(t, status, message.rec.status, path)
+		assert.NotContains(t, string(message.rec.body), "secret", path)
+	}
+}

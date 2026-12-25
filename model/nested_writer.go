@@ -18,6 +18,9 @@ import (
 // v is only read. inPlace says whether encoding/json would find v addressable; see
 // marshalsItself.
 func writeNested(v reflect.Value, inPlace bool, path *nesting) (json.RawMessage, error) {
+	if isNullField(v.Type()) && v.FieldByName("Valid").Bool() {
+		return writeNested(v.FieldByName("V"), false, path)
+	}
 	if !mayHoldDto(v.Type()) || v.Kind() != reflect.Pointer && marshalsItself(v.Type(), inPlace) {
 		return writeAlone(v, inPlace)
 	}

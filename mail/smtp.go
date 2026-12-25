@@ -1,0 +1,109 @@
+package mail
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"net"
+	netmail "net/mail"
+	"net/smtp"
+	"time"
+)
+
+// answerTimeout is how long the mail server may take over one answer when the caller sets no
+// deadline. RFC 5321 (4.5.3.2) asks a client to wait this long for most commands.
+var answerTimeout = 5 * time.Minute
+
+// envelopeAddress returns the bare address of "App <app@example.com>". The SMTP commands take
+// nothing else, so a sender or a recipient with a display name was refused by the server. One
+// net/mail cannot parse is passed on for the server to judge.
+func envelopeAddress(address string) string {
+	parsed, err := netmail.ParseAddress(address)
+	if err != nil {
+		return address
+	}
+	return parsed.Address
+}
+
+// deliver hands the message to the mail server, as smtp.SendMail does, but does not wait for the
+// server without end: a caller's deadline bounds the whole of it, and answerTimeout each answer
+// when there is none.
+//
+// Only the deadline of ctx counts. Mail is often sent in the background with the context of the
+// request that caused it, which is cancelled as soon as that request is answered, and a message
+// lost for that reason would go unnoticed.
+func (thiz MailService) deliver(ctx context.Context, from string, to []string, message []byte) error {
+	dialer := net.Dialer{Timeout: answerTimeout}
+	deadline, limited := ctx.Deadline()
+	if limited {
+		dialer.Deadline = deadline
+	}
+	conn, err := dialer.Dial("tcp", thiz.buildSmtpAddress())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if !limited {
+		conn = answeringConn{conn}
+	} else if err := conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+
+	client, err := smtp.NewClient(conn, thiz.host)
+	if err != nil {
+		return err
+	}
+	if ok, _ := client.Extension("STARTTLS"); ok {
+		if err := client.StartTLS(&tls.Config{ServerName: thiz.host}); err != nil {
+			return err
+		}
+	}
+	if auth := thiz.buildAuth(); auth != nil {
+		if ok, _ := client.Extension("AUTH"); !ok {
+			return errors.New("smtp: server doesn't support AUTH")
+		}
+		if err := client.Auth(auth); err != nil {
+			return err
+		}
+	}
+
+	if err := client.Mail(from); err != nil {
+		return err
+	}
+	for _, recipient := range to {
+		if err := client.Rcpt(recipient); err != nil {
+			return err
+		}
+	}
+	data, err := client.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := data.Write(message); err != nil {
+		return err
+	}
+	if err := data.Close(); err != nil {
+		return err
+	}
+
+	// The server has taken the message. A caller told of an error now would send it again.
+	_ = client.Quit()
+	return nil
+}
+
+// answeringConn gives every read and write answerTimeout to finish.
+type answeringConn struct{ net.Conn }
+
+func (c answeringConn) Read(p []byte) (int, error) {
+	if err := c.SetReadDeadline(time.Now().Add(answerTimeout)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Read(p)
+}
+
+func (c answeringConn) Write(p []byte) (int, error) {
+	if err := c.SetWriteDeadline(time.Now().Add(answerTimeout)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Write(p)
+}

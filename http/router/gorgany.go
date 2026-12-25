@@ -12,9 +12,11 @@ import (
 	"strings"
 
 	"github.com/osbits/gorgany/v2/err"
+	"github.com/osbits/gorgany/v2/internal/caseless"
 	"github.com/osbits/gorgany/v2/util"
 
 	"github.com/go-chi/chi/v5"
+
 	"github.com/osbits/gorgany/v2/app/core"
 	grghttp "github.com/osbits/gorgany/v2/http"
 )
@@ -484,6 +486,10 @@ func matchesPattern(pattern, routePattern string) bool {
 // sent could be walked around: /public//invoices/7.txt and /public/x/../invoices/7.txt are the
 // invoice that a filter on /public/invoices/** guards. So the filter runs when any spelling
 // matches its pattern, and is skipped only when every spelling is excluded.
+//
+// Case is one more way to spell it. Where the file system ignores case, /public/Invoices/7.txt is
+// that invoice too, so the pattern is matched without regard to case. An exclude is not: it
+// switches a filter off, and does so for the path it names.
 func filterApplies(cfg core.IMiddlewareConfig, requestPath string) bool {
 	canonical := path.Clean(requestPath)
 	bare := canonical
@@ -510,6 +516,7 @@ func filterApplies(cfg core.IMiddlewareConfig, requestPath string) bool {
 // Excludes keep to matches: "/admin/login/**" never excluded /admin/login itself, and starting
 // to would switch a filter off where it runs today.
 func matchesSubtree(pattern, path string) bool {
+	pattern, path = caseless.Fold(pattern), caseless.Fold(path)
 	return matches(pattern, path) || strings.HasSuffix(pattern, "/**") && path == strings.TrimSuffix(pattern, "/**")
 }
 
