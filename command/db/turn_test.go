@@ -17,8 +17,8 @@ import (
 	dbCore "github.com/osbits/gorgany/v2/db/sql/core"
 )
 
-// turnEngines are handles on a pool of one connection, over the recording driver.
-var turnEngines = map[string]func(t *testing.T, r *recording) *gorm.DB{
+// turnHandles are handles on a pool of one connection, over the recording driver.
+var turnHandles = map[string]func(t *testing.T, r *recording) *gorm.DB{
 	"postgres": func(t *testing.T, r *recording) *gorm.DB { return onePool(t, recordingGorm(t, r)) },
 	"mysql": func(t *testing.T, r *recording) *gorm.DB {
 		handle, err := gorm.Open(mysql.New(mysql.Config{Conn: sql.OpenDB(r), SkipInitializeWithVersion: true}),
@@ -60,7 +60,7 @@ func inTime(t *testing.T, run func()) {
 
 func eachTurnEngine(t *testing.T, run func(t *testing.T, open func(t *testing.T, r *recording) *gorm.DB)) {
 	pollFast(t)
-	for name, open := range turnEngines {
+	for name, open := range turnHandles {
 		t.Run(name, func(t *testing.T) { run(t, open) })
 	}
 }
@@ -121,6 +121,40 @@ func TestTheTurnHasAConnectionOfItsOwn(t *testing.T) {
 				assert.True(t, strings.Contains(last, "RELEASE_LOCK") || strings.Contains(last, "ROLLBACK"), last)
 			}
 		})
+	})
+}
+
+// TestTheMigrationsKeepTheirConnection: what the application has set on it, a schema or a role, decides
+// where they work.
+func TestTheMigrationsKeepTheirConnection(t *testing.T) {
+	eachTurnEngine(t, func(t *testing.T, open func(t *testing.T, r *recording) *gorm.DB) {
+		r := &recording{}
+		handle := open(t, r)
+		require.NoError(t, handle.Exec("SET search_path TO tenant").Error)
+		for range 3 {
+			endTurn, err := takeTurn(handle)
+			require.NoError(t, err)
+			require.NoError(t, applyMigration(handle, widgets))
+			endTurn()
+		}
+		tenant := "SET search_path TO tenant"
+		assert.Equal(t, []string{tenant, tenant, tenant}, r.createdWith)
+	})
+}
+
+// TestNoLock: a migration may start db:seed itself, which would wait for that migration.
+func TestNoLock(t *testing.T) {
+	eachTurnEngine(t, func(t *testing.T, open func(t *testing.T, r *recording) *gorm.DB) {
+		withArgs(t, "db:migrate", "up", "--no-lock")
+		r := &recording{taken: 1 << 30}
+		handle, logged := open(t, r), captureCommandLog(t)
+		inTime(t, func() {
+			MigrateCommand{dataContext: &stubDataContext{migrations: []core.IMigration{widgets}}, dbContext: contextOf(handle)}.
+				Execute(context.Background())
+		})
+		assert.NotContains(t, strings.Join(r.log, "\n"), turnName)
+		assert.Contains(t, strings.Join(r.log, "\n"), "tx: CREATE TABLE widgets")
+		assert.Contains(t, logged.text(), "With --no-lock nothing keeps another")
 	})
 }
 

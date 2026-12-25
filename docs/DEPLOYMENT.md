@@ -392,24 +392,33 @@ logs `Waiting for our turn`, waits until the other one has finished, and then ru
 every deploy of several may migrate.
 
 - The run holds a lock in the database, on a connection of its own. This is one connection more than
-  the pool of the datasource is configured for, while the command runs.
-- The database frees the lock when the connection ends, so also when the process is killed. If the machine
-  or its network was lost, the database may notice only much later. To free the lock sooner, end that
-  connection. The log names the lock:
+  the pool of the datasource is configured for, while the command runs. The migrations run on the
+  connections of the pool, as before.
+- The database frees the lock when that connection ends, so also when the process is killed. A
+  statement that the killed process had sent may still run for a while. If the machine or its network was
+  lost, the database may notice only much later. To free the lock sooner, end its connection. The log
+  names the lock:
   - Postgres: `SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND classid = 1735550841`. There is
     one lock for each schema, `current_schema()` that is.
   - MySQL: `SELECT IS_USED_LOCK('gorgany.migrate.<database>')`.
-  - SQL Server: `sys.dm_tran_locks` with the `resource_type` `APPLICATION`.
-- A database that gives no lock, or no second connection, is migrated without one, and a warning says so.
-  A proxy that refuses the function is an example. A database engine of your own (DIALECTS.md) has no lock,
-  and there is no warning. Let one deploy run at a time there. The same goes for a cluster that takes writes
-  on several MySQL servers, or a proxy that sends reads to others: MySQL keeps this lock on one server.
+  - SQL Server: `sys.dm_tran_locks` with the `resource_type` `APPLICATION`. The lock is in `tempdb`, and on
+    Azure SQL in the database.
+- A database that gives no lock, or no connection for it, is migrated without one, and a warning says so.
+  A proxy that refuses the function is an example. A warning also says so if the connection is lost during
+  the run. A database engine of your own (DIALECTS.md) has no lock, and there is no warning. Let one deploy
+  run at a time there. The same goes for a cluster that takes writes on several MySQL servers, or a proxy
+  that sends reads to others: MySQL keeps this lock on one server.
 - The lock does not repair a migration that stopped halfway. MySQL commits with every change of the
   schema, so what a failed or killed migration has done before stays done, and the next run starts that
   migration from its beginning.
 - `db:migrate down` rolls back what was applied last when it was started. If that has changed while it
   waited, it rolls back nothing and exits with 1.
-- A migration must not start `db:migrate` or `db:seed` itself. That run waits for the one it was started by.
+- `--no-lock`, after `up` or `down`, runs without the lock, as releases before v2.10.0 do. Use it where the
+  lock is in the way:
+  - for a `db:migrate` or `db:seed` that a migration starts itself. Without the flag that run waits for the
+    one it was started by;
+  - where the server allows no more connections than the migrations themselves need;
+  - for a migration that lowers the pool's limit with `SetMaxOpenConns`.
 
 ## More than one datasource
 

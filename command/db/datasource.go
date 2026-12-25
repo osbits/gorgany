@@ -20,6 +20,10 @@ const DatasourceFlag = "datasource"
 // to roll back.
 const StepsFlag = "steps"
 
+// NoLockFlag is the flag with which db:migrate and db:seed do not take turns with another run on the same
+// database, for a migration that starts one of them itself, and for a database whose lock gets in the way.
+const NoLockFlag = "no-lock"
+
 // DatasourceScoped is the optional interface a migration or seeder implements to
 // declare which datasource it targets.
 //
@@ -80,6 +84,12 @@ func SelectedSteps() (int, error) {
 		return 0, fmt.Errorf("--%s must be at least 1, got %d", StepsFlag, steps)
 	}
 	return steps, nil
+}
+
+// noLock reports whether the command line has --no-lock.
+func noLock() bool {
+	value, ok := lookupFlag(os.Args, NoLockFlag)
+	return ok && value != "false"
 }
 
 // lookupFlag finds `--name=value`, `-name=value`, `--name value` or `-name value`

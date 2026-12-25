@@ -7,6 +7,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"sync"
 	"time"
 
@@ -41,8 +42,8 @@ var (
 	turnPoll   = 250 * time.Millisecond
 	turnRemind = time.Minute
 
-	// turnKeep is how often the connection that holds the lock is used, so that no timeout for idle
-	// connections or transactions ends it.
+	// turnKeep is how often the connection that holds the lock is used, so that a timeout for idle
+	// connections does not end it.
 	turnKeep = 5 * time.Second
 
 	// turnAnswer is how long the database may take for what the lock needs.
@@ -59,52 +60,71 @@ type turnLock struct {
 	args   []any // of ask and free
 }
 
-// turnLockOf returns the lock of the engine that connection leads to, or nil for an engine that gorgany
-// does not ship.
-func turnLockOf(engine string, connection *sql.Conn) (*turnLock, error) {
-	switch engine {
-	case "postgres":
+// turnEngine is how one engine locks.
+type turnEngine struct {
+	// place selects what a run works on, asked on a connection of the migrations.
+	place string
+	// lock returns the lock for that place. It is given the connection that is to hold it.
+	lock func(place string, connection *sql.Conn) *turnLock
+}
+
+var turnEngines = map[string]turnEngine{
+	"postgres": {
+		place: "SELECT coalesce(current_schema(), '')",
 		// A lock of the transaction and not of the session, which PgBouncer would lose: it may send each
 		// statement outside a transaction to another session.
 		//
 		// The transaction must not keep a snapshot. CREATE INDEX CONCURRENTLY waits for every older one,
 		// and would wait for the run that it is part of. Under READ COMMITTED a snapshot ends with its
-		// statement, but only once the next one has replaced the portal, which SHOW does without a
-		// snapshot of its own.
-		return &turnLock{
-			holder: fmt.Sprintf("the advisory lock with the classid %d", turnClass),
-			open:   "BEGIN ISOLATION LEVEL READ COMMITTED" + turnComment,
-			ask: fmt.Sprintf("SELECT CASE WHEN pg_try_advisory_xact_lock(%d, hashtext(coalesce(current_schema(), ''))) "+
-				"THEN 1 ELSE 0 END", turnClass) + turnComment,
-			settle: "SHOW transaction_isolation" + turnComment,
-			free:   "ROLLBACK" + turnComment,
-		}, nil
-
-	case sqlServerDialect:
-		return &turnLock{
-			holder: fmt.Sprintf("the application lock %q", turnName),
-			ask: "DECLARE @result int; EXEC @result = sp_getapplock @Resource = '" + turnName + "', " +
-				"@LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; " +
-				"SELECT CASE WHEN @result >= 0 THEN 1 WHEN @result = -1 THEN 0 END",
-			free: "EXEC sp_releaseapplock @Resource = '" + turnName + "', @LockOwner = 'Session'",
-		}, nil
-
-	case "mysql":
-		var database sql.NullString
-		ctx, cancel := context.WithTimeout(context.Background(), turnAnswer)
-		defer cancel()
-		if err := connection.QueryRowContext(ctx, "SELECT DATABASE()"+turnComment).Scan(&database); err != nil {
-			return nil, err
-		}
-		name := mysqlLockName(database.String)
-		return &turnLock{
-			holder: fmt.Sprintf("the lock %q", name),
-			ask:    "SELECT GET_LOCK(?, 0)" + turnComment,
-			free:   "DO RELEASE_LOCK(?)" + turnComment,
-			args:   []any{name},
-		}, nil
-	}
-	return nil, nil
+		// statement, but only once the next one has replaced the portal. SET does, and has none itself.
+		lock: func(schema string, _ *sql.Conn) *turnLock {
+			hash := fnv.New32a()
+			_, _ = hash.Write([]byte(schema))
+			return &turnLock{
+				holder: fmt.Sprintf("the advisory lock with the classid %d", turnClass),
+				open:   "BEGIN ISOLATION LEVEL READ COMMITTED" + turnComment,
+				ask: fmt.Sprintf("SELECT CASE WHEN pg_try_advisory_xact_lock(%d, %d) THEN 1 ELSE 0 END",
+					turnClass, int32(hash.Sum32())) + turnComment,
+				settle: "SET LOCAL idle_in_transaction_session_timeout = 0" + turnComment,
+				free:   "ROLLBACK" + turnComment,
+			}
+		},
+	},
+	"mysql": {
+		place: "SELECT coalesce(DATABASE(), '')",
+		lock: func(database string, _ *sql.Conn) *turnLock {
+			name := mysqlLockName(database)
+			return &turnLock{
+				holder: fmt.Sprintf("the lock %q", name),
+				ask:    "SELECT GET_LOCK(?, 0)" + turnComment,
+				free:   "DO RELEASE_LOCK(?)" + turnComment,
+				args:   []any{name},
+			}
+		},
+	},
+	sqlServerDialect: {
+		place: "SELECT DB_NAME()",
+		// Held in tempdb: a connection to the database itself is in the way of an ALTER DATABASE that needs
+		// the database alone. Azure SQL does not let a connection change its database, and has the lock in
+		// that database.
+		lock: func(database string, connection *sql.Conn) *turnLock {
+			where := "in tempdb"
+			ctx, cancel := context.WithTimeout(context.Background(), turnAnswer)
+			defer cancel()
+			if _, err := connection.ExecContext(ctx, "USE tempdb"); err != nil {
+				where = "in the database"
+			}
+			name := turnName + "." + database
+			return &turnLock{
+				holder: fmt.Sprintf("the application lock %q %s", name, where),
+				ask: "DECLARE @result int; EXEC @result = sp_getapplock @Resource = @p1, " +
+					"@LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; " +
+					"SELECT CASE WHEN @result >= 0 THEN 1 WHEN @result = -1 THEN 0 END",
+				free: "EXEC sp_releaseapplock @Resource = @p1, @LockOwner = 'Session'",
+				args: []any{name},
+			}
+		},
+	},
 }
 
 // mysqlLockName names the lock of one database. MySQL shares its locks among all databases of a server.
@@ -158,16 +178,21 @@ func (l *turnLock) release(connection *sql.Conn) error {
 // that lets the next one in. What the caller read before may be out of date by then.
 //
 // The lock has a connection of its own, for which the pool may open one more than it is configured for.
-// So nothing changes for the migrations: they run as if there were no lock, whatever they do with
-// their transaction, their connection or the pool. The lock ends with the process at the latest.
+// The migrations keep the connection that the pool has now, with everything the application has set on it,
+// and may do what they want with their transaction and the pool. The lock ends with the process at the latest.
 //
 // A database that gives no lock, or no second connection, is changed without one, as it was before
 // there was one. So is one of an engine that gorgany does not ship. But once the lock was refused, another
 // run is known to be there, and an error is returned instead.
 func takeTurn(gormInstance *gorm.DB) (func(), error) {
 	nothing := func() {}
-	engine := gormInstance.Name()
-	if engine != "postgres" && engine != "mysql" && engine != sqlServerDialect {
+	engine, ok := turnEngines[gormInstance.Name()]
+	if !ok {
+		return nothing, nil
+	}
+	if noLock() {
+		log.Log().Warnf("With --%s nothing keeps another db:migrate or db:seed from changing the database at "+
+			"the same time", NoLockFlag)
 		return nothing, nil
 	}
 	withoutLock := func(cause error) (func(), error) {
@@ -184,30 +209,30 @@ func takeTurn(gormInstance *gorm.DB) (func(), error) {
 	if limit > 0 {
 		pool.SetMaxOpenConns(limit + 1)
 	}
-	connection, err := pool.Conn(context.Background()) // which takes as long as it does for a migration
+	restoreLimit := func() {
+		if limit > 0 {
+			pool.SetMaxOpenConns(limit)
+		}
+	}
+	place, connection, err := anotherConnection(pool, engine)
 	if err != nil {
-		restoreLimit(pool, limit)
+		restoreLimit()
 		return withoutLock(err)
 	}
-	giveUp := func() {
-		// Not back to the pool: nobody knows what is still open on it.
+	giveBack := func() {
+		// Not to the pool, whose connections all have what the application has set on them, or nothing.
 		_ = connection.Raw(func(any) error { return driver.ErrBadConn })
 		_ = connection.Close()
-		restoreLimit(pool, limit)
+		restoreLimit()
 	}
 
-	lock, err := turnLockOf(engine, connection)
-	if err != nil {
-		giveUp()
-		return withoutLock(err)
-	}
-
+	lock := engine.lock(place, connection)
 	started := time.Now()
 	reminded := started
 	for waiting := false; ; waiting = true {
 		granted, err := lock.take(connection)
 		if err != nil {
-			giveUp()
+			giveBack()
 			if waiting {
 				return nil, fmt.Errorf("another db:migrate or db:seed was changing this database, and "+
 					"asking whether it still does failed: %w", err)
@@ -229,49 +254,58 @@ func takeTurn(gormInstance *gorm.DB) (func(), error) {
 		time.Sleep(turnPoll)
 	}
 
-	// The migrations need a connection too, and the server or a proxy may allow only one.
+	// A pooler in front of the database may have taken both connections, and have only one for them.
 	ctx, cancel := context.WithTimeout(context.Background(), turnAnswer)
 	defer cancel()
 	if err := pool.PingContext(ctx); err != nil {
-		giveUp()
-		return withoutLock(fmt.Errorf("it needs a second connection: %w", err))
+		giveBack()
+		return withoutLock(fmt.Errorf("the lock needs a connection of its own: %w", err))
 	}
 
 	letGo := keepConnection(connection)
 	return func() {
 		letGo()
-		if err := lock.release(connection); err != nil {
-			giveUp()
-			return
-		}
-		_ = connection.Close()
-		restoreLimit(pool, limit)
+		_ = lock.release(connection) // so that the next run need not wait for the connection to end
+		giveBack()
 	}, nil
 }
 
-func restoreLimit(pool *sql.DB, limit int) {
-	if limit > 0 {
-		pool.SetMaxOpenConns(limit)
+// anotherConnection returns a connection that is not the one the migrations will get, and what that one works
+// on.
+func anotherConnection(pool *sql.DB, engine turnEngine) (place string, another *sql.Conn, err error) {
+	theirs, err := pool.Conn(context.Background()) // which takes as long as it does for a migration
+	if err != nil {
+		return "", nil, err
 	}
+	defer func() { _ = theirs.Close() }() // back to the pool, for them
+
+	ctx, cancel := context.WithTimeout(context.Background(), turnAnswer)
+	defer cancel()
+	if err := theirs.QueryRowContext(ctx, engine.place+turnComment).Scan(&place); err != nil {
+		return "", nil, err
+	}
+	another, err = pool.Conn(ctx)
+	if err != nil {
+		return "", nil, fmt.Errorf("the lock needs a connection of its own: %w", err)
+	}
+	return place, another, nil
 }
 
 // keepConnection uses connection from time to time, until the returned function is called.
 func keepConnection(connection *sql.Conn) (stop func()) {
-	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
 	var finished sync.WaitGroup
 	finished.Go(func() {
 		ticker := time.NewTicker(turnKeep)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-done:
+			case <-ctx.Done():
 				return
 			case <-ticker.C:
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), turnAnswer)
-			err := connection.PingContext(ctx)
-			cancel()
-			if err != nil {
+			// No time limit: the driver would end the connection, which may only be slow.
+			if err := connection.PingContext(ctx); err != nil && ctx.Err() == nil {
 				log.Log().Warnf("The connection that held the lock is lost, so nothing keeps another db:migrate "+
 					"or db:seed from changing the database at the same time any more: %v", err)
 				return
@@ -279,7 +313,7 @@ func keepConnection(connection *sql.Conn) (stop func()) {
 		}
 	})
 	return func() {
-		close(done)
+		cancel()
 		finished.Wait()
 	}
 }

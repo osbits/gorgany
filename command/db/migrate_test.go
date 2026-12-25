@@ -39,6 +39,8 @@ type recording struct {
 	failLock   bool   // the database does not know the lock
 	allowed    int    // connections the server takes at the same time, 0 for any number
 	connected  int
+
+	createdWith []string // what was set on the connection of each CREATE TABLE
 }
 
 var errInjected = errors.New("injected failure")
@@ -58,6 +60,7 @@ func (r *recording) Driver() driver.Driver { return r }
 type recordingConn struct {
 	r    *recording
 	inTx bool
+	set  string // the last SET
 }
 
 func (c *recordingConn) Prepare(string) (driver.Stmt, error) {
@@ -103,6 +106,12 @@ func (c *recordingConn) where() string {
 
 func (c *recordingConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
 	c.r.log = append(c.r.log, c.where()+query)
+	switch {
+	case strings.HasPrefix(query, "SET ") && !strings.Contains(query, turnName):
+		c.set = query
+	case strings.HasPrefix(query, "CREATE TABLE"):
+		c.r.createdWith = append(c.r.createdWith, c.set)
+	}
 	if c.r.failExec != "" && strings.Contains(query, c.r.failExec) {
 		return nil, errInjected
 	}
@@ -117,7 +126,7 @@ func (c *recordingConn) QueryContext(_ context.Context, query string, args []dri
 
 	rows := &recordingRows{}
 	switch {
-	case strings.Contains(query, "SELECT DATABASE()"):
+	case strings.Contains(query, "DATABASE()"), strings.Contains(query, "current_schema()"):
 		return &recordingRows{values: [][]driver.Value{{"shop"}}}, nil
 	case isLockQuery(query) && c.r.failLock:
 		return nil, errInjected

@@ -44,6 +44,9 @@ func TestResolverAcceptsDatasourceOnEveryDbCommand(t *testing.T) {
 		{"db:diff", "--datasource=reports"},
 		{"db:migrate", "up", "--datasource=reports"},
 		{"db:migrate", "down", "--datasource=reports", "--steps=2"},
+		{"db:seed", "--no-lock", "--datasource=reports"},
+		{"db:seed", "--datasource=reports", "--no-lock"},
+		{"db:migrate", "up", "--no-lock", "--datasource=reports"},
 	}
 
 	for _, args := range cases {

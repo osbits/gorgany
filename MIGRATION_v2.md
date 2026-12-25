@@ -5240,10 +5240,11 @@ A run waits while another one works on the same database, and says so in the log
 there is nothing to do. Look at these:
 
 - **A migration that starts `db:migrate` or `db:seed` itself,** as another process for example, waits for
-  ever. Start that command after `db:migrate` instead.
+  ever. Give that command `--no-lock`, or start it after `db:migrate`.
 - **The number of connections:** the command uses one more than the pool of the datasource is configured
   for. If the server or a proxy does not allow it, or does not let functions like `GET_LOCK` pass, a warning
-  says that there is no lock. Keep such runs from running at the same time, as before.
+  says that there is no lock. Keep such runs from running at the same time, as before. If it allows the
+  lock, but then not every connection that a migration opens itself, that migration fails: use `--no-lock`.
 - **A time limit:** the waiting has none of its own. If your pipeline has none either, give the step one.
 
 ### A login is no longer undone by a late answer

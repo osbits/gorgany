@@ -19,6 +19,8 @@ type SeedCommand struct {
 	// exited 2 before Execute ran. Execute reads the value through SelectedDatasource,
 	// as db:migrate does.
 	Datasource string `command:"flag,name=datasource,default=default,description=datasource to seed (a key under databases)"`
+	// NoLock declares --no-lock in the same way.
+	NoLock bool `command:"flag,name=no-lock,description=do not take turns with another db:migrate or db:seed"`
 
 	dataContext core.IDataContext `container:"inject"`
 	dbContext   core.IDBContext   `container:"inject"`

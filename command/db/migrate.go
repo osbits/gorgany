@@ -32,7 +32,8 @@ const (
 )
 
 const migrateUsage = "Use 'cli db:migrate up [--datasource=<name>]' or " +
-	"'cli db:migrate down [--datasource=<name>] [--steps=<n>]'"
+	"'cli db:migrate down [--datasource=<name>] [--steps=<n>]'. " +
+	"With [--no-lock] it does not wait for another run on the same database"
 
 func (thiz MigrateCommand) Execute(ctx context.Context) {
 	if len(os.Args) < 3 {
