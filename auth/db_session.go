@@ -3,6 +3,8 @@ package auth
 import (
 	"database/sql/driver"
 	"encoding/json"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -560,17 +562,36 @@ func (s *DbSessionEntity) GetVersion() int64 {
 
 // attributesCopy returns a copy of the attribute bag that no other goroutine can reach.
 func (s *DbSessionEntity) attributesCopy() AttributesMap {
+	attributes, _ := s.versionedAttributes()
+	return attributes
+}
+
+// versionedAttributes returns a copy of the attribute bag and the row version it belongs to.
+func (s *DbSessionEntity) versionedAttributes() (AttributesMap, int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return maps.Clone(s.Attributes), s.Version
+}
 
-	if s.Attributes == nil {
-		return nil
+// pendingAttributeOps returns the changes to the attributes that are not written yet.
+func (s *DbSessionEntity) pendingAttributeOps() []attributeOp {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.attrOps)
+}
+
+// settle drops the pending changes in ops, which were written elsewhere, and leaves later ones.
+func (s *DbSessionEntity) settle(ops []attributeOp) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	last := uint64(0)
+	if len(ops) > 0 {
+		last = ops[len(ops)-1].generation
 	}
-	attributes := make(AttributesMap, len(s.Attributes))
-	for key, value := range s.Attributes {
-		attributes[key] = value
+	s.attrOps = slices.DeleteFunc(s.attrOps, func(op attributeOp) bool { return op.generation <= last })
+	if len(s.attrOps) == 0 {
+		clear(s.dirty)
 	}
-	return attributes
 }
 
 // AdoptPersistedMeta copies back what a save learned, so the next save of this session

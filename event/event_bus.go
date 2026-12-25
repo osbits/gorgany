@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"sync"
@@ -58,7 +59,8 @@ func (thiz *EventBus) SubscribeAsync(event string, subscriber core.ISubscriber) 
 // blocked forever. Validating first means the locked section cannot return early at all,
 // which is the same reason Container.storeBinding exists.
 //
-// A subscriber that is subscribed again stays one, and gets the new delivery.
+// A subscriber that is subscribed again stays one, and gets the new delivery. Two of a type without
+// fields are the same one, since Go gives them one address.
 func (thiz *EventBus) subscribe(event string, subscriber core.ISubscriber, async bool) error {
 	if err := validateSubscriber(subscriber); err != nil {
 		return err
@@ -99,7 +101,8 @@ func validateSubscriber(subscriber core.ISubscriber) error {
 }
 
 // Publish dispatches an event to its subscribers, in the order they subscribed. They read args with
-// core.EventArgs.
+// core.EventArgs. Each has maps of its own, since asynchronous ones run at the same time as others and
+// the publisher. The values in them are shared.
 //
 // An asynchronous subscriber outlives the call, and so its context is not cancelled with ctx. The
 // context of a request is, as soon as the response is written, and the subscriber's queries
@@ -122,12 +125,19 @@ func (thiz *EventBus) Publish(ctx context.Context, event string, args ...map[str
 	if ctx == nil { // it was passed on as it is before
 		ctx = context.Background()
 	}
-	ctx = core.WithEventArgs(ctx, args)
-	for _, config := range subscribed {
+	contexts := make([]context.Context, len(subscribed)) // before the first one could change args
+	for i := range subscribed {
+		copied := make([]map[string]any, len(args))
+		for j, arg := range args {
+			copied[j] = maps.Clone(arg)
+		}
+		contexts[i] = core.WithEventArgs(ctx, copied)
+	}
+	for i, config := range subscribed {
 		if config.async {
-			thiz.doPublishAsync(context.WithoutCancel(ctx), config.subscriber)
+			thiz.doPublishAsync(context.WithoutCancel(contexts[i]), config.subscriber)
 		} else {
-			config.subscriber.Handle(ctx)
+			config.subscriber.Handle(contexts[i])
 		}
 	}
 	return nil

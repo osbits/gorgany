@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/osbits/gorgany/v2/app"
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/osbits/gorgany/v2/decoder"
+	"github.com/osbits/gorgany/v2/log"
 	"github.com/osbits/gorgany/v2/model"
 	"github.com/osbits/gorgany/v2/service/dto"
 )
@@ -140,6 +142,7 @@ const multipartFramingAllowance int64 = 1 * 1024 * 1024
 type HTTPRequestScope struct {
 	R            *http.Request
 	cachedQuery  *decoder.QueryParams
+	plainQuery   *decoder.QueryParams // instead of cachedQuery when that has an error
 	maxFileBytes int64
 	maxBodyBytes int64
 	allowedMimes []string
@@ -193,27 +196,34 @@ func (s *HTTPRequestScope) PathParam(name string) string {
 }
 
 // QueryParam returns single value after decoder parsing.
+//
+// One member of a collection, items[0][name], is found under its whole name too.
 func (s *HTTPRequestScope) QueryParam(key string) string {
-	if err := s.parseQuery(); err != nil {
+	query := s.query()
+	if query == nil {
 		return ""
 	}
-	return s.cachedQuery.GetString(key)
+	value := query.GetString(key)
+	if value == "" && strings.HasSuffix(key, "]") {
+		value = decoder.PlainUrlValues(s.R.URL.Query()).GetString(key)
+	}
+	return value
 }
 
 // QueryParams returns []string for key.
 func (s *HTTPRequestScope) QueryParams(key string) []string {
-	if err := s.parseQuery(); err != nil {
-		return nil
+	if query := s.query(); query != nil {
+		return query.GetArray(key)
 	}
-	return s.cachedQuery.GetArray(key)
+	return nil
 }
 
 // QueryParamsMap returns []map[string]string for key.
 func (s *HTTPRequestScope) QueryParamsMap(key string) []map[string]string {
-	if err := s.parseQuery(); err != nil {
-		return nil
+	if query := s.query(); query != nil {
+		return query.GetArrayMap(key)
 	}
-	return s.cachedQuery.GetArrayMap(key)
+	return nil
 }
 
 // RawQuery returns r.URL.RawQuery.
@@ -222,10 +232,33 @@ func (s *HTTPRequestScope) RawQuery() string {
 }
 
 func (s *HTTPRequestScope) Query() core.QueryParams {
-	if err := s.parseQuery(); err != nil {
-		return nil
+	if query := s.query(); query != nil {
+		return query
 	}
-	return s.cachedQuery
+	return nil
+}
+
+// query returns the parameters for the methods that have no error to return, or nil for a query
+// string that is not one.
+//
+// A collection that cannot be read, such as prices[10452][amount], does not take the other
+// parameters along: each is there under its whole name then. A handler that takes a DTO gets the
+// error.
+func (s *HTTPRequestScope) query() *decoder.QueryParams {
+	err := s.parseQuery()
+	if err == nil {
+		return s.cachedQuery
+	}
+	if s.plainQuery == nil {
+		values, malformed := url.ParseQuery(s.R.URL.RawQuery)
+		if malformed != nil {
+			return nil
+		}
+		log.Log().Warnf("a collection in the query string of %q cannot be read: %v", s.R.URL.Path, err)
+		plain := decoder.PlainUrlValues(values)
+		s.plainQuery = &plain
+	}
+	return s.plainQuery
 }
 
 // Header gives direct access.

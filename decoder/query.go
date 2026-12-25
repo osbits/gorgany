@@ -86,6 +86,21 @@ func ParseUrlValues(params url.Values) (QueryParams, error) {
 	return processedParams, nil
 }
 
+// PlainUrlValues is ParseUrlValues without collections: items[0][name] is the name of a parameter
+// like any other.
+func PlainUrlValues(params url.Values) QueryParams {
+	plain := QueryParams{}
+	for key, values := range params {
+		switch {
+		case len(values) != 1:
+			plain[key] = values
+		case values[0] != "":
+			plain[key] = values[0]
+		}
+	}
+	return plain
+}
+
 type QueryParams map[string]any
 
 func (thiz QueryParams) GetString(key string) string {

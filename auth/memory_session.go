@@ -27,7 +27,10 @@ type Session struct {
 	attributes   map[string]string
 	createdAt    time.Time
 	lastActivity time.Time
-	mu           sync.Mutex
+	// successor is the session a renewal put in the place of this one. A request that was under way
+	// still holds this one, and what it changes has to reach the other. See handOver.
+	successor *Session
+	mu        sync.Mutex
 }
 
 // Every accessor on Session takes mu. The policy is deliberately uniform rather than
@@ -44,12 +47,40 @@ func (thiz *Session) GetId() string {
 }
 
 func (thiz *Session) SetItem(key string, value string) {
+	thiz.change(func(attributes map[string]string) { attributes[key] = value })
+}
+
+// change applies a change to the attributes, here and in the session that took this one's place.
+func (thiz *Session) change(apply func(attributes map[string]string)) {
 	thiz.mu.Lock()
 	if thiz.attributes == nil {
 		thiz.attributes = make(map[string]string)
 	}
-	thiz.attributes[key] = value
+	apply(thiz.attributes)
+	successor := thiz.successor
 	thiz.mu.Unlock()
+
+	if successor != nil {
+		successor.change(apply)
+	}
+}
+
+// handOver gives the attributes to next, which takes the place of this session. It is one step: a
+// change is either in what next gets or passed on to it. A flag that was cleared in between, that of an
+// administrator acting for a user, say, would be back otherwise.
+func (thiz *Session) handOver(next *Session) {
+	thiz.mu.Lock()
+	defer thiz.mu.Unlock()
+	next.mu.Lock()
+	defer next.mu.Unlock()
+
+	token := next.attributes[core.CSRFSessionKey]
+	next.attributes = make(map[string]string, len(thiz.attributes)+1)
+	maps.Copy(next.attributes, thiz.attributes)
+	if next.attributes[core.CSRFSessionKey] == "" {
+		next.attributes[core.CSRFSessionKey] = token
+	}
+	thiz.successor = next
 }
 
 func (thiz *Session) GetItem(key string) string {
@@ -59,12 +90,6 @@ func (thiz *Session) GetItem(key string) string {
 		return value
 	}
 	return ""
-}
-
-func (thiz *Session) attributesCopy() AttributesMap {
-	thiz.mu.Lock()
-	defer thiz.mu.Unlock()
-	return maps.Clone(thiz.attributes)
 }
 
 func (thiz *Session) GetUserId() string {
@@ -106,15 +131,11 @@ func (thiz *Session) GetExpiry() time.Time {
 }
 
 func (thiz *Session) ClearItem(attribute string) {
-	thiz.mu.Lock()
-	delete(thiz.attributes, attribute)
-	thiz.mu.Unlock()
+	thiz.change(func(attributes map[string]string) { delete(attributes, attribute) })
 }
 
 func (thiz *Session) ClearItems() {
-	thiz.mu.Lock()
-	thiz.attributes = make(map[string]string)
-	thiz.mu.Unlock()
+	thiz.change(func(attributes map[string]string) { clear(attributes) })
 }
 
 func (thiz *Session) GetCreatedAt() time.Time {

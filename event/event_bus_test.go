@@ -299,6 +299,30 @@ func TestAnAsyncSubscriberOutlivesTheRequest(t *testing.T) {
 	bus.WaitAsync()
 }
 
+type writingSubscriber struct{ name string }
+
+func (s *writingSubscriber) Handle(ctx context.Context) {
+	for i := range 100 {
+		core.EventArgs(ctx)[0][s.name] = i
+	}
+}
+
+// TestSubscribersDoNotShareTheArguments: two that write to them at the same time ended the process.
+func TestSubscribersDoNotShareTheArguments(t *testing.T) {
+	bus := NewEventBus()
+	for _, name := range []string{"a", "b", "c"} {
+		require.NoError(t, bus.SubscribeAsync("e", &writingSubscriber{name}))
+	}
+	args := map[string]any{"id": 7}
+	for range 20 {
+		require.NoError(t, bus.Publish(context.Background(), "e", args))
+		args["next"] = true
+		delete(args, "next")
+	}
+	bus.WaitAsync()
+	assert.Equal(t, map[string]any{"id": 7}, args)
+}
+
 // TestResubscribingCanChangeTheDeliveryMode: the same subscriber is not added a second time.
 func TestResubscribingCanChangeTheDeliveryMode(t *testing.T) {
 	bus := NewEventBus()

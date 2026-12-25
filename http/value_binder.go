@@ -241,7 +241,7 @@ func (b valueBinder) setStruct(field reflect.Value, key string, value any) error
 // setNullable binds a single value to one of the sql.Null types, or a field.NullField around one:
 // to the value it holds, which makes it valid. An object names the fields of a sql.Null type one
 // by one. For a NullField it is the value, as a NullField is written; {"v": …, "valid": …}, which
-// was the only way before, is still read.
+// was the only way before, is still read. So is one of the two alone: {"valid": false} is null.
 //
 // Empty text is no value in a form, where it is what an empty input sends, and never a date.
 func (b valueBinder) setNullable(field reflect.Value, key string, value any) (bool, error) {
@@ -272,21 +272,33 @@ func (b valueBinder) setNullable(field reflect.Value, key string, value any) (bo
 	return true, nil
 }
 
-// namesNullFields reports whether object is {"v": …, "valid": …} for a NullField that holds a
-// value of type held, and not a value with members of these names.
+// namesNullFields reports whether object is {"v": …, "valid": …}, or one of the two, for a NullField
+// that holds a value of type held, and not a value with members of these names.
 func (b valueBinder) namesNullFields(object map[string]any, held reflect.Type) bool {
 	_, hasValue := object["v"]
-	_, hasValid := object["valid"]
-	if !hasValue || !hasValid || len(object) != 2 {
+	valid, hasValid := object["valid"]
+	names := 0
+	for _, has := range []bool{hasValue, hasValid} {
+		if has {
+			names++
+		}
+	}
+	if names == 0 || names != len(object) {
 		return false
 	}
-	if util.IndirectType(held).Kind() != reflect.Struct {
-		return true
+	if _, err := strconv.ParseBool(textOf(valid)); hasValid && err != nil {
+		return false
 	}
-	fields := getTypeInfo(held, b.tag).fields
-	_, ownValue := fields["v"]
-	_, ownValid := fields["valid"]
-	return !ownValue && !ownValid
+	switch util.IndirectType(held).Kind() {
+	case reflect.Map, reflect.Interface:
+		return hasValid // {"v": 1} is as good a map as any
+	case reflect.Struct:
+		fields := getTypeInfo(held, b.tag).fields
+		_, ownValue := fields["v"]
+		_, ownValid := fields["valid"]
+		return !ownValue && !ownValid
+	}
+	return true
 }
 
 func (b valueBinder) setPrimitive(field reflect.Value, key string, value any) error {
@@ -300,6 +312,9 @@ func (b valueBinder) setPrimitive(field reflect.Value, key string, value any) er
 	}
 	if bound, err := bindText(field, key, value); bound {
 		return err
+	}
+	if _, isObject := asObject(value); isObject {
+		return newValidationError(key, "Value must be a single one") // not the text map[a:1]
 	}
 
 	text := textOf(value)

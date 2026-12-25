@@ -30,6 +30,8 @@ type fakeSessionRepo struct {
 
 	saveErr   error
 	deleteErr error
+	// refuse picks the rows that cannot be saved.
+	refuse func(row *DbSessionEntity) bool
 
 	// beforeSave and beforeDelete run before the statement touches the table, so a test can
 	// hold a request inside its database round trip and drive an interleaving without
@@ -123,6 +125,9 @@ func (r *fakeSessionRepo) Save(session *DbSessionEntity) error {
 	}
 	if r.saveErr != nil {
 		return r.saveErr
+	}
+	if r.refuse != nil && r.refuse(session) {
+		return assert.AnError
 	}
 	if err := r.countdownSaveFailure(); err != nil {
 		return err

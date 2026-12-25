@@ -306,7 +306,7 @@ func (thiz *ApiReturnObject) buildBodyElementWithin(element reflect.Value, inher
 			}
 		}
 
-		if !allows(rtField.Name) && !inheritsListOf(rtField, rvField, allowedFields) {
+		if !allows(rtField.Name) && !inheritsListOf(element.Type(), i, rvField) {
 			continue
 		}
 

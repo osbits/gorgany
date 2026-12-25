@@ -38,9 +38,10 @@ const (
 type sessionReplacer interface {
 	// replaceSession turns the identifier of old into another name of the session next, until
 	// the given time. It is one step: it reports false, and changes nothing, when old was
-	// revoked, replaced or given to another user since it was read. Revoking either identifier
-	// afterwards revokes next.
-	replaceSession(old, next core.ISession, until time.Time) (bool, error)
+	// revoked, replaced, given to another user or, in a store that counts versions, written since
+	// it had the given one. Revoking either identifier afterwards revokes next, and an attribute
+	// changed on old is changed on next.
+	replaceSession(old core.ISession, version int64, next core.ISession, until time.Time) (bool, error)
 }
 
 // replacer returns the storage as a sessionReplacer if it is one of the framework's own.
@@ -80,8 +81,14 @@ func (thiz *StandardAuthStrategy) renewSession(
 	// itself, and a parallel request that is led to it would renew it a second time.
 	identity := identityOf(old)
 	identity.lastActivity = time.Now()
-	if holder, ok := old.(interface{ attributesCopy() AttributesMap }); ok {
-		identity.attributes = holder.attributesCopy()
+	// The attributes and the version of the row they are from, in one go. An attribute cleared after
+	// this makes the version another one, and the renewal is left to a later request. A session in
+	// memory hands its attributes over itself.
+	var version int64
+	if stored, ok := old.(interface {
+		versionedAttributes() (AttributesMap, int64)
+	}); ok {
+		identity.attributes, version = stored.versionedAttributes()
 	}
 
 	next, cookie, err := thiz.sessionAfter(ctx, identity)
@@ -89,7 +96,7 @@ func (thiz *StandardAuthStrategy) renewSession(
 		return goesOn(old, err), nil
 	}
 
-	replaced, err := replacer.replaceSession(old, next, time.Now().Add(sessionRenewalGrace))
+	replaced, err := replacer.replaceSession(old, version, next, time.Now().Add(sessionRenewalGrace))
 	if err != nil || !replaced {
 		if _, revokeErr := thiz.revoke(next.GetId()); revokeErr != nil {
 			err2.HandleError(fmt.Errorf(
@@ -265,13 +272,39 @@ func (m *DbSessionMediator) replaceSession(
 	return true, nil
 }
 
-func (d *DbSessionStorage) replaceSession(old, next core.ISession, until time.Time) (bool, error) {
+func (d *DbSessionStorage) replaceSession(
+	old core.ISession, version int64, next core.ISession, until time.Time) (bool, error) {
 
-	versioned, ok := old.(interface{ GetVersion() int64 })
-	if !ok {
-		return false, fmt.Errorf("session %T has no version", old)
+	return d.mediator.replaceSession(old.GetId(), version, next, until)
+}
+
+// passOn makes the changes to the attributes of a session that was renewed in the meantime on the
+// session that took its place, and reports whether that is there. The caller holds the lock of
+// session. Its identity is not passed on: a session is renewed for the user it has.
+func (m *DbSessionMediator) passOn(session *DbSessionEntity, successor string) (bool, error) {
+	next, err := m.GetSession(successor)
+	if err != nil || next == nil || next.GetUserId() != session.GetUserId() {
+		return false, err
 	}
-	return d.mediator.replaceSession(old.GetId(), versioned.GetVersion(), next, until)
+	changes := session.pendingAttributeOps()
+	if len(changes) > 0 {
+		for _, op := range changes {
+			switch op.kind {
+			case attributeOpSet:
+				next.SetItem(op.key, op.value)
+			case attributeOpClear:
+				next.ClearItem(op.key)
+			case attributeOpClearAll:
+				next.ClearItems()
+			}
+		}
+		// Locks are only ever taken from a session to its successor; see deleteRow.
+		if err := m.UpdateSession(next); err != nil {
+			return false, err
+		}
+	}
+	session.settle(changes)
+	return true, nil
 }
 
 // versionedSessionDelete is a repository that can delete a row only as long as it is the one
@@ -343,7 +376,8 @@ type memorySuccession struct {
 }
 
 // replaceSession implements sessionReplacer.
-func (thiz *MemorySession) replaceSession(old, next core.ISession, until time.Time) (bool, error) {
+func (thiz *MemorySession) replaceSession(
+	old core.ISession, _ int64, next core.ISession, until time.Time) (bool, error) {
 
 	id := old.GetId()
 
@@ -353,6 +387,11 @@ func (thiz *MemorySession) replaceSession(old, next core.ISession, until time.Ti
 	held, ok := thiz.sessions[id]
 	if !ok || held.GetUserId() != next.GetUserId() {
 		return false, nil
+	}
+	if held, ok := held.(*Session); ok {
+		if next, ok := next.(*Session); ok {
+			held.handOver(next)
+		}
 	}
 	thiz.revokeLocked(id)
 	if thiz.successions == nil {

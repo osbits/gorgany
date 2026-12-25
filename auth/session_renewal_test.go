@@ -2,6 +2,7 @@ package auth
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -182,14 +183,14 @@ func TestTheRenewedIdentifierLeadsOnForAMinute(t *testing.T) {
 
 			replacer, ok := setup.server(0).replacer()
 			require.True(t, ok)
-			replaced, err := replacer.replaceSession(old, next, time.Now().Add(-time.Second))
+			replaced, err := replacer.replaceSession(old, versionOf(old), next, time.Now().Add(-time.Second))
 			require.NoError(t, err)
 			require.True(t, replaced)
 
 			assert.Nil(t, sessionById(t, setup.server(1).sessionManager, "old"))
 			assert.NotNil(t, sessionById(t, setup.server(1).sessionManager, "next"))
 
-			replaced, err = replacer.replaceSession(old, next, time.Now().Add(time.Minute))
+			replaced, err = replacer.replaceSession(old, versionOf(old), next, time.Now().Add(time.Minute))
 			require.NoError(t, err)
 			assert.False(t, replaced, "a session is replaced once")
 		})
@@ -229,9 +230,11 @@ func TestAStaleWriterDoesNotReviveARenewedSession(t *testing.T) {
 	require.NotNil(t, renewed)
 
 	stale.SetExpiry(time.Now().Add(24 * time.Hour))
-	stale.ClearItems()
 	stale.SetUserId("u-1")
+	require.NoError(t, setup.server(1).sessionManager.AddSession(stale), "the new session has it all")
+	stale.SetUserId("u-2")
 	require.ErrorIs(t, setup.server(1).sessionManager.AddSession(stale), orm.ErrRowGone)
+	assert.Equal(t, "u-1", storedRow(t, setup.repo, renewed.GetId()).GetUserId())
 
 	row := storedRow(t, setup.repo, id)
 	assert.Empty(t, row.UserID)
@@ -339,7 +342,7 @@ func TestARenewalDoesNotCarryAUserTheSessionLost(t *testing.T) {
 			old.SetUserId("")
 
 			replacer, _ := setup.server(0).replacer()
-			replaced, err := replacer.replaceSession(old, next, time.Now().Add(time.Minute))
+			replaced, err := replacer.replaceSession(old, versionOf(old), next, time.Now().Add(time.Minute))
 			require.NoError(t, err)
 			assert.False(t, replaced)
 			assert.Equal(t, "old", sessionById(t, storage, "old").GetId())
@@ -390,4 +393,79 @@ func TestALogoutSeesARenewalOnAnotherServer(t *testing.T) {
 	require.NotNil(t, renewed, "the renewal ran inside the logout")
 	assert.Nil(t, sessionById(t, setup.server(0).sessionManager, renewed.GetId()))
 	assert.Empty(t, setup.repo.rows)
+}
+
+// TestAChangeDuringARenewalIsKept: a request that was under way holds the session that was renewed.
+// The flag it cleared was copied to the new one before, and nothing cleared it there.
+func TestAChangeDuringARenewalIsKept(t *testing.T) {
+	for _, setup := range renewalSetups() {
+		t.Run(setup.name, func(t *testing.T) {
+			prepare := func(id string) core.ISession {
+				setup.idleSession(t, id)
+				if setup.repo != nil {
+					row := storedRow(t, setup.repo, id)
+					row.Attributes["impersonator"] = "admin"
+					setup.repo.put(row)
+				} else {
+					sessionById(t, setup.server(0).sessionManager, id).SetItem("impersonator", "admin")
+				}
+				return sessionById(t, setup.server(1).sessionManager, id)
+			}
+			change := func(held core.ISession) {
+				held.ClearItem("impersonator")
+				held.SetItem("basket", "pears")
+			}
+			check := func(id, when string) {
+				later, _ := requestCarrying(id)
+				session := setup.server(0).CurrentSession(contextWith(later))
+				require.NotNil(t, session, when)
+				assert.Equal(t, "u-1", session.GetUserId(), when)
+				assert.Empty(t, session.GetItem("impersonator"), when)
+				assert.Equal(t, "pears", session.GetItem("basket"), when)
+				assert.Equal(t, "token-"+id, session.GetItem(core.CSRFSessionKey), when)
+			}
+
+			held := prepare("changed-afterwards")
+			request, _ := requestCarrying("changed-afterwards")
+			renewed := setup.server(0).CurrentSession(contextWith(request))
+			require.NotEqual(t, "changed-afterwards", renewed.GetId())
+			change(held)
+			check("changed-afterwards", "after the renewal")
+			if status, ok := held.(core.ISessionWriteStatus); ok {
+				assert.NoError(t, status.PendingWriteError())
+			}
+
+			for round := range 50 {
+				id := fmt.Sprintf("changed-meanwhile-%d", round)
+				held := prepare(id)
+				request, _ := requestCarrying(id)
+				atOnce(
+					func() { setup.server(0).CurrentSession(contextWith(request)) },
+					func() { change(held) })
+				check(id, "during the renewal")
+			}
+
+			if setup.repo != nil {
+				held := prepare("changed-while-stored")
+				once := sync.Once{}
+				setup.repo.beforeSave = func(id string) {
+					if id != "changed-while-stored" {
+						once.Do(func() { change(held) })
+					}
+				}
+				request, _ := requestCarrying("changed-while-stored")
+				setup.server(0).CurrentSession(contextWith(request))
+				setup.repo.beforeSave = nil
+				check("changed-while-stored", "while the new one is stored")
+			}
+		})
+	}
+}
+
+// versionOf returns the row version of a session, or 0 for one in memory.
+func versionOf(session core.ISession) int64 {
+	if stored, ok := session.(interface{ GetVersion() int64 }); ok {
+		return stored.GetVersion()
+	}
+	return 0
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/osbits/gorgany/v2/app/core"
@@ -26,12 +27,25 @@ const loginGrace = 10 * time.Second
 // or is about to get it.
 var ErrReplacedByLogin = errors.New("the presented session was just replaced by a login")
 
-// loginMark is the identifier under which the store remembers that id gave way to a login. It is an
-// anonymous session that ends after loginGrace, so any storage can keep it, for every server.
+// loginMarkKey is the attribute of a login mark that says until when it counts, in Unix
+// milliseconds. The expiry of the stored session does not: a request that presents the identifier of
+// the mark, which anybody who knows the old one can compute, would move it forward.
+const loginMarkKey = "gorgany.session.login"
+
+// loginMarkKept is how long the store keeps a mark. It outlasts loginGrace, so that a login that
+// failed can be tried again on the same cookie: a store deletes an expired session when it is asked
+// for it, and does not take its identifier a second time.
+const loginMarkKept = 10 * time.Minute
+
+// loginMark is the identifier under which the store remembers that id gave way to a login. It is a
+// session without a user that nobody can use, so any storage can keep it, for every server.
 func loginMark(id string) string {
 	sum := sha256.Sum256([]byte("gorgany.session.login:" + id))
 	return hex.EncodeToString(sum[:])
 }
+
+// isLoginMark reports whether session is such a note and not a session of a visitor.
+func isLoginMark(session core.ISession) bool { return session.GetItem(loginMarkKey) != "" }
 
 // markLogin remembers that the sessions named by ids give way to a login. The function it returns
 // takes that back, for a login that fails after all.
@@ -39,36 +53,44 @@ func loginMark(id string) string {
 // The login does not depend on it, so an error is only reported. Without a working store the login
 // fails anyway.
 func (thiz *StandardAuthStrategy) markLogin(ids ...string) (takeBack func()) {
-	var marks []core.ISession
+	var marked []string
 	for i, id := range ids {
 		if !validSessionId(id) || i > 0 && id == ids[0] {
 			continue
 		}
-		until := time.Now().Add(loginGrace)
-		mark, err := thiz.sessionManager.GetSessionById(loginMark(id))
-		if err == nil {
-			if mark == nil {
-				mark = thiz.sessionFactory.CreateSession(loginMark(id), until)
-			} else {
-				mark.SetExpiry(until) // of an earlier login
-			}
-			err = thiz.sessionManager.AddSession(mark)
-		}
+		err := thiz.setLoginMark(id, time.Now().Add(loginGrace))
 		if err != nil {
-			err2.HandleError(fmt.Errorf("could not remember a login: %w", err))
+			// A second login on the same cookie may have been first. Its mark is not ours to end.
+			if replaced, checkErr := thiz.replacedByLogin(id); checkErr != nil || !replaced {
+				err2.HandleError(fmt.Errorf("could not remember a login: %w", err))
+			}
 			continue
 		}
-		marks = append(marks, mark)
+		marked = append(marked, id)
 	}
 	return func() {
-		for _, mark := range marks {
-			// Ended and not deleted: a store does not take a deleted identifier again.
-			mark.SetExpiry(time.Now().Add(-time.Second))
-			if err := thiz.sessionManager.AddSession(mark); err != nil {
+		for _, id := range marked {
+			if err := thiz.setLoginMark(id, time.Unix(0, 0)); err != nil {
 				err2.HandleError(fmt.Errorf("could not take back the note of a login: %w", err))
 			}
 		}
 	}
+}
+
+// setLoginMark stores the mark of id, which counts until the given time.
+func (thiz *StandardAuthStrategy) setLoginMark(id string, until time.Time) error {
+	kept := time.Now().Add(loginMarkKept)
+	mark, err := thiz.sessionManager.GetSessionById(loginMark(id))
+	if err != nil {
+		return err
+	}
+	if mark == nil {
+		mark = thiz.sessionFactory.CreateSession(loginMark(id), kept)
+	} else {
+		mark.SetExpiry(kept)
+	}
+	setItems(mark, AttributesMap{loginMarkKey: strconv.FormatInt(until.UnixMilli(), 10)})
+	return thiz.sessionManager.AddSession(mark)
 }
 
 // replacedByLogin reports whether id gave way to a login a moment ago.
@@ -77,7 +99,11 @@ func (thiz *StandardAuthStrategy) replacedByLogin(id string) (bool, error) {
 		return false, nil
 	}
 	mark, err := thiz.sessionManager.GetSessionById(loginMark(id))
-	return err == nil && mark != nil && !mark.IsExpired(), err
+	if err != nil || mark == nil {
+		return false, err
+	}
+	until, err := strconv.ParseInt(mark.GetItem(loginMarkKey), 10, 64)
+	return err == nil && time.Now().UnixMilli() < until, nil
 }
 
 // presentedCookie returns the identifier in the session cookie of the request, which is what the

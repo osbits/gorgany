@@ -514,9 +514,11 @@ func TestAnObjectIsTheValueOfANullField(t *testing.T) {
 	got, err := bindJSON(t, `{"item":{}}`)
 	require.NoError(t, err)
 	assert.True(t, got.Item.Valid, "an empty object is one")
-	got, err = bindJSON(t, `{"item":null}`)
-	require.NoError(t, err)
-	assert.False(t, got.Item.Valid)
+	for _, body := range []string{`{"item":null}`, `{"item":{"valid":false}}`, `{"item":{"v":{"name":"a"}}}`} {
+		got, err = bindJSON(t, body)
+		require.NoError(t, err, body)
+		assert.False(t, got.Item.Valid, body)
+	}
 
 	type coupon struct {
 		V     int  `json:"v"`
@@ -532,6 +534,48 @@ func TestAnObjectIsTheValueOfANullField(t *testing.T) {
 	}))
 	assert.Equal(t, nullOf(coupon{V: 3}), dest.Coupon, "a value with members of these names")
 	assert.Equal(t, nullOf(map[string]any{"valid": "until May"}), dest.Extra)
+}
+
+// TestAnObjectIsNoText: an object for a text field was stored as Go prints it, map[$ne:x].
+func TestAnObjectIsNoText(t *testing.T) {
+	type command struct {
+		Name  string                    `json:"name"`
+		Alias dbfield.NullField[string] `json:"alias"`
+		Size  dbfield.NullField[int]    `json:"size"`
+	}
+	for field, value := range map[string]any{
+		"name": map[string]any{"$ne": "x"}, "alias": map[string]any{"$ne": "x"}, "size": map[string]any{"a": true},
+	} {
+		var dest command
+		assert.Error(t, jsonBinder.initStruct(&dest, map[string]any{field: value}), field)
+		assert.Equal(t, command{}, dest, field)
+	}
+	dest := command{Alias: nullOf("old"), Size: nullOf(3)}
+	require.NoError(t, jsonBinder.initStruct(&dest, map[string]any{
+		"alias": map[string]any{"valid": false}, "size": map[string]any{"valid": false}}))
+	assert.False(t, dest.Alias.Valid)
+	assert.False(t, dest.Size.Valid)
+}
+
+// TestOneListTakesNoOtherParameterAlong: forms that use the id of a record as the index were read by
+// the whole name of a parameter, and an index over the limit left the handler without any.
+func TestOneListTakesNoOtherParameterAlong(t *testing.T) {
+	read := func(query string) *HTTPRequestScope {
+		return NewHTTPRequestScope(httptest.NewRequest(http.MethodGet, "/?"+query, nil))
+	}
+	scope := read("owner=7&tag=a&tag=b&prices[10452][amount]=5")
+	assert.Equal(t, "7", scope.QueryParam("owner"))
+	assert.Equal(t, "5", scope.QueryParam("prices[10452][amount]"))
+	assert.Equal(t, []string{"a", "b"}, scope.QueryParams("tag"))
+	assert.Equal(t, "7", scope.Query().GetString("owner"))
+	message, _ := newTestMessage(t, scope.R)
+	assert.Error(t, (&QueryParser{message: message}).Parse(&struct{ Owner string }{}), "a DTO is told")
+
+	scope = read("prices[45][amount]=5")
+	assert.Equal(t, "5", scope.QueryParam("prices[45][amount]"))
+	assert.Len(t, scope.QueryParamsMap("prices"), 46)
+	assert.Empty(t, scope.QueryParam("prices[45][nothing]"))
+	assert.Nil(t, read("a=%zz&owner=7").Query(), "that is no query string")
 }
 
 // TestAFloatIsANumber: NaN and Inf were bound, and no response with them can be written as JSON.

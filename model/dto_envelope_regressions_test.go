@@ -138,6 +138,121 @@ func TestAListOnTheValueMakesNoDifference(t *testing.T) {
 	}
 }
 
+var sharedList = []string{"ID", "Name"}
+
+// LeafAuthor has a list the compiler inlines into the method of a struct that embeds it.
+type LeafAuthor struct{ ID, Name, Secret string }
+
+func (LeafAuthor) AllowedFields() []string          { return sharedList }
+func (LeafAuthor) AllowedProtectedFields() []string { return nil }
+
+type PointerAuthor struct{ ID, Name, Secret string }
+
+func (*PointerAuthor) AllowedFields() []string          { return []string{"ID", "Name"} }
+func (*PointerAuthor) AllowedProtectedFields() []string { return nil }
+
+type samePost struct {
+	LeafAuthor `json:"author"`
+	ID, Name   string
+}
+
+func (samePost) AllowedFields() []string { return sharedList }
+
+type sameAsLeaf struct {
+	LeafAuthor `json:"author"`
+	ID, Name   string
+}
+
+func (p sameAsLeaf) AllowedFields() []string { return p.LeafAuthor.AllowedFields() }
+
+type sameByPointer struct {
+	PointerAuthor `json:"author"`
+	ID, Name      string
+}
+
+func (*sameByPointer) AllowedFields() []string { return []string{"ID", "Name"} }
+
+type sameMixed struct {
+	*PointerAuthor `json:"author"`
+	ID, Name       string
+}
+
+func (sameMixed) AllowedFields() []string { return []string{"ID", "Name"} }
+
+type inheritsLeaf struct {
+	LeafAuthor `json:"author"`
+	ID         string
+}
+
+type inheritsPointer struct {
+	PointerAuthor `json:"author"`
+	ID            string
+}
+
+type MiddleAuthor struct{ LeafAuthor }
+
+type inheritsDeeper struct {
+	MiddleAuthor `json:"author"`
+	ID           string
+}
+
+type listOnly struct{}
+
+func (listOnly) AllowedFields() []string { return []string{"ID"} }
+
+type Listing struct{ listOnly }
+
+// twoLists has the list of Listing, which is less deep than the one of MiddleAuthor's author.
+type twoLists struct {
+	PointerListing `json:"listing"`
+	Deep           `json:"deep"`
+	ID             string
+}
+
+type PointerListing struct{ ID, Secret string }
+
+func (PointerListing) AllowedFields() []string          { return []string{"ID"} }
+func (PointerListing) AllowedProtectedFields() []string { return nil }
+
+type Deep struct{ MiddleAuthor }
+
+type SelfListed struct {
+	*SelfListed
+	*PointerAuthor `json:"author"`
+	ID             string
+}
+
+// TestAListOfItsOwnDecides: a DTO that lists the same names as its embed was taken for one that has
+// no list of its own, and the embed it leaves out was written.
+func TestAListOfItsOwnDecides(t *testing.T) {
+	leaf, pointer := LeafAuthor{"a1", "Ann", "SECRET"}, PointerAuthor{"a1", "Ann", "SECRET"}
+	for name, dto := range map[string]any{
+		"value":     samePost{leaf, "p1", "post"},
+		"delegated": sameAsLeaf{leaf, "p1", "post"},
+		"pointer":   sameByPointer{pointer, "p1", "post"},
+		"mixed":     sameMixed{&pointer, "p1", "post"},
+	} {
+		assert.JSONEq(t, `{"ID":"p1","Name":"post"}`, bodyWritten(t, dto), name)
+		assert.NotContains(t, bodyWritten(t, anyField{dto}), "a1", name)
+		assert.NotContains(t, bodyWritten(t, anyField{dto}), "SECRET", name)
+	}
+
+	for name, test := range map[string]struct {
+		dto  any
+		want string
+	}{
+		"value":    {inheritsLeaf{leaf, "p1"}, `{"ID":"p1","author":{"ID":"a1","Name":"Ann"}}`},
+		"pointer":  {inheritsPointer{pointer, "p1"}, `{"ID":"p1","author":{"ID":"a1","Name":"Ann"}}`},
+		"deeper":   {inheritsDeeper{MiddleAuthor{leaf}, "p1"}, `{"ID":"p1","author":{"ID":"a1","Name":"Ann"}}`},
+		"two":      {twoLists{PointerListing{"l1", "SECRET"}, Deep{MiddleAuthor{leaf}}, "p1"}, `{"ID":"p1","listing":{"ID":"l1"}}`},
+		"circular": {SelfListed{nil, &pointer, "p1"}, `{"ID":"p1","author":{"ID":"a1","Name":"Ann","Secret":""}}`},
+	} {
+		assert.JSONEq(t, test.want, bodyWritten(t, test.dto), name)
+		assert.NotContains(t, bodyWritten(t, anyField{test.dto}), "SECRET", name)
+	}
+	assert.Equal(t, -1, embedWithList(reflect.TypeFor[Listing]()), "a list alone does not make a DTO")
+}
+
 // strictStatus is an enum that refuses to write a value it does not know, "" included.
 type strictStatus string
 

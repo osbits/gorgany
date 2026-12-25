@@ -2,7 +2,9 @@ package auth
 
 import (
 	"errors"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/stretchr/testify/assert"
@@ -63,23 +65,94 @@ func (s *failingUserSessions) AddSession(session core.ISession) error {
 
 // TestAFailedLoginLeavesNoMark: the visitor sees the login page again, and it needs a session.
 func TestAFailedLoginLeavesNoMark(t *testing.T) {
-	store := &failingUserSessions{NewMemorySession(3600e9), true}
-	strategy := strategyFor(sessionBackend{storage: store, factory: NewMemorySessionFactory()})
-	before := plantedSession(t, strategy).GetId()
+	check := func(t *testing.T, strategy *StandardAuthStrategy, setDown func(bool)) {
+		before := plantedSession(t, strategy).GetId()
+		setDown(true)
+		login, _ := requestCarrying(before)
+		_, err := strategy.Login(&stubUser{id: "u-1"}, contextWith(login))
+		require.Error(t, err)
+		setDown(false)
 
-	login, _ := requestCarrying(before)
-	_, err := strategy.Login(&stubUser{id: "u-1"}, contextWith(login))
-	require.Error(t, err)
+		retry, _ := requestCarrying(before)
+		_, err = strategy.NewSessionWithoutUser(contextWith(retry))
+		require.NoError(t, err)
 
-	retry, _ := requestCarrying(before)
-	_, err = strategy.NewSessionWithoutUser(contextWith(retry))
-	require.NoError(t, err)
+		_, err = strategy.Login(&stubUser{id: "u-1"}, contextWith(login))
+		require.NoError(t, err)
+		_, err = strategy.NewSessionWithoutUser(contextWith(retry))
+		assert.ErrorIs(t, err, ErrReplacedByLogin, "the second try leaves one")
+	}
 
-	store.down = false
-	_, err = strategy.Login(&stubUser{id: "u-1"}, contextWith(login))
-	require.NoError(t, err)
-	_, err = strategy.NewSessionWithoutUser(contextWith(retry))
-	assert.ErrorIs(t, err, ErrReplacedByLogin, "the second try leaves one")
+	t.Run("memory", func(t *testing.T) {
+		store := &failingUserSessions{MemorySession: NewMemorySession(time.Hour)}
+		check(t, strategyFor(sessionBackend{storage: store, factory: NewMemorySessionFactory()}),
+			func(down bool) { store.down = down })
+	})
+	t.Run("database", func(t *testing.T) {
+		setup := renewalSetups()[1]
+		check(t, setup.server(0), func(down bool) {
+			setup.repo.refuse = nil
+			if down {
+				setup.repo.refuse = func(row *DbSessionEntity) bool { return row.UserID != "" }
+			}
+		})
+	})
+}
+
+// TestALoginFormSentTwice: the login that comes second finds the session revoked and fails. It took
+// back the mark of the one that succeeded.
+func TestALoginFormSentTwice(t *testing.T) {
+	for _, setup := range renewalSetups() {
+		t.Run(setup.name, func(t *testing.T) {
+			for range 200 {
+				before := plantedSession(t, setup.server(0)).GetId()
+				var errs [2]error
+				var logins [2]func()
+				for i := range logins {
+					logins[i] = func() {
+						message, _ := requestCarrying(before)
+						_, errs[i] = setup.server(i).Login(&stubUser{id: "u-1"}, contextWith(message))
+					}
+				}
+				atOnce(logins[:]...)
+				require.True(t, errs[0] == nil || errs[1] == nil, "one of them is signed in")
+
+				late, cookies := requestCarrying(before)
+				_, err := setup.server(0).NewSessionWithoutUser(contextWith(late))
+				require.ErrorIs(t, err, ErrReplacedByLogin)
+				require.Empty(t, cookies.set)
+			}
+		})
+	}
+}
+
+// TestALoginMarkIsNoSession: whoever knows the old identifier can compute the one of the mark. As a
+// cookie it was a session, and each request with it kept the mark, and the browsers it applies to
+// without a session, for longer.
+func TestALoginMarkIsNoSession(t *testing.T) {
+	for _, setup := range renewalSetups() {
+		t.Run(setup.name, func(t *testing.T) {
+			strategy := setup.server(0)
+			before := plantedSession(t, strategy).GetId()
+			login, _ := requestCarrying(before)
+			_, err := strategy.Login(&stubUser{id: "u-1"}, contextWith(login))
+			require.NoError(t, err)
+
+			message, cookies := requestCarrying(loginMark(before))
+			assert.Nil(t, strategy.CurrentSession(contextWith(message)))
+			fresh, err := strategy.NewSessionWithoutUser(contextWith(message))
+			require.NoError(t, err)
+			assert.NotEqual(t, loginMark(before), fresh.GetId())
+			assert.Len(t, cookiesNamed(cookies, SessionCookieName()), 1)
+
+			mark := sessionById(t, strategy.sessionManager, loginMark(before))
+			mark.SetExpiry(time.Now().Add(24 * time.Hour))
+			mark.SetItem(loginMarkKey, strconv.FormatInt(time.Now().Add(-time.Second).UnixMilli(), 10))
+			late, _ := requestCarrying(before)
+			_, err = strategy.NewSessionWithoutUser(contextWith(late))
+			assert.NoError(t, err, "a later expiry does not prolong it")
+		})
+	}
 }
 
 // TestARenewedSessionKeepsWhatItHolds: a session moves to another identifier after half an hour

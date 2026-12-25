@@ -320,6 +320,14 @@ func (m *DbSessionMediator) persistReconciling(session *DbSessionEntity) error {
 				orm.ErrRowGone, session.GetId())
 		}
 		if successor, _ := row.succession(); successor != "" {
+			passed, passErr := m.passOn(session, successor)
+			if passErr != nil {
+				return fmt.Errorf("session %s was renewed while it was being written, and its "+
+					"changes could not be passed on: %w", session.GetId(), passErr)
+			}
+			if passed {
+				return nil
+			}
 			return fmt.Errorf("%w: session %s was renewed while it was being written",
 				orm.ErrRowGone, session.GetId())
 		}

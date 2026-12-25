@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -217,6 +218,8 @@ func (thiz *StandardAuthStrategy) RotateSession(
 	return session, nil
 }
 
+var errAlreadyRevoked = errors.New("was already revoked")
+
 // rotateSession is RotateSession without writing the cookie, for Login — which has more that
 // can fail after the new session exists.
 func (thiz *StandardAuthStrategy) rotateSession(
@@ -235,7 +238,7 @@ func (thiz *StandardAuthStrategy) rotateSession(
 	}
 	if !wasLive {
 		return nil, nil, fmt.Errorf(
-			"session %s was already revoked, so it will not be rotated", oldSession.GetId())
+			"session %s %w, so it will not be rotated", oldSession.GetId(), errAlreadyRevoked)
 	}
 
 	return thiz.sessionAfter(ctx, identity)
@@ -304,7 +307,11 @@ func (thiz *StandardAuthStrategy) Login(user core.Authenticable, ctx context.Con
 	} else {
 		session, cookie, err = thiz.rotateSession(ctx, existingSession)
 		if err != nil {
-			takeBack()
+			// When the form was sent twice, the login that was first revoked the session, and the
+			// mark is its own.
+			if !errors.Is(err, errAlreadyRevoked) {
+				takeBack()
+			}
 			return nil, fmt.Errorf(
 				"could not rotate the session presented by the client before authenticating "+
 					"user %s: %w", user.GetId(), err)
@@ -510,7 +517,7 @@ func (thiz *StandardAuthStrategy) CurrentSession(ctx context.Context) core.ISess
 		return nil
 	}
 
-	if session == nil {
+	if session == nil || isLoginMark(session) {
 		return nil
 	}
 
