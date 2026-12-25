@@ -133,7 +133,7 @@ func (thiz *StandardAuthStrategy) newSessionWithoutUser(
 		if _, revokeErr := thiz.revoke(session.GetId()); revokeErr != nil {
 			err2.HandleError(fmt.Errorf(
 				"session %s was created and then abandoned, and could not be revoked; it may "+
-					"remain in the store: %w", session.GetId(), revokeErr))
+					"remain in the store: %w", shortId(session.GetId()), revokeErr))
 		}
 		return nil, nil, err
 	}
@@ -239,11 +239,11 @@ func (thiz *StandardAuthStrategy) rotateSession(
 	wasLive, err := thiz.revoke(oldSession.GetId())
 	if err != nil {
 		return nil, nil, fmt.Errorf("could not revoke session %s before rotating it: %w",
-			oldSession.GetId(), err)
+			shortId(oldSession.GetId()), err)
 	}
 	if !wasLive {
 		return nil, nil, fmt.Errorf(
-			"session %s %w, so it will not be rotated", oldSession.GetId(), errAlreadyRevoked)
+			"session %s %w, so it will not be rotated", shortId(oldSession.GetId()), errAlreadyRevoked)
 	}
 
 	return thiz.sessionAfter(ctx, identity)
@@ -337,7 +337,7 @@ func (thiz *StandardAuthStrategy) Login(user core.Authenticable, ctx context.Con
 			err2.HandleError(fmt.Errorf(
 				"login for user %s failed and the session it had already created (%s) could "+
 					"not be revoked; it may remain usable: %w",
-				user.GetId(), session.GetId(), revokeErr))
+				user.GetId(), shortId(session.GetId()), revokeErr))
 		}
 		return nil, err
 	}
@@ -425,7 +425,7 @@ func (thiz *StandardAuthStrategy) Logout(ctx context.Context) error {
 	// Delete the session from storage
 	sessionId := thiz.ResolveSessionId(ctx)
 	if err := thiz.sessionManager.DeleteSessionById(sessionId); err != nil {
-		return fmt.Errorf("could not revoke session %s: %w", sessionId, err)
+		return fmt.Errorf("could not revoke session %s: %w", shortId(sessionId), err)
 	}
 
 	// Invalidated through the same builder as the cookie that was issued: a browser only

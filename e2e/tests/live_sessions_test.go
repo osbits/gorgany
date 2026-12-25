@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/osbits/gorgany/v2/auth"
 	"github.com/osbits/gorgany/v2/db/migration"
+	"github.com/osbits/gorgany/v2/db/orm"
 	dbCore "github.com/osbits/gorgany/v2/db/sql/core"
 	mysqlv2 "github.com/osbits/gorgany/v2/db/sql/gorm/mysql/v2"
 	pgv2 "github.com/osbits/gorgany/v2/db/sql/gorm/postgres/v2"
@@ -290,4 +292,32 @@ func requireNoUserSession(t *testing.T, g *gorm.DB, message string) {
 	var alive int64
 	require.NoError(t, g.Raw("SELECT count(*) FROM sessions WHERE user_id = 'u-1'").Scan(&alive).Error)
 	require.Zero(t, alive, message)
+}
+
+// TestAnErrorOfTheDatabaseHasNoCookie: the identifier of a session is what the browser sends, and the ORM and
+// some drivers name the key of the row they could not write.
+func TestAnErrorOfTheDatabaseHasNoCookie(t *testing.T) {
+	sessionEngines(t, func(t *testing.T, g *gorm.DB) {
+		id, now := strings.Repeat("0123456789abcdef", 4), time.Now()
+		insertSession(t, g, id, now, now.Add(time.Hour))
+		server := newSessionServer(t)
+		mediator := auth.NewDbSessionMediator(server.repository)
+
+		_, there := mediator.CreateSession(
+			&auth.DbSessionEntity{ID: id, Expiry: now.Add(time.Hour), CreatedAt: now, LastActivity: now})
+		require.ErrorContains(t, there, "uplicate")
+
+		row, err := server.repository.FindById(id)
+		require.NoError(t, err)
+		require.NoError(t, g.Exec("DELETE FROM sessions").Error)
+		row.SetItem("k", "v")
+		gone := mediator.UpdateSession(row)
+		require.ErrorIs(t, gone, orm.ErrRowGone)
+
+		for _, err := range []error{there, gone} {
+			t.Log(err)
+			assert.NotContains(t, err.Error(), id)
+		}
+		assert.Contains(t, gone.Error(), "01234567...")
+	})
 }

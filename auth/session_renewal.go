@@ -100,7 +100,7 @@ func (thiz *StandardAuthStrategy) renewSession(
 	if err != nil || !replaced {
 		if _, revokeErr := thiz.revoke(next.GetId()); revokeErr != nil {
 			err2.HandleError(fmt.Errorf(
-				"session %s was not needed and could not be deleted: %w", next.GetId(), revokeErr))
+				"session %s was not needed and could not be deleted: %w", shortId(next.GetId()), revokeErr))
 		}
 	}
 	if err != nil {
@@ -115,7 +115,7 @@ func (thiz *StandardAuthStrategy) renewSession(
 		}
 		if next == nil {
 			return nil, fmt.Errorf(
-				"session %s was already revoked, so it will not be renewed", old.GetId())
+				"session %s was already revoked, so it will not be renewed", shortId(old.GetId()))
 		}
 		cookie = thiz.cookieFor(next)
 	}
@@ -130,7 +130,7 @@ func (thiz *StandardAuthStrategy) renewSession(
 // still a good one, and is renewed by a later request. Without a session this request would be
 // given an anonymous one, whose cookie logs the user out over one failed write.
 func goesOn(old core.ISession, err error) core.ISession {
-	err2.HandleError(fmt.Errorf("session %s could not be renewed and goes on: %w", old.GetId(), err))
+	err2.HandleError(fmt.Errorf("session %s could not be renewed and goes on: %w", shortId(old.GetId()), err))
 	return old
 }
 
@@ -176,7 +176,7 @@ func (thiz *StandardAuthStrategy) sessionAfter(
 	if err := thiz.sessionManager.AddSession(session); err != nil {
 		if _, revokeErr := thiz.revoke(session.GetId()); revokeErr != nil {
 			err2.HandleError(fmt.Errorf("session %s was abandoned and could not be deleted: %w",
-				session.GetId(), revokeErr))
+				shortId(session.GetId()), revokeErr))
 		}
 		return nil, nil, fmt.Errorf("could not persist the rotated session: %w", err)
 	}
@@ -232,7 +232,7 @@ func (m *DbSessionMediator) replaceSession(
 
 	row, err := m.sessionRepo.FindById(id)
 	if err != nil {
-		return false, err
+		return false, withoutId(err, id)
 	}
 	if row == nil || row.GetVersion() != version || row.GetUserId() != next.GetUserId() {
 		return false, nil
@@ -326,7 +326,7 @@ func (m *DbSessionMediator) deleteRow(id string, hop int) (bool, error) {
 	for attempt := 0; attempt <= sessionConflictRetries; attempt++ {
 		row, err := m.sessionRepo.FindById(id)
 		if err != nil {
-			return false, err
+			return false, withoutId(err, id)
 		}
 
 		successor := ""
@@ -351,13 +351,13 @@ func (m *DbSessionMediator) deleteRow(id string, hop int) (bool, error) {
 			deleted, err = versioned.deleteVersion(id, row.GetVersion())
 		}
 		if err != nil {
-			return false, err
+			return false, withoutId(err, id)
 		}
 		if deleted || !ok || row == nil {
 			return live || (deleted && successor == ""), nil
 		}
 	}
-	return false, fmt.Errorf("session %s changed on every attempt to delete it", id)
+	return false, fmt.Errorf("session %s changed on every attempt to delete it", shortId(id))
 }
 
 // memorySuccession is where the identifier of a renewed session leads, and until when.

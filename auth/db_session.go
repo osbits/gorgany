@@ -196,7 +196,7 @@ func (s *DbSessionEntity) notePersistFailure(err error) {
 	// Named so the diagnostic identifies the session even when the underlying error does
 	// not. The value that failed to write is deliberately not included: this ends up in a
 	// log, and the attribute being written may be the CSRF token.
-	s.pendingErr = fmt.Errorf("session %s has unpersisted changes: %w", s.ID, err)
+	s.pendingErr = fmt.Errorf("session %s has unpersisted changes: %w", shortId(s.ID), err)
 }
 
 // notePersistSuccess records that the store now has this session's state.
@@ -752,17 +752,17 @@ func (d *DbSessionStorage) AddSession(session core.ISession) error {
 
 	existedSession, err := d.GetSessionById(dbSession.GetId())
 	if err != nil {
-		return fmt.Errorf("could not check whether session %s is stored: %w", dbSession.GetId(), err)
+		return fmt.Errorf("could not check whether session %s is stored: %w", shortId(dbSession.GetId()), err)
 	}
 
 	if existedSession == nil {
 		if dbSession.IsPersisted() {
 			return fmt.Errorf(
-				"session %s is no longer stored and will not be recreated", dbSession.GetId())
+				"session %s is no longer stored and will not be recreated", shortId(dbSession.GetId()))
 		}
 
 		if _, err := d.mediator.CreateSession(dbSession.DbSessionEntity); err != nil {
-			return fmt.Errorf("could not create session %s: %w", dbSession.GetId(), err)
+			return fmt.Errorf("could not create session %s: %w", shortId(dbSession.GetId()), err)
 		}
 		return nil
 	}
@@ -774,7 +774,7 @@ func (d *DbSessionStorage) AddSession(session core.ISession) error {
 	dbSession.MarkAllDirty()
 
 	if err := d.mediator.UpdateSession(dbSession.DbSessionEntity); err != nil {
-		return fmt.Errorf("could not update session %s: %w", dbSession.GetId(), err)
+		return fmt.Errorf("could not update session %s: %w", shortId(dbSession.GetId()), err)
 	}
 	return nil
 }
@@ -788,7 +788,7 @@ func (d *DbSessionStorage) DeleteSession(session core.ISession) error {
 // browser's cookie and reported success while the row was still there.
 func (d *DbSessionStorage) DeleteSessionById(id string) error {
 	if _, err := d.mediator.DeleteSession(id); err != nil {
-		return fmt.Errorf("could not delete session %s: %w", id, err)
+		return fmt.Errorf("could not delete session %s: %w", shortId(id), err)
 	}
 	return nil
 }
@@ -797,7 +797,7 @@ func (d *DbSessionStorage) DeleteSessionById(id string) error {
 func (d *DbSessionStorage) RevokeSession(id string) (bool, error) {
 	deleted, err := d.mediator.DeleteSession(id)
 	if err != nil {
-		return false, fmt.Errorf("could not delete session %s: %w", id, err)
+		return false, fmt.Errorf("could not delete session %s: %w", shortId(id), err)
 	}
 	return deleted, nil
 }

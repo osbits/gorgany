@@ -5279,6 +5279,56 @@ go test ./...
 
 ---
 
+## 59. Upgrading to v2.10.1
+
+v2.10.1 contains two security fixes. It removes no API and needs no configuration and no database/schema
+migration; coming from a release before v2.10.0, read §58 as well. Most applications only have to update.
+
+### Build and deployment requirements
+
+The toolchain and the dependencies are those of v2.10.0.
+
+```bash
+go get github.com/osbits/gorgany/v2@v2.10.1
+go mod tidy
+```
+
+Commit `go.mod` and `go.sum`, then rebuild and redeploy the server, CLI and worker
+binaries/images.
+
+### Rate limits count an IPv6 network, not an address (behaviour)
+
+Clients whose IPv6 addresses are in one network of 64 bits, such as the devices of an office, share the
+buckets of a limiter, as they do behind one IPv4 address. If a limit is tight, check that it is enough for
+them.
+
+`RateLimitMiddleware.ClientIP` returns the first address of that network for an IPv6 client, for example
+`2001:db8:1:2::` for `2001:db8:1:2::50`. As a part of a key that is what you want. Code that compares it with
+an address, or stores it as one, has to use `message.Request().IP()`:
+
+```bash
+rg -n '\.ClientIP\(' --glob '*.go' .
+```
+
+A `KeyFunc` of your own that uses `message.Request().IP()` still has a bucket for each address. Use
+`limiter.ClientIP(message)` there.
+
+### Session identifiers in the log
+
+An error about a session has only the first eight characters of its identifier. Search for those. The logs
+written before the update may have identifiers of sessions that are still alive: if others can read them,
+delete the entries, or end the sessions.
+
+### Upgrade checks
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+```
+
+---
+
 ## Verification
 
 ```bash

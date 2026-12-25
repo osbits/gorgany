@@ -45,7 +45,7 @@ func (thiz *CsrfService) GenerateCSRFToken(ctx context.Context, session core.ISe
 	if err := core.PendingWriteError(session); err != nil {
 		return "", fmt.Errorf(
 			"the CSRF token for session %s was not stored and will not be issued: %w",
-			session.GetId(), err)
+			shortId(session.GetId()), err)
 	}
 
 	return token, nil

@@ -290,7 +290,7 @@ func (thiz *MemorySession) AddSession(session core.ISession) error {
 	defer thiz.mu.Unlock()
 
 	if until, revoked := thiz.tombstones[id]; revoked && until.After(now) {
-		return fmt.Errorf("session %s has been revoked and will not be stored again", id)
+		return fmt.Errorf("session %s has been revoked and will not be stored again", shortId(id))
 	}
 
 	thiz.sessions[id] = session

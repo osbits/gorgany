@@ -171,7 +171,7 @@ func (m *DbSessionMediator) lookup(id string) (session *DbSessionEntity, success
 
 	row, err := m.sessionRepo.FindById(id)
 	if err != nil {
-		return nil, "", err
+		return nil, "", withoutId(err, id)
 	}
 
 	if row != nil {
@@ -220,7 +220,7 @@ func (m *DbSessionMediator) CreateSession(session *DbSessionEntity) (*DbSessionE
 	defer unlock()
 
 	if m.isRevoked(id) {
-		err := fmt.Errorf("session %s has been revoked and will not be recreated", id)
+		err := fmt.Errorf("session %s has been revoked and will not be recreated", shortId(id))
 		session.notePersistFailure(err)
 		return nil, err
 	}
@@ -261,7 +261,7 @@ func (m *DbSessionMediator) UpdateSession(session *DbSessionEntity) error {
 	defer unlock()
 
 	if m.isRevoked(id) {
-		err := fmt.Errorf("session %s has been revoked and cannot be updated", id)
+		err := fmt.Errorf("session %s has been revoked and cannot be updated", shortId(id))
 		session.notePersistFailure(err)
 		return err
 	}
@@ -307,29 +307,29 @@ func (m *DbSessionMediator) persistReconciling(session *DbSessionEntity) error {
 		if attempt >= sessionConflictRetries {
 			return fmt.Errorf(
 				"session %s was modified by another writer on each of %d attempts: %w",
-				session.GetId(), sessionConflictRetries+1, err)
+				shortId(session.GetId()), sessionConflictRetries+1, err)
 		}
 
 		row, findErr := m.sessionRepo.FindById(session.GetId())
 		if findErr != nil {
 			return fmt.Errorf(
-				"session %s conflicted and could not be re-read: %w", session.GetId(), findErr)
+				"session %s conflicted and could not be re-read: %w", shortId(session.GetId()), withoutId(findErr, session.GetId()))
 		}
 		if row == nil {
 			return fmt.Errorf("%w: session %s was revoked while it was being written",
-				orm.ErrRowGone, session.GetId())
+				orm.ErrRowGone, shortId(session.GetId()))
 		}
 		if successor, _ := row.succession(); successor != "" {
 			passed, passErr := m.passOn(session, successor)
 			if passErr != nil {
 				return fmt.Errorf("session %s was renewed while it was being written, and its "+
-					"changes could not be passed on: %w", session.GetId(), passErr)
+					"changes could not be passed on: %w", shortId(session.GetId()), passErr)
 			}
 			if passed {
 				return nil
 			}
 			return fmt.Errorf("%w: session %s was renewed while it was being written",
-				orm.ErrRowGone, session.GetId())
+				orm.ErrRowGone, shortId(session.GetId()))
 		}
 
 		session.AdoptPersistedState(row)
@@ -355,7 +355,7 @@ func (m *DbSessionMediator) persist(session *DbSessionEntity) error {
 		return nil
 	}
 	if err := m.sessionRepo.Save(snapshot); err != nil {
-		return err
+		return withoutId(err, session.GetId())
 	}
 	session.AdoptPersistedMeta(snapshot)
 	return nil
@@ -768,7 +768,7 @@ func NewDbSessionEntityWithMediator(entity *DbSessionEntity, mediator *DbSession
 // core.PendingWriteError by whoever is in a position to act on it.
 func (s *DbSessionEntityWithMediator) persist() {
 	if err := s.mediator.UpdateSession(s.DbSessionEntity); err != nil {
-		grgErr.HandleError(fmt.Errorf("could not persist session %s: %w", s.GetId(), err))
+		grgErr.HandleError(fmt.Errorf("could not persist session %s: %w", shortId(s.GetId()), err))
 	}
 }
 

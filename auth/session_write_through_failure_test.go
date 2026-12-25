@@ -178,15 +178,16 @@ func TestAMemorySessionNeverReportsAPendingWrite(t *testing.T) {
 
 // TestTheFailureIsLoggedWithTheSessionIdAndNoSecret. The acceptance criterion asks that the
 // diagnostic name the session without naming what was in it.
-func TestTheFailureIsLoggedWithTheSessionIdAndNoSecret(t *testing.T) {
-	session, repo := failingWriteSession(t, "sid")
+func TestTheFailureIsLoggedWithTheSessionAndNoSecret(t *testing.T) {
+	session, repo := failingWriteSession(t, cookieValue)
 	repo.saveErr = errors.New("connection refused")
 
 	session.SetItem(core.CSRFSessionKey, "super-secret-token-value")
 
 	err := core.PendingWriteError(session)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "sid", "the diagnostic has to identify the session")
+	assert.Contains(t, err.Error(), shortId(cookieValue), "the diagnostic has to identify the session")
+	assert.NotContains(t, err.Error(), cookieValue, "and must not carry the cookie of the user into a log")
 	assert.NotContains(t, err.Error(), "super-secret-token-value",
 		"and must not carry the attribute value into a log")
 }
