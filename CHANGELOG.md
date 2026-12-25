@@ -9,6 +9,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.9.0] - 2026-12-25
+
+The ORM stores what the struct says. Relations are saved once, with their keys, and only where
+something was changed. A model with a `gorm.DeletedAt` field is soft-deleted. An `UPDATE` or `DELETE`
+keeps every clause it is given, or is refused, and an event reaches all of its subscribers.
+`orm.Transaction` is new. The release also closes a way to inject SQL through the `ORDER BY` of a
+window. No API is removed, and no configuration or database migration is needed, but check your code
+that deletes rows, saves relations or subscribes to events. Read the
+[2.9.0 migration guide](MIGRATION_v2.md#56-upgrading-to-v290) before deploying.
+
 ### Security
 
 - The `ORDER BY` of a window or an aggregate (`WindowDefinition`, `AggregateFunction`) takes a column
