@@ -7,7 +7,8 @@
 2. Write the production env file, readable by the deploy user alone:
    `sudo install -d -m 750 -o deploy /etc/myapp && sudo install -m 600 -o deploy /dev/null /etc/myapp/app.env`.
    Fill in every variable in `docs/configuration.md` with production values, including
-   `MODE=prod` and `DB_SSL=require` or stricter. Do not start from `.env.sample`: its
+   `MODE=prod`, `DB_SSL=require` or stricter, and the reverse proxy's address in
+   `TRUSTED_PROXIES`. Do not start from `.env.sample`: its
    development values, `MODE=dev` among them, would override the image's.
 3. Log the deploy user in to the registry with a read-only deploy token:
    `docker login <registry>`.

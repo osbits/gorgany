@@ -5,6 +5,11 @@ app:
     port: ${SERVER_PORT}
     url: ${APP_URL}
 
+http:
+  security:
+    trustedProxies: ${TRUSTED_PROXIES}
+    clientIPHeader: X-Forwarded-For
+
 auth:
   session:
     storage: database

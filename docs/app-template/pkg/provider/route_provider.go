@@ -46,6 +46,10 @@ func newRouteProvider() *grgprovider.RouteProvider {
 		WithMiddleware(middleware.NewCSRFMiddleware()).
 		Build())
 
+	// Nothing here limits request rates except the framework's own GET /csrf. Give a
+	// sign-in, password-reset or one-time-code route a middleware.NewRateLimitMiddleware
+	// in its RouteConfig when you add one (docs/RATE_LIMITING.md in the framework).
+
 	for _, c := range controllers() {
 		p.AddController(c)
 	}

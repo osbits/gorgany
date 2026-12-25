@@ -16,6 +16,7 @@ fails quietly unless something checks it.
 | `MODE` | framework | `dev` | yes: `prod` (the image sets it) | no |
 | `SERVER_PORT` | `app.server.port`; `app healthcheck` | – | yes | no |
 | `APP_URL` | `app.server.url`; the same-origin check | – | yes: the boot panics without it | no |
+| `TRUSTED_PROXIES` | `http.security.trustedProxies`; rate limits, `message.Request().IP()` | – | yes, behind a reverse proxy | no |
 | `DB_HOST` | `databases.default.host` | – | yes | no |
 | `DB_PORT` | `databases.default.port` | – | yes | no |
 | `DB_USER` | `databases.default.username` | – | yes | no |
@@ -36,11 +37,18 @@ fails quietly unless something checks it.
   the CA file mounted into both, with `PGSSLROOTCERT` pointing at it for the backup.
 - `APP_URL` is the app's own origin, which the same-origin check compares against. An
   empty value panics the boot.
+- `TRUSTED_PROXIES` lists every proxy between the client and the app, and nothing else, as
+  addresses or CIDR ranges separated by commas. With `deploy/compose.prod.yml` and a proxy on
+  the host, the app usually sees the Compose network's gateway, for example `172.18.0.1`. Left
+  empty behind a proxy, all clients share one rate limit and `message.Request().IP()` returns
+  the proxy's address. A malformed entry stops the boot. The framework's `docs/DEPLOYMENT.md`,
+  "Behind a reverse proxy", has the rules.
 
 ## Keys with fixed values
 
 | Key | Value | Why |
 |-----|-------|-----|
 | `auth.session.storage` | `database` | Sessions survive restarts and are shared between replicas |
+| `http.security.clientIPHeader` | `X-Forwarded-For` | Every listed proxy must append to it or replace it. Use `X-Real-IP` if yours sets only that |
 | `databases.default.driver` | `postgres_gorm` | Needs the driver's blank import in `pkg/provider/bootstrap.go` |
 | `app.gorgany.validate` | `false` | The app does not use the generator; there is no lock file to check |
