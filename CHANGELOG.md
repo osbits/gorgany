@@ -82,8 +82,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   it, so `&Role{ID: 10}` is role 10. It was inserted. A later save writes only what you change on it
   after that, and no column you never set.
 - A related entity that was read from another datasource, such as a replica, is written only if it was
-  changed. If its row is not there, it is inserted.
+  changed, and then only the columns that were. If its row is not there, it is inserted.
 - An entity that a query returned without its key is refused in a relation.
+- A relation to an entity that a save finds without a row, because each waits for the other, is an
+  error.
 - A relation without a row is `nil`, or an empty slice. A belongs-to or has-one relation held an empty
   entity, which the next `Save` stored.
 - Composite, polymorphic and `references:` keys link the right columns, and entities held by value

@@ -24,6 +24,7 @@ type noteTag struct {
 	Name      string `gorm:"size:50"`
 	Color     string `gorm:"size:50"`
 	DeletedAt gorm.DeletedAt
+	Orders    []*noteOrder `gorm:"many2many:note_order_tags;"`
 }
 
 type noteCustomer struct {
@@ -311,7 +312,13 @@ func TestWhatAnotherDatasourceReadIsNotWrittenHere(t *testing.T) {
 		read := func() *noteOrder {
 			all, err := orm.New[*noteOrder](elsewhere(s)).PreloadWith("Tags", "Items")
 			require.NoError(t, err)
-			return all[0]
+			for _, order := range all {
+				if order.ID == 1 {
+					return order
+				}
+			}
+			t.Fatal("no order 1")
+			return nil
 		}
 		order := read()
 		require.NoError(t, g.Exec("UPDATE note_tags SET name = 'renamed' WHERE id = 2").Error)
@@ -323,6 +330,31 @@ func TestWhatAnotherDatasourceReadIsNotWrittenHere(t *testing.T) {
 			"SELECT color FROM note_tags WHERE id = 1 UNION ALL SELECT name FROM note_tags WHERE id = 2 "+
 				"UNION ALL SELECT name FROM note_items WHERE id = 1 UNION ALL SELECT name FROM note_items WHERE id = 2"))
 		assert.Equal(t, []int64{1, 2, 3}, tagsOf(t, g, 1))
+
+		customer, err := orm.New[*noteCustomer](elsewhere(s)).Find(1)
+		require.NoError(t, err)
+		require.NoError(t, g.Exec("UPDATE note_customers SET city = 'moved' WHERE id = 1").Error)
+		customer.Name = "changed"
+		require.NoError(t, orm.New[*noteOrder](s).Save(&noteOrder{Customer: customer}))
+		assert.Equal(t, "changed/moved", scalar[string](t, g, "SELECT CONCAT(name, '/', city) FROM note_customers WHERE id = 1"),
+			"what is changed is written, and not the rest")
+
+		held := read()
+		held.GetMeta().DirtyColumns = map[string]bool{"note": true}
+		require.NoError(t, orm.New[*noteOrder](s).Save(held))
+		held.GetMeta().DirtyColumns = nil
+		held.Items = append(held.Items, &noteItem{Name: "added"})
+		tag := &noteTag{Name: "holder"}
+		tag.Orders = []*noteOrder{held}
+		require.NoError(t, orm.New[*noteTag](s).Save(tag))
+		assert.EqualValues(t, 1, scalar[int64](t, g, "SELECT COUNT(*) FROM note_items WHERE name = 'added' AND order_id = 1"),
+			"its relations are saved, since it was read")
+
+		items, err := orm.New[*noteItem](elsewhere(s)).AllByQuery(s.Query().Eq("name", "added"))
+		require.NoError(t, err)
+		taker := &noteOrder{Note: "taker", Items: items}
+		require.NoError(t, orm.New[*noteOrder](s).Save(taker), "an item can be given to a new order")
+		assert.Equal(t, taker.ID, scalar[int64](t, g, "SELECT order_id FROM note_items WHERE name = 'added'"))
 
 		copied := read()
 		copied.ID, copied.Tags = 0, nil
@@ -374,6 +406,89 @@ func TestLinksThatLeadToMoreLinks(t *testing.T) {
 		require.NoError(t, orm.New[*noteMember](s).Save(a))
 		assert.EqualValues(t, 2, scalar[int64](t, g, "SELECT COUNT(*) FROM note_peers WHERE member_id = ?", b.ID))
 		assert.Equal(t, c.ID, scalar[int64](t, g, "SELECT peer_id FROM note_peers WHERE member_id = ?", d.ID))
+	})
+}
+
+// TestSaveRelationsOfWhatWasNotLoaded: it ran for ever.
+func TestSaveRelationsOfWhatWasNotLoaded(t *testing.T) {
+	onNotes(t, func(t *testing.T, _ ormEngine, g *gorm.DB, s dbCore.ISession) {
+		one, two := &noteMember{Name: "one"}, &noteMember{Name: "two"}
+		require.NoError(t, orm.New[*noteMember](s).Save(one))
+		named := &noteMember{ID: one.ID, Boss: two}
+		two.Peers = []*noteMember{named}
+		require.NoError(t, orm.New[*noteMember](s).SaveRelations(named))
+		assert.Equal(t, two.ID, scalar[int64](t, g, "SELECT boss_id FROM note_members WHERE id = ?", one.ID))
+		assert.Equal(t, one.ID, scalar[int64](t, g, "SELECT peer_id FROM note_peers WHERE member_id = ?", two.ID))
+	})
+}
+
+// wrapped is a session as a logging layer passes it on.
+type wrapped struct{ dbCore.ISession }
+
+// joining is one whose Transaction is part of the one that is open.
+type joining struct{ ownTransaction }
+
+func (j joining) Transaction(_ context.Context, fn func(dbCore.IDBTransaction) error) error {
+	return fn(j.tx)
+}
+
+// retrying runs the callback again after an error.
+type retrying struct{ dbCore.ISession }
+
+func (r retrying) Transaction(ctx context.Context, fn func(dbCore.IDBTransaction) error) error {
+	if err := r.ISession.Transaction(ctx, fn); err == nil {
+		return nil
+	}
+	return r.ISession.Transaction(ctx, fn)
+}
+
+// TestATransactionIsRecognised through what an application puts around its session: the ORM took what
+// was rolled back for stored, and the retry stored nothing and reported success.
+func TestATransactionIsRecognised(t *testing.T) {
+	onNotes(t, func(t *testing.T, _ ormEngine, g *gorm.DB, s dbCore.ISession) {
+		stored := func(note string) int64 {
+			return scalar[int64](t, g, "SELECT COUNT(*) FROM note_orders o JOIN note_items i ON i.order_id = o.id WHERE o.note = ?", note)
+		}
+		save := func(s dbCore.ISession, order *noteOrder) { require.NoError(t, orm.New[*noteOrder](s).Save(order)) }
+		for name, within := range map[string]func(tx dbCore.ISession, order *noteOrder){
+			"wrapped": func(tx dbCore.ISession, order *noteOrder) { save(wrapped{tx}, order) },
+			"nested": func(tx dbCore.ISession, order *noteOrder) {
+				require.NoError(t, inTransaction(wrapped{tx}, func(tx dbCore.ISession) error { save(tx, order); return nil }))
+			},
+			"joined": func(tx dbCore.ISession, order *noteOrder) {
+				own := joining{ownTransaction{s, tx.Executor().(dbCore.IDBTransaction)}}
+				require.NoError(t, inTransaction(own, func(tx dbCore.ISession) error { save(tx, order); return nil }))
+			},
+		} {
+			order := &noteOrder{Note: name, Items: []*noteItem{{Name: "i"}}}
+			require.ErrorIs(t, inTransaction(s, func(tx dbCore.ISession) error { within(tx, order); return errNo }), errNo)
+			assert.Zero(t, order.ID, name)
+			save(s, order)
+			assert.EqualValues(t, 1, stored(name), name)
+		}
+
+		attempts := 0
+		order := &noteOrder{Note: "again", Items: []*noteItem{{Name: "i"}}}
+		require.NoError(t, inTransaction(retrying{s}, func(tx dbCore.ISession) error {
+			save(tx, order)
+			if attempts++; attempts == 1 {
+				return errNo
+			}
+			return nil
+		}))
+		assert.EqualValues(t, 1, stored("again"), "the second attempt stores what the first did not")
+
+		changed, err := orm.New[*noteOrder](s).FirstByQuery(s.Query().Eq("note", "again"))
+		require.NoError(t, err)
+		require.ErrorIs(t, s.Transaction(context.Background(), func(tx dbCore.IDBTransaction) error {
+			own := joining{ownTransaction{s, tx}}
+			changed.Customer = &noteCustomer{ID: 1, City: "x"}
+			require.NoError(t, inTransaction(own, func(tx dbCore.ISession) error { save(tx, changed); return nil }))
+			return errNo
+		}), errNo)
+		save(s, changed)
+		assert.EqualValues(t, 1, scalar[int64](t, g, "SELECT customer_id FROM note_orders WHERE id = ?", changed.ID),
+			"one that joins a transaction of the application's own has not committed")
 	})
 }
 

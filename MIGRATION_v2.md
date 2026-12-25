@@ -5021,6 +5021,9 @@ rg -n 'SaveRelations\(|LoadRelation\(|Preload(With|First)?\w*\(' --glob '*.go' .
 - A related entity you only meant to touch, for a hook or an `updated_at`, has to be saved itself.
 - To replace a many-to-many relation without loading it, set the slice. To clear it, set an empty
   slice, not `nil`.
+- A struct copy of an entity shares its related entities. Once `Create` has stored the copy, those
+  whose key names their owner, such as the lines of an order, belong to the copy. Read the original
+  again before you save it.
 - Rows an earlier version stored twice, or with an empty foreign key, are still there. The release
   does not repair them.
 

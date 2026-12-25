@@ -76,9 +76,11 @@ type EntityMeta struct {
 	// was, and parents is what its belongs-to relations held. They are the ORM's own notes, and a
 	// cascading Save goes by them.
 	//
-	// linked says that the row was not read: it was found by the key of the entity, and snapshot is
-	// what the entity held then.
+	// behind says that the row may hold something else in the columns that have not changed since the
+	// snapshot, so a cascade writes only those that have. linked says that the row was not even read: it
+	// was found by the key of the entity, whose relations are left alone then.
 	snapshot snapshot
+	behind   bool
 	linked   bool
 	seen     noted
 	parents  map[string]heldParent

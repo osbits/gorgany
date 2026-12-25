@@ -100,7 +100,11 @@ func TestAnEntityOfAnotherDatabase(t *testing.T) {
 			*sent = nil
 			book.Title = "two"
 			require.NoError(t, New[*savedAuthor](to.session).SaveRelations(author))
-			assert.Equal(t, []string{"UPDATE saved_books SET author_id = ?, title = ? WHERE id = ?"}, *sent)
+			want = []string{"UPDATE saved_books SET author_id = ?, title = ? WHERE id = ?"}
+			if there > 0 {
+				want = []string{"UPDATE saved_books SET title = ? WHERE id = ?"} // and not what may be old
+			}
+			assert.Equal(t, want, *sent)
 		})
 	}
 }
@@ -363,10 +367,10 @@ func TestACopyThatHoldsItsMetaByValueIsLoaded(t *testing.T) {
 }
 
 // inTransactionOf runs fn as Transaction does, and rolls back.
-func inTransactionOf(session *MockSession, fn func(tx *transaction)) {
-	tx := &transaction{ISession: session, tx: &mockTransaction{MockExecutor: session.executor, session: session}}
-	fn(tx)
-	tx.forget()
+func inTransactionOf(session *MockSession, fn func(tx dbCore.ISession)) {
+	open := &transaction{}
+	fn(&transactionSession{ISession: session, own: open, tx: &mockTransaction{MockExecutor: session.executor, session: session}})
+	open.end(false)
 }
 
 // TestARetryOnAnExternalSchema: the first save wrote nothing but the order, so it was let through,
@@ -378,7 +382,7 @@ func TestARetryOnAnExternalSchema(t *testing.T) {
 	books := New[*savedBook](mockDS.session)
 	book := read(t, mockDS.session, &savedBook{ID: 5, AuthorID: 7, Title: "t"})
 	require.NoError(t, books.LoadRelation(book, "Genres"))
-	inTransactionOf(mockDS.session, func(tx *transaction) { require.NoError(t, New[*savedBook](tx).Save(book)) })
+	inTransactionOf(mockDS.session, func(tx dbCore.ISession) { require.NoError(t, New[*savedBook](tx).Save(book)) })
 	require.NoError(t, books.Save(book))
 	require.NoError(t, New[*savedBook](ownSession{mockDS.session,
 		&mockTransaction{MockExecutor: mockDS.session.executor, session: mockDS.session}}).Save(book))
@@ -400,7 +404,7 @@ func TestARollbackLeavesWhatTheCallerSet(t *testing.T) {
 	first := &savedBook{ID: 1}
 	held := read(t, mockDS.session, &copyOfBook{ID: 9, BookID: &first.ID})
 	fresh := &copyOfBook{Shelf: "a"}
-	inTransactionOf(mockDS.session, func(tx *transaction) {
+	inTransactionOf(mockDS.session, func(tx dbCore.ISession) {
 		held.Book = &savedBook{Title: "new"}
 		require.NoError(t, New[*copyOfBook](tx).Save(held))
 		assert.Equal(t, held.Book.ID, *held.BookID)
@@ -415,6 +419,71 @@ func TestARollbackLeavesWhatTheCallerSet(t *testing.T) {
 	assert.EqualValues(t, 77, fresh.ID)
 	assert.Equal(t, "b", fresh.Shelf)
 	assert.False(t, fresh.GetMeta().IsLoaded)
+
+	inTransactionOf(mockDS.session, func(tx dbCore.ISession) {
+		held.Book = &savedBook{Title: "new"}
+		require.NoError(t, New[*copyOfBook](tx).Save(held))
+		held.Book = nil
+		*held.BookID = 2
+	})
+	assert.EqualValues(t, 2, *held.BookID, "changed through its pointer")
+}
+
+// TestAnEntityWithoutARowEndsTheSave: the link to it waited for a row it never got, and was put off
+// again and again.
+func TestAnEntityWithoutARowEndsTheSave(t *testing.T) {
+	mockDS, sent := answering(t, dbCore.DataSourcePolicy{}, nil)
+	db := mockDS.session
+	member := &clubMember{ID: 1}
+	member.Clubs = []*clubOfMember{{Name: "a", Members: []*clubMember{member}}}
+	require.NoError(t, New[*clubMember](db).SaveRelations(member))
+	assert.Contains(t, *sent, "INSERT INTO club_members (club_id, member_id) VALUES (?, ?) ON CONFLICT (club_id, member_id) DO NOTHING")
+	assert.False(t, member.GetMeta().IsLoaded, "nobody read or stored it")
+
+	nameless := &clubMember{}
+	nameless.Main = &clubOfMember{Name: "b", Members: []*clubMember{nameless}}
+	assert.ErrorContains(t, New[*clubMember](db).SaveRelations(nameless), `"Members"`)
+}
+
+type clubMember struct {
+	BaseEntity
+	ID     int64
+	MainID int64
+	Main   *clubOfMember
+	Clubs  []*clubOfMember `gorm:"many2many:club_members;joinForeignKey:member_id;joinReferences:club_id"`
+}
+
+type clubOfMember struct {
+	BaseEntity
+	ID      int64
+	Name    string
+	Members []*clubMember `gorm:"many2many:club_members;joinForeignKey:club_id;joinReferences:member_id"`
+}
+
+// TestAZeroPartOfAKey: lines may be numbered from 0.
+func TestAZeroPartOfAKey(t *testing.T) {
+	type line struct {
+		BaseEntity
+		AuthorID int64 `gorm:"primaryKey;autoIncrement:false"`
+		LineNo   int64 `gorm:"primaryKey;autoIncrement:false"`
+	}
+	type page struct {
+		BaseEntity
+		ID         int64
+		LineAuthor int64
+		LineNumber int64
+		Line       *line `gorm:"foreignKey:LineAuthor,LineNumber;references:AuthorID,LineNo"`
+	}
+	mockDS, sent := answering(t, dbCore.DataSourcePolicy{}, nil)
+	db := mockDS.session
+	pages := New[*page](db)
+	held := read(t, db, &page{ID: 1, LineAuthor: 3, Line: read(t, db, &line{AuthorID: 3})})
+	require.NoError(t, pages.Save(held))
+	assert.Len(t, *sent, 1)
+	*sent = nil
+	held.Line = read(t, db, &line{LineNo: 4})
+	assert.ErrorContains(t, pages.Save(held), "read without its key")
+	assert.Empty(t, *sent)
 }
 
 // TestWhatIsLinkedIsLeftAsItIs: the second save of the same thing replaced the relations of a row
@@ -444,4 +513,39 @@ func TestWhatIsLinkedIsLeftAsItIs(t *testing.T) {
 	assert.Empty(t, *sent)
 	require.NoError(t, New[*savedBook](db).Save(held.Book))
 	assert.Contains(t, *sent, "UPDATE saved_books SET author_id = ?, title = ? WHERE id = ?", "saved itself, it is written whole")
+}
+
+// hooked has a hook that fills what is empty.
+type hooked struct {
+	BaseEntity
+	ID     int64
+	Name   string
+	Slug   string
+	Status string
+}
+
+func (h *hooked) BeforeSave(*gorm.DB) error {
+	h.Slug = "slug of " + h.Name
+	if h.Status == "" {
+		h.Status = "draft"
+	}
+	return nil
+}
+
+func TestAHookFillsNoColumnOfARowThatWasNotRead(t *testing.T) {
+	type holder struct {
+		BaseEntity
+		ID       int64
+		HookedID int64
+		Hooked   *hooked
+	}
+	mockDS, sent := answering(t, dbCore.DataSourcePolicy{}, nil)
+	db := mockDS.session
+	db.executor.countRawFunc = func(context.Context, string, ...any) (int64, error) { return 1, nil }
+	held := read(t, db, &holder{ID: 1, HookedID: 2, Hooked: &hooked{ID: 2, Slug: "s"}})
+	require.NoError(t, New[*holder](db).SaveRelations(held))
+	held.Hooked.Name = "n"
+	require.NoError(t, New[*holder](db).SaveRelations(held))
+	require.NoError(t, New[*holder](db).SaveRelations(held))
+	assert.Equal(t, []string{"UPDATE hookeds SET name = ?, slug = ? WHERE id = ?"}, *sent)
 }

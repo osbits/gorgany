@@ -42,7 +42,7 @@ func hasNews(db dbCore.ISession, entity EntityWithMeta, s *schema.Schema) bool {
 	switch {
 	case len(meta.DirtyColumns) > 0 || len(meta.UpdateGuard) > 0:
 		return true
-	case meta.linked:
+	case meta.behind:
 		return len(meta.snapshot.changed(s, structOf(entity))) > 0
 	}
 	return meta.seen.wrote && !meta.seen.holdsFor(db) || !meta.snapshot.unchanged(s, structOf(entity))
@@ -57,7 +57,7 @@ func needsWrite(db dbCore.ISession, entity EntityWithMeta, s *schema.Schema) boo
 func noteRead(db dbCore.ISession, entity EntityWithMeta, s *schema.Schema) {
 	meta := metaOf(entity)
 	before := meta.seen
-	meta.snapshot, meta.linked, meta.seen = takeSnapshot(s, structOf(entity)), false, noteFor(db)
+	meta.snapshot, meta.behind, meta.linked, meta.seen = takeSnapshot(s, structOf(entity)), false, false, noteFor(db)
 	// Reading what a transaction wrote does not make it last.
 	meta.seen.wrote = before.wrote && ofUnknownEnd(db) && identical(before.transaction, transactionOf(db))
 }
@@ -87,15 +87,15 @@ func (o *ORM[T]) noteWritten(entity EntityWithMeta, s *schema.Schema, columns []
 	meta.IsLoaded, meta.IsDirty = true, false
 	switch v := structOf(entity); {
 	case columns == nil:
-		meta.snapshot, meta.linked = takeSnapshot(s, v), false
-	case meta.linked && ofUnknownEnd(o.db):
+		meta.snapshot, meta.behind, meta.linked = takeSnapshot(s, v), false, false
+	case meta.behind && ofUnknownEnd(o.db):
 		// The columns stay changed, and are written again by the next Save.
-	case meta.linked || meta.seen.holdsFor(o.db):
+	case meta.behind || meta.seen.holdsFor(o.db):
 		meta.snapshot = meta.snapshot.renewed(s, v, columns)
 	case meta.seen.wrote:
 		meta.snapshot = nil // what the other columns hold is not known
 	default:
-		meta.snapshot, meta.linked = meta.snapshot.renewed(s, v, columns), true
+		meta.snapshot, meta.behind = meta.snapshot.renewed(s, v, columns), true
 	}
 	meta.seen = noteFor(o.db)
 	meta.seen.wrote = true
@@ -110,7 +110,7 @@ func (o *ORM[T]) noteLinked(entity EntityWithMeta, s *schema.Schema) {
 	}
 	o.markLoaded(entity, s)
 	meta := metaOf(entity)
-	meta.snapshot, meta.linked, meta.seen = takeSnapshot(s, structOf(entity)), true, noteFor(o.db)
+	meta.snapshot, meta.behind, meta.linked, meta.seen = takeSnapshot(s, structOf(entity)), true, true, noteFor(o.db)
 }
 
 // markLoaded sets on the meta of entity what says that it has a row.
@@ -130,7 +130,7 @@ func (o *ORM[T]) markLoaded(entity EntityWithMeta, s *schema.Schema) {
 func (o *ORM[T]) ofAnotherRow(entity EntityWithMeta) *EntityMeta {
 	o.keepNotes(entity)
 	meta := metaOf(entity).clone()
-	meta.IsLoaded, meta.linked = false, false
+	meta.IsLoaded, meta.behind, meta.linked = false, false, false
 	meta.snapshot, meta.seen = nil, noted{}
 	entity.SetMeta(meta)
 	return metaOf(entity) // which is a copy where the entity holds it by value
@@ -150,16 +150,12 @@ func (o *ORM[T]) ownMeta(entity EntityWithMeta, s *schema.Schema) *EntityMeta {
 // keepNotes has a rollback put back what is noted about entity now. It comes before every change of
 // these notes that follows from a write.
 func (o *ORM[T]) keepNotes(entity EntityWithMeta) {
-	tx, ok := o.db.(*transaction)
-	if !ok {
-		return
-	}
 	meta := metaOf(entity)
-	loaded, dirty, linked, seen := meta.IsLoaded, meta.IsDirty, meta.linked, meta.seen
+	loaded, dirty, behind, linked, seen := meta.IsLoaded, meta.IsDirty, meta.behind, meta.linked, meta.seen
 	snapshot, parents := meta.snapshot, meta.parents // neither is changed in place
-	tx.onRollback(func() {
+	o.onRollback(func() {
 		meta := metaOf(entity)
-		meta.IsLoaded, meta.IsDirty, meta.linked, meta.seen = loaded, dirty, linked, seen
+		meta.IsLoaded, meta.IsDirty, meta.behind, meta.linked, meta.seen = loaded, dirty, behind, linked, seen
 		meta.snapshot, meta.parents = snapshot, parents
 	})
 }
@@ -184,14 +180,18 @@ func (o *ORM[T]) setField(field *schema.Field, v reflect.Value, value any) error
 		}
 		return err
 	}
-	tx, inTransaction := o.db.(*transaction)
-	if at, ok = fieldAt(v, field); !inTransaction || !ok || !at.CanSet() {
+	if at, ok = fieldAt(v, field); !isOwn(transactionOf(o.db)) || !ok || !at.CanSet() {
 		return nil
 	}
 	after := copyOf(at)
-	tx.onRollback(func() {
+	pointee := reflect.Value{}
+	if at.Kind() == reflect.Ptr && !at.IsNil() {
+		pointee = copyOf(at.Elem())
+	}
+	o.onRollback(func() {
 		switch {
 		case !reflect.DeepEqual(at.Interface(), after.Interface()):
+		case pointee.IsValid() && !reflect.DeepEqual(at.Elem().Interface(), pointee.Interface()):
 		case before.IsValid():
 			at.Set(before)
 		default:

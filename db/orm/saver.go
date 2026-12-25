@@ -174,11 +174,12 @@ func (o *ORM[T]) Delete(entity T) error {
 // report a name folded: Postgres returns RETURNING Id as id.
 func (o *ORM[T]) createEntity(entity T) error {
 	meta := metaOf(entity)
-	if meta.IsLoaded {
-		meta = o.ofAnotherRow(entity)
-	}
 	state := o.saving.visit(entity)
 	state.begun = true
+	if meta.IsLoaded {
+		meta = o.ofAnotherRow(entity)
+		state.copied = true
+	}
 
 	entitySchema, err := o.saving.schemaOf(entity)
 	if err != nil {
@@ -380,6 +381,16 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 		return fmt.Errorf("cannot update domain: %w", err)
 	}
 	meta := o.ownMeta(entity, entitySchema)
+	leaveRelations := state.partial && meta.linked
+	unset := map[string]bool{} // the columns of a row that was not read which nobody gave a value
+	if leaveRelations {
+		for _, column := range entitySchema.DBNames {
+			_, unset[column] = entitySchema.FieldsByDBName[column].ValueOf(o.context(), structOf(entity))
+		}
+		for _, column := range meta.snapshot.changed(entitySchema, structOf(entity)) {
+			unset[column] = false // or gave none on purpose
+		}
+	}
 	if len(entitySchema.PrimaryFieldDBNames) > 0 {
 		meta.PrimaryKey = entitySchema.PrimaryFieldDBNames[0]
 	}
@@ -432,7 +443,7 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 
 	// What the entity belongs to is written before its own row, so a guard that refuses it is asked
 	// first. It is asked again by the UPDATE.
-	if (requireRow || len(meta.UpdateGuard) > 0) && !state.partial && holdsParent(o.context(), entitySchema, val) {
+	if (requireRow || len(meta.UpdateGuard) > 0) && !leaveRelations && holdsParent(o.context(), entitySchema, val) {
 		if err := o.requireRowWithoutWrite(tableName, entitySchema.PrimaryFieldDBNames, alive, meta.UpdateGuard); err != nil {
 			return err
 		}
@@ -440,15 +451,25 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 
 	// What the entity belongs to comes first: its key goes into this row, whatever DirtyColumns
 	// names.
-	if !state.partial {
+	if !leaveRelations {
 		if err := o.saveParents(entity, entitySchema); err != nil {
 			return fmt.Errorf("failed to auto-save relations: %w", err)
 		}
 	}
 	updateFields := updatedColumns(o.context(), entitySchema, val, meta)
 	if state.partial && len(meta.DirtyColumns) == 0 {
-		changed := meta.snapshot.changed(entitySchema, val)
-		maps.DeleteFunc(updateFields, func(column string, _ any) bool { return !slices.Contains(changed, column) })
+		var written, filled []string
+		for _, column := range meta.snapshot.changed(entitySchema, val) {
+			if unset[column] {
+				filled = append(filled, column) // by a hook, which took it for empty
+			} else {
+				written = append(written, column)
+			}
+		}
+		maps.DeleteFunc(updateFields, func(column string, _ any) bool { return !slices.Contains(written, column) })
+		if len(filled) > 0 {
+			meta.snapshot = meta.snapshot.renewed(entitySchema, val, filled)
+		}
 	}
 	for _, column := range state.linked {
 		value, _ := entitySchema.FieldsByDBName[column].ValueOf(o.context(), val)
@@ -473,7 +494,7 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 		meta.IsDirty = false
 		meta.IsLoaded = true
 		state.written = true
-		return o.saveChildrenOfUpdated(entity, entitySchema)
+		return o.saveChildrenOfUpdated(entity, entitySchema, leaveRelations)
 	}
 
 	// Only now that the statement is going to be sent: an update with nothing to write does
@@ -513,11 +534,11 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 	}
 
 	// Auto-save relations after updating the main domain
-	return o.saveChildrenOfUpdated(entity, entitySchema)
+	return o.saveChildrenOfUpdated(entity, entitySchema, leaveRelations)
 }
 
-func (o *ORM[T]) saveChildrenOfUpdated(entity T, s *schema.Schema) error {
-	if o.saving.visit(entity).partial {
+func (o *ORM[T]) saveChildrenOfUpdated(entity T, s *schema.Schema, leave bool) error {
+	if leave {
 		return nil
 	}
 	if err := o.saveChildren(entity, s); err != nil {
