@@ -510,8 +510,12 @@ func (d *PostgresDialect) formatWrite(
 // Postgres does not take there, it names the rows a SELECT with them finds.
 //
 // ctid is where a row lies in its table, and tableoid is that table: a partitioned one has rows
-// with the same ctid in several partitions. A row that another transaction changes in the
-// meantime has moved, and is left alone rather than written against its new values.
+// with the same ctid in several partitions.
+//
+// The SELECT locks the rows, so it waits for a transaction that is writing to one of them. One that
+// does not match any more after that is passed over for the next. Without the lock two workers found
+// the same rows, and the second was told that there was nothing left to do. One that still matches
+// has moved, and is left alone rather than written against its new values.
 func (d *PostgresDialect) writeFilter(q *dbCore.Query, statement, table string) (string, []interface{}, error) {
 	where, args, err := d.FormatWhere(q.Where)
 	if err != nil {
@@ -535,7 +539,7 @@ func (d *PostgresDialect) writeFilter(q *dbCore.Query, statement, table string) 
 	if err != nil {
 		return "", nil, err
 	}
-	return "WHERE (tableoid, ctid) IN (" + rows + ")", args, nil
+	return "WHERE (tableoid, ctid) IN (" + rows + " FOR UPDATE)", args, nil
 }
 
 // formatWith renders the WITH clause, or "" when there are no CTEs.

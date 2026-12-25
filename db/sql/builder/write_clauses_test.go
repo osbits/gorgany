@@ -31,19 +31,19 @@ func TestAWriteKeepsToItsLimit(t *testing.T) {
 	}{
 		"delete": {
 			func(b *builder.Builder) dbCore.IQueryBuilder { return b.Delete("sessions").Limit(100) },
-			`DELETE FROM sessions WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM sessions LIMIT 100)`,
+			`DELETE FROM sessions WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM sessions LIMIT 100 FOR UPDATE)`,
 			"DELETE FROM sessions LIMIT 100", nil},
 		"the oldest": {
 			func(b *builder.Builder) dbCore.IQueryBuilder {
 				return b.Delete("sessions").Where(olderThan("2024")).OrderBy("expires_at", "ASC").OrderByRaw("id + 1", "DESC").Limit(0)
 			},
-			`DELETE FROM sessions WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM sessions WHERE expires_at < ? ORDER BY "expires_at" ASC, id + 1 DESC LIMIT 0)`,
+			`DELETE FROM sessions WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM sessions WHERE expires_at < ? ORDER BY "expires_at" ASC, id + 1 DESC LIMIT 0 FOR UPDATE)`,
 			"DELETE FROM sessions WHERE expires_at < ? ORDER BY `expires_at` ASC, id + 1 DESC LIMIT 0", []any{"2024"}},
 		"an update": {
 			func(b *builder.Builder) dbCore.IQueryBuilder {
 				return b.Update("jobs").Set("state", "taken").Eq("state", "new").OrderBy("nope; --", "ASC").Limit(1)
 			},
-			`UPDATE jobs SET state = ? WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM jobs WHERE state = ? ORDER BY ? ASC LIMIT 1)`,
+			`UPDATE jobs SET state = ? WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM jobs WHERE state = ? ORDER BY ? ASC LIMIT 1 FOR UPDATE)`,
 			"UPDATE jobs SET state = ? WHERE state = ? ORDER BY ? ASC LIMIT 1", []any{"taken", "new", "nope; --"}},
 		"an order without a limit": { // changes nothing about which rows are written
 			func(b *builder.Builder) dbCore.IQueryBuilder { return b.Delete("sessions").OrderBy("id", "ASC") },
@@ -78,7 +78,7 @@ func TestAWriteKeepsToItsLimit(t *testing.T) {
 
 	sql, _, err := builder.New(&postgresv2.PostgresDialect{}).Delete("jobs").OrderBy("id", "DESC").Limit(2).Offset(3).Returning("id").ToSQL()
 	require.NoError(t, err)
-	assert.Equal(t, `DELETE FROM jobs WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM jobs ORDER BY "id" DESC LIMIT 2 OFFSET 3) RETURNING id`, sql)
+	assert.Equal(t, `DELETE FROM jobs WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM jobs ORDER BY "id" DESC LIMIT 2 OFFSET 3 FOR UPDATE) RETURNING id`, sql)
 }
 
 // TestAWriteRefusesWhatItWouldDrop: each of these was left out without a word, and the statement

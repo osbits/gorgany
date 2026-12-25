@@ -79,8 +79,7 @@ func pkPredicate(ctx context.Context, s *schema.Schema, v reflect.Value) ([]dbCo
 
 // refuseKeyChange refuses an UPDATE whose DirtyColumns names a primary key column.
 //
-// The ORM does not remember the key a row was loaded with, so an UPDATE's WHERE is built
-// from the key as the entity holds it now. A caller that changed a key column and marked it
+// An UPDATE's WHERE is built from the key as the entity holds it now. A caller that changed a key column and marked it
 // dirty meant to move the row to a new key. What the statement did instead was address
 // whichever row already held the new key and overwrite its other columns with this entity's,
 // leave the row the entity was loaded from untouched, and report success. The key column

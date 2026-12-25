@@ -3,6 +3,8 @@
 package e2e
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/osbits/gorgany/v2/db/orm"
@@ -93,6 +95,16 @@ type relPerson struct {
 	Name   string `gorm:"size:50"`
 	BossID *int64
 	Boss   *relPerson
+	TeamID *int64
+	Team   *relTeam
+}
+
+// relTeam refers back to those who belong to it through a join table.
+type relTeam struct {
+	orm.BaseEntity
+	ID      int64
+	Name    string       `gorm:"size:50"`
+	Members []*relPerson `gorm:"many2many:rel_team_members;"`
 }
 
 type RelAudit struct {
@@ -115,11 +127,13 @@ type relDoc struct {
 // onRelations runs test on every engine, with fresh tables.
 func onRelations(t *testing.T, test func(t *testing.T, engine string, g *gorm.DB, s dbCore.ISession)) {
 	models := []any{&relCustomer{}, &relOrder{}, &relInvoice{}, &relNote{}, &relTag{}, &relShop{}, &relShelf{},
-		&relCountry{}, &relCity{}, &relPerson{}, &relDoc{}}
+		&relCountry{}, &relCity{}, &relTeam{}, &relPerson{}, &relDoc{}}
 	for _, engine := range ormEngines(t) {
 		t.Run(engine.name, func(t *testing.T) {
 			g := gormOf(t, engine.ds)
-			drop := func() { assert.NoError(t, g.Migrator().DropTable(append([]any{"rel_order_tags"}, models...)...)) }
+			drop := func() {
+				assert.NoError(t, g.Migrator().DropTable(append([]any{"rel_order_tags", "rel_team_members"}, models...)...))
+			}
 			drop()
 			t.Cleanup(drop)
 			require.NoError(t, g.AutoMigrate(models...))
@@ -304,6 +318,143 @@ func TestSaveEndsOnACycle(t *testing.T) {
 	})
 }
 
+// TestACycleThroughAJoinTable: the team is saved before the person that belongs to it, and has the
+// person as a member, who had no key yet. The save failed with the team stored.
+func TestACycleThroughAJoinTable(t *testing.T) {
+	onRelations(t, func(t *testing.T, _ string, g *gorm.DB, s dbCore.ISession) {
+		ann, bob := &relPerson{Name: "ann"}, &relPerson{Name: "bob"}
+		ann.Team = &relTeam{Name: "t", Members: []*relPerson{ann, bob}}
+		bob.Team = ann.Team
+		people := orm.New[*relPerson](s)
+		require.NoError(t, people.Save(ann))
+		require.NoError(t, people.Save(ann))
+		assert.EqualValues(t, 2, scalar[int64](t, g, "SELECT COUNT(*) FROM rel_people p JOIN rel_team_members m ON m.rel_person_id = p.id AND m.rel_team_id = p.team_id"))
+	})
+}
+
+// TestACopyIsStoredAsOne: an entity whose key was changed since it was read was updated under the new
+// key, which wrote it over another row.
+func TestACopyIsStoredAsOne(t *testing.T) {
+	onRelations(t, func(t *testing.T, _ string, g *gorm.DB, s dbCore.ISession) {
+		customers, orders := orm.New[*relCustomer](s), orm.New[*relOrder](s)
+		require.NoError(t, customers.Save(&relCustomer{Name: "ann", Orders: []*relOrder{
+			{Label: "a", Tags: []*relTag{{Name: "red"}, {Name: "blue"}}}}}))
+		ann, err := customers.FirstByQuery(s.Query())
+		require.NoError(t, err)
+		require.NoError(t, customers.LoadRelation(ann, "Orders.Tags"))
+		a := ann.Orders[0]
+
+		copied := *a
+		copied.ID, copied.Label = 0, "copy"
+		ann.Orders = append(ann.Orders, &copied)
+		require.NoError(t, customers.Save(ann))
+		require.NoError(t, customers.Save(ann))
+		assert.Equal(t, "a", scalar[string](t, g, "SELECT label FROM rel_orders WHERE id = ?", a.ID))
+		assert.Equal(t, "copy", scalar[string](t, g, "SELECT label FROM rel_orders WHERE id = ?", copied.ID))
+		assert.EqualValues(t, 4, scalar[int64](t, g, "SELECT COUNT(*) FROM rel_order_tags"), "with the same tags")
+
+		created, err := orders.Find(a.ID)
+		require.NoError(t, err)
+		require.NoError(t, orders.LoadRelation(created, "Tags"))
+		created.ID = 0
+		require.NoError(t, orders.Create(created))
+		assert.EqualValues(t, 6, scalar[int64](t, g, "SELECT COUNT(*) FROM rel_order_tags"), "and so has one that Create stores")
+
+		first, second := created.Tags[0].Name, created.Tags[1]
+		created.Tags = []*relTag{created.Tags[0]}
+		created.Tags[0].ID = second.ID
+		require.NoError(t, orders.Save(created))
+		assert.Equal(t, second.Name, scalar[string](t, g, "SELECT name FROM rel_tags WHERE id = ?", second.ID),
+			"a tag given another key is that one, and does not call it %s", first)
+		assert.EqualValues(t, 1, scalar[int64](t, g, "SELECT COUNT(*) FROM rel_order_tags WHERE rel_order_id = ? AND rel_tag_id = ?", created.ID, second.ID))
+		assert.EqualValues(t, 5, scalar[int64](t, g, "SELECT COUNT(*) FROM rel_order_tags"))
+	})
+}
+
+// TestARetryStoresWhatWasRolledBack: the ORM took what a transaction had written for stored after it
+// was rolled back, so the retry skipped it and reported success.
+func TestARetryStoresWhatWasRolledBack(t *testing.T) {
+	onRelations(t, func(t *testing.T, _ string, g *gorm.DB, s dbCore.ISession) {
+		ctx := context.Background()
+		require.NoError(t, orm.New[*relCustomer](s).Save(&relCustomer{Name: "ann"}))
+		ann, err := orm.New[*relCustomer](s).FirstByQuery(s.Query())
+		require.NoError(t, err)
+		ann.Name = "changed"
+		order := &relOrder{Label: "a", Customer: ann, Invoice: &relInvoice{Total: 5}, Tags: []*relTag{{Name: "red"}}}
+
+		failed := errors.New("no")
+		save := func(outcome error) error {
+			return orm.Transaction(ctx, s, func(tx dbCore.ISession) error {
+				require.NoError(t, orm.New[*relOrder](tx).WithContext(ctx).Save(order))
+				require.NoError(t, orm.New[*relOrder](tx).WithContext(ctx).Save(order))
+				return outcome
+			})
+		}
+		require.ErrorIs(t, save(failed), failed)
+		require.Panics(t, func() {
+			_ = orm.Transaction(ctx, s, func(tx dbCore.ISession) error {
+				require.NoError(t, orm.New[*relOrder](tx).Save(order))
+				panic("no")
+			})
+		})
+		assert.Zero(t, order.ID, "it has no row, and the key was not its own")
+		assert.Zero(t, scalar[int64](t, g, "SELECT COUNT(*) FROM rel_orders"))
+		assert.Equal(t, "ann", scalar[string](t, g, "SELECT name FROM rel_customers"))
+
+		require.NoError(t, save(nil))
+		assert.EqualValues(t, 1, scalar[int64](t, g, "SELECT COUNT(*) FROM rel_orders o JOIN rel_customers c ON c.id = o.customer_id "+
+			"JOIN rel_invoices i ON i.order_id = o.id JOIN rel_order_tags m ON m.rel_order_id = o.id JOIN rel_tags t ON t.id = m.rel_tag_id "+
+			"WHERE c.name = 'changed' AND i.total = 5 AND t.name = 'red'"))
+		assert.EqualValues(t, 1, scalar[int64](t, g, "SELECT COUNT(*) FROM rel_invoices"))
+
+		require.NoError(t, g.Exec("UPDATE rel_customers SET name = 'by another'").Error)
+		require.NoError(t, orm.New[*relOrder](s).Save(order))
+		assert.Equal(t, "by another", scalar[string](t, g, "SELECT name FROM rel_customers"), "what was committed is known")
+	})
+}
+
+// TestWhatWasReadIsNotWrittenBack: an entity that a query returned was written back whole by the save
+// of another one that refers to it.
+func TestWhatWasReadIsNotWrittenBack(t *testing.T) {
+	onRelations(t, func(t *testing.T, _ string, g *gorm.DB, s dbCore.ISession) {
+		customers := orm.New[*relCustomer](s)
+		require.NoError(t, customers.Save(&relCustomer{Name: "ann"}))
+		id := scalar[int64](t, g, "SELECT id FROM rel_customers")
+		first := func(all []*relCustomer, err error) (*relCustomer, error) { return all[0], err }
+		for name, read := range map[string]func() (*relCustomer, error){
+			"Find":         func() (*relCustomer, error) { return customers.Find(id) },
+			"All":          func() (*relCustomer, error) { return first(customers.All()) },
+			"FirstByQuery": func() (*relCustomer, error) { return customers.FirstByQuery(s.Query()) },
+			"AllByQuery":   func() (*relCustomer, error) { return first(customers.AllByQuery(s.Query().Select("id"))) },
+			"RawQuery":     func() (*relCustomer, error) { return customers.RawQuery("SELECT * FROM rel_customers") },
+			"RawQueryAll":  func() (*relCustomer, error) { return first(customers.RawQueryAll("SELECT * FROM rel_customers")) },
+		} {
+			ann, err := read()
+			require.NoError(t, err, name)
+			require.NoError(t, g.Exec("UPDATE rel_customers SET name = ?", name).Error)
+			order := &relOrder{Label: name, Customer: ann}
+			require.NoError(t, orm.New[*relOrder](s).Save(order))
+			assert.Equal(t, &id, order.CustomerID, name)
+			assert.Equal(t, name, scalar[string](t, g, "SELECT name FROM rel_customers"), name)
+		}
+	})
+}
+
+func TestARefusedUpdateLeavesNothingBehind(t *testing.T) {
+	onRelations(t, func(t *testing.T, _ string, g *gorm.DB, s dbCore.ISession) {
+		orders := orm.New[*relOrder](s)
+		order := &relOrder{Label: "a"}
+		require.NoError(t, orders.Save(order))
+		order.Customer = &relCustomer{Name: "new"}
+		order.GetMeta().UpdateGuard = []dbCore.Condition{&dbCore.BinaryCondition{Left: "label", Operator: "=", Right: "b"}}
+		assert.ErrorIs(t, orders.Save(order), orm.ErrRowConflict)
+		order.GetMeta().UpdateGuard = nil
+		require.NoError(t, g.Exec("DELETE FROM rel_orders").Error)
+		assert.ErrorIs(t, orders.UpdateExisting(order), orm.ErrRowGone)
+		assert.Zero(t, scalar[int64](t, g, "SELECT COUNT(*) FROM rel_customers"))
+	})
+}
+
 func TestPreloadReadsEveryRelation(t *testing.T) {
 	onRelations(t, func(t *testing.T, _ string, g *gorm.DB, s dbCore.ISession) {
 		customers, orders := orm.New[*relCustomer](s), orm.New[*relOrder](s)
@@ -400,6 +551,7 @@ func TestDeletedRowsStayAwayUnlessAsked(t *testing.T) {
 
 		stale.Name = "stale"
 		require.ErrorIs(t, tags.UpdateExisting(stale), orm.ErrRowGone)
+		require.ErrorIs(t, tags.Save(stale), orm.ErrRowGone, "Save says so too, rather than write nothing")
 		assert.EqualValues(t, 0, scalar[int64](t, g, "SELECT COUNT(*) FROM rel_tags WHERE name = 'stale'"),
 			"a copy read before the row was deleted does not bring it back")
 

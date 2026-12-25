@@ -1,9 +1,9 @@
 package orm
 
 import (
-	"context"
 	"database/sql/driver"
 	"hash/maphash"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -17,7 +17,10 @@ import (
 // types hold them: a *int64 foreign key and the int key it points at, say. It returns false for a
 // value it cannot judge, such as a struct that is not a driver.Valuer.
 func digest(value any) (string, bool) {
-	if valuer, ok := value.(driver.Valuer); ok && !isNilValue(value) {
+	if pointer := reflect.ValueOf(value); pointer.Kind() == reflect.Ptr && pointer.IsNil() {
+		return "null", true
+	}
+	if valuer, ok := value.(driver.Valuer); ok { // a nil slice or map can have a value
 		converted, err := valuer.Value()
 		if err != nil {
 			return "", false
@@ -35,7 +38,7 @@ func digest(value any) (string, bool) {
 	switch v.Kind() {
 	case reflect.Ptr:
 		if v.IsNil() {
-			return "null", true
+			return "null", true // of a type that a Valuer returned
 		}
 		return digest(v.Elem().Interface())
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
@@ -80,36 +83,139 @@ var snapshotSeed = maphash.MakeSeed()
 // snapshot is what an entity's columns held when its row was last read or written, one hash for
 // each of the schema's DBNames, and 0 for a value that cannot be judged.
 //
-// The ORM keeps one for the entities it reaches through a relation. A cascading Save writes only
-// those that changed since: an entity that was loaded to be looked at used to be written back
-// whole, over whatever another session had stored in the meantime.
+// A cascading Save writes only the entities that changed since: one that was loaded to be looked at
+// used to be written back whole, over whatever another session had stored in the meantime.
+//
+// It compares an entity with itself, so it hashes the Go values as they are. Their Value methods are
+// not called, which may encrypt, or be slow, for every row that is read.
 type snapshot []uint64
 
-func takeSnapshot(ctx context.Context, s *schema.Schema, v reflect.Value) snapshot {
+func takeSnapshot(s *schema.Schema, v reflect.Value) snapshot {
 	taken := make(snapshot, len(s.DBNames))
 	for i := range s.DBNames {
-		taken[i] = hashColumn(ctx, s, v, i)
+		taken[i] = hashColumn(s, v, i)
 	}
 	return taken
 }
 
-func hashColumn(ctx context.Context, s *schema.Schema, v reflect.Value, column int) uint64 {
-	value, _ := s.FieldsByDBName[s.DBNames[column]].ValueOf(ctx, v)
-	text, ok := digest(value)
-	if !ok {
+func hashColumn(s *schema.Schema, v reflect.Value, column int) uint64 {
+	var h maphash.Hash
+	h.SetSeed(snapshotSeed)
+	if field, ok := fieldAt(v, s.FieldsByDBName[s.DBNames[column]]); ok && !hashValue(&h, field, 0) {
 		return 0
 	}
-	return maphash.String(snapshotSeed, text) | 1
+	return h.Sum64() | 1
+}
+
+// maxHashDepth ends the walk through a value that refers to itself.
+const maxHashDepth = 32
+
+var timeType = reflect.TypeOf(time.Time{})
+
+// hashValue adds v to h. It reports false for a value that cannot be judged.
+func hashValue(h *maphash.Hash, v reflect.Value, depth int) bool {
+	if depth > maxHashDepth {
+		return false
+	}
+	number := func(n uint64) { maphash.WriteComparable(h, n) }
+	kind := v.Kind()
+	number(uint64(kind))
+	switch kind {
+	case reflect.Bool:
+		maphash.WriteComparable(h, v.Bool())
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		number(uint64(v.Int()))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		number(v.Uint())
+	case reflect.Float32, reflect.Float64:
+		number(math.Float64bits(v.Float()))
+	case reflect.Complex64, reflect.Complex128:
+		number(math.Float64bits(real(v.Complex())))
+		number(math.Float64bits(imag(v.Complex())))
+	case reflect.String:
+		number(uint64(v.Len()))
+		h.WriteString(v.String())
+	case reflect.Ptr, reflect.Interface:
+		if v.IsNil() {
+			number(0)
+			return true
+		}
+		number(1)
+		if kind == reflect.Interface {
+			h.WriteString(v.Elem().Type().String())
+		}
+		return hashValue(h, v.Elem(), depth+1)
+	case reflect.Slice, reflect.Array:
+		if kind == reflect.Slice && v.IsNil() {
+			number(0)
+			return true
+		}
+		number(uint64(v.Len()) + 1)
+		if kind == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
+			h.Write(v.Bytes())
+			return true
+		}
+		for i := range v.Len() {
+			if !hashValue(h, v.Index(i), depth+1) {
+				return false
+			}
+		}
+	case reflect.Struct:
+		if v.Type() == timeType && v.CanInterface() {
+			at := v.Interface().(time.Time)
+			number(uint64(at.Unix()))
+			number(uint64(at.Nanosecond()))
+			return true
+		}
+		for i := range v.NumField() {
+			if !hashValue(h, v.Field(i), depth+1) {
+				return false
+			}
+		}
+	case reflect.Map:
+		if v.IsNil() {
+			number(0)
+			return true
+		}
+		number(uint64(v.Len()) + 1)
+		var sum uint64 // in any order
+		for entries := v.MapRange(); entries.Next(); {
+			var entry maphash.Hash
+			entry.SetSeed(snapshotSeed)
+			if !hashValue(&entry, entries.Key(), depth+1) || !hashValue(&entry, entries.Value(), depth+1) {
+				return false
+			}
+			sum += entry.Sum64()
+		}
+		number(sum)
+	default:
+		return false
+	}
+	return true
 }
 
 // unchanged reports whether v still holds what it held when the snapshot was taken. A column that
 // cannot be judged counts as changed.
-func (taken snapshot) unchanged(ctx context.Context, s *schema.Schema, v reflect.Value) bool {
+func (taken snapshot) unchanged(s *schema.Schema, v reflect.Value) bool {
 	if len(taken) == 0 || len(taken) != len(s.DBNames) {
 		return false
 	}
 	for i := range s.DBNames {
-		if taken[i] == 0 || taken[i] != hashColumn(ctx, s, v, i) {
+		if taken[i] == 0 || taken[i] != hashColumn(s, v, i) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameKey reports whether v has the primary key it had when the snapshot was taken, as far as that
+// is known.
+func (taken snapshot) sameKey(s *schema.Schema, v reflect.Value) bool {
+	if len(taken) != len(s.DBNames) {
+		return true
+	}
+	for i, name := range s.DBNames {
+		if s.FieldsByDBName[name].PrimaryKey && taken[i] != 0 && taken[i] != hashColumn(s, v, i) {
 			return false
 		}
 	}
@@ -117,13 +223,13 @@ func (taken snapshot) unchanged(ctx context.Context, s *schema.Schema, v reflect
 }
 
 // renew records what columns of v hold now.
-func (taken snapshot) renew(ctx context.Context, s *schema.Schema, v reflect.Value, columns []string) {
+func (taken snapshot) renew(s *schema.Schema, v reflect.Value, columns []string) {
 	if len(taken) != len(s.DBNames) {
 		return
 	}
 	for i, name := range s.DBNames {
 		if slices.Contains(columns, name) {
-			taken[i] = hashColumn(ctx, s, v, i)
+			taken[i] = hashColumn(s, v, i)
 		}
 	}
 }

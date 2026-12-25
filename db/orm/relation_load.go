@@ -312,7 +312,7 @@ func (o *ORM[T]) markStored(entity EntityWithMeta, s *schema.Schema) {
 	meta.IsLoaded = true
 	meta.IsDirty = false
 	meta.DataSource = o.db.DataSource()
-	meta.snapshot = takeSnapshot(o.context(), s, structOf(entity))
+	noteRow(o.db, entity, s, nil)
 }
 
 // assignRelation sets rel on owner to rows, or to nothing when there are none, and records it as
@@ -370,7 +370,12 @@ func (o *ORM[T]) assignRelation(owner EntityWithMeta, rel *schema.Relationship, 
 	}
 
 	if rel.Type == schema.Many2Many {
-		loaded.linked = joinedKeys(o.context(), rel, rows)
+		if ownerRef, _, err := joinReferences(rel.Name, rel); err == nil && ownerRef != nil {
+			key, _ := keyValues(o.context(), value, []*schema.Field{ownerRef.PrimaryKey})
+			if text, ok := digest(key[0]); ok {
+				loaded.links = joinRows{noted: noteFor(o.db), owner: text, related: joinedKeys(o.context(), rel, rows)}
+			}
+		}
 	}
 	metaOf(owner).SetRelationLoaded(rel.Name, loaded)
 	rememberParent(o.context(), owner, rel)

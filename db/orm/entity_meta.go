@@ -18,9 +18,16 @@ type RelationMeta struct {
 	Count      int
 	Extra      map[string]interface{}
 
-	// linked holds the keys of the join rows a many-to-many relation was loaded through, so that a
-	// Save writes the difference. It is nil when the ORM did not load the relation.
-	linked map[string]any
+	// links are the join rows of a many-to-many relation that was loaded or saved, so that a Save
+	// writes the difference.
+	links joinRows
+}
+
+// joinRows are the join rows a many-to-many relation is known to have.
+type joinRows struct {
+	noted
+	owner   string         // digest of the key in them
+	related map[string]any // the other key of each, by its digest; nil when they are not known
 }
 
 // EntityMeta stores metadata about an domain
@@ -65,9 +72,11 @@ type EntityMeta struct {
 	// differently: gone means fail closed, conflict means re-read and reconcile.
 	UpdateGuard []dbCore.Condition `json:"-" scheme:"-"`
 
-	// snapshot is what the row held when the entity was loaded with a relation or saved, and
-	// parents what its belongs-to relations did.
+	// snapshot is what the row held when the entity was read or saved, seen is where and when that
+	// was, and parents is what its belongs-to relations held. They are the ORM's own notes, and a
+	// cascading Save goes by them.
 	snapshot snapshot
+	seen     noted
 	parents  map[string]heldParent
 }
 
@@ -75,11 +84,28 @@ type EntityMeta struct {
 func (e *EntityMeta) clone() *EntityMeta {
 	copied := *e
 	copied.LoadedColumns = maps.Clone(e.LoadedColumns)
-	copied.RelationMeta = maps.Clone(e.RelationMeta)
+	copied.RelationMeta = make(map[string]*RelationMeta, len(e.RelationMeta))
+	for name, relation := range e.RelationMeta {
+		if relation != nil {
+			own := *relation
+			relation = &own
+		}
+		copied.RelationMeta[name] = relation
+	}
 	copied.DirtyColumns = maps.Clone(e.DirtyColumns)
 	copied.snapshot = slices.Clone(e.snapshot)
 	copied.parents = maps.Clone(e.parents)
 	return &copied
+}
+
+// ofAnotherRow gives entity, which was copied from one that was loaded, a meta of its own for the row
+// it is to be. A copy of a struct shares the meta of the original, which goes on describing that.
+func ofAnotherRow(entity EntityWithMeta) *EntityMeta {
+	meta := metaOf(entity).clone()
+	meta.IsLoaded = false
+	meta.snapshot, meta.seen = nil, noted{}
+	entity.SetMeta(meta)
+	return meta
 }
 
 // metaOf returns entity's meta, and gives it one when it has none.

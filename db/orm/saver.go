@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -16,9 +17,9 @@ import (
 
 // ErrRowGone reports that the row an entity addresses no longer exists.
 //
-// UpdateExisting, an update guarded by EntityMeta.UpdateGuard, and Refresh return it. Save
-// and Update without a guard deliberately do not: see updateEntity for why zero matched rows
-// is not, on its own, evidence of anything.
+// UpdateExisting, an update guarded by EntityMeta.UpdateGuard, and Refresh return it, and so do Save
+// and Update for a model that soft-deletes. For other models those two deliberately do not: see
+// updateEntity for why zero matched rows is not, on its own, evidence of anything.
 var ErrRowGone = errors.New("orm: the row this entity was loaded from no longer exists")
 
 // ErrRowConflict reports a guarded update whose guard did not match a row that is still there.
@@ -128,24 +129,22 @@ func (o *ORM[T]) Delete(entity T) error {
 		return fmt.Errorf("cannot delete domain: %w", err)
 	}
 
-	builder := o.db.Query().Delete(tableName)
-	soft, now := o.softDeleteOf(entitySchema), clock()
-	if soft != nil {
-		builder = o.db.Query().Update(tableName).Set(soft.field.DBName, now)
-	}
-	builder = whereAll(whereAll(builder, key), o.aliveOnly(entitySchema, ""))
-
-	// Execute the query
-	queryRes := o.db.Executor().Exec(o.context(), builder)
-	if queryRes.Error != nil {
-		return fmt.Errorf("failed to delete domain: %w", queryRes.Error)
-	}
-	if entityVal := structOf(entity); soft != nil && queryRes.RowsAffected > 0 && entityVal.CanAddr() {
-		if err := soft.field.Set(o.context(), entityVal, now); err != nil {
-			return fmt.Errorf("orm: the row of %s was marked as deleted, but %s could not be set on the entity: %w",
-				tableName, soft.field.DBName, err)
+	if soft := o.softDeleteOf(entitySchema); soft != nil {
+		now := clock()
+		update := o.updateOf(entity, entitySchema, key, nil)
+		update.deletes = true
+		if err := update.send(map[string]any{soft.field.DBName: now}, false); err != nil {
+			return fmt.Errorf("failed to delete domain: %w", err)
 		}
-		meta.snapshot.renew(o.context(), entitySchema, entityVal, []string{soft.field.DBName})
+		if entityVal := structOf(entity); update.result.RowsAffected > 0 && entityVal.CanAddr() {
+			if err := soft.field.Set(o.context(), entityVal, now); err != nil {
+				return fmt.Errorf("orm: the row of %s was marked as deleted, but %s could not be set on the entity: %w",
+					tableName, soft.field.DBName, err)
+			}
+			noteRow(o.db, entity, entitySchema, update.columns)
+		}
+	} else if res := o.db.Executor().Exec(o.context(), whereAll(o.db.Query().Delete(tableName), key)); res.Error != nil {
+		return fmt.Errorf("failed to delete domain: %w", res.Error)
 	}
 
 	// Execute after hooks
@@ -172,6 +171,9 @@ func (o *ORM[T]) Delete(entity T) error {
 // report a name folded: Postgres returns RETURNING Id as id.
 func (o *ORM[T]) createEntity(entity T) error {
 	meta := metaOf(entity)
+	if meta.IsLoaded {
+		meta = ofAnotherRow(entity)
+	}
 	state := o.saving.visit(entity)
 	state.begun = true
 
@@ -318,8 +320,11 @@ func (o *ORM[T]) createEntity(entity T) error {
 	meta.IsLoaded = true
 	meta.IsDirty = false
 	meta.DataSource = o.db.DataSource()
-	meta.snapshot = takeSnapshot(o.context(), entitySchema, val)
-	state.exists, state.written, state.linked = true, true, nil
+	noteRow(o.db, entity, entitySchema, nil)
+	state.exists, state.created, state.written, state.linked = true, true, true, nil
+	if tx, ok := o.db.(*transaction); ok {
+		tx.onRollback(func() { forgetInsert(entitySchema, meta, destVal, inserted) })
+	}
 
 	// Execute after hooks
 	if hook, ok := any(entity).(interface{ AfterCreate(*gorm.DB) error }); ok {
@@ -342,7 +347,22 @@ func (o *ORM[T]) createEntity(entity T) error {
 	return nil
 }
 
+// forgetInsert makes an entity new again whose INSERT was rolled back. A key the server gave it is
+// not its own any more.
+func forgetInsert(s *schema.Schema, meta *EntityMeta, v reflect.Value, inserted map[string]bool) {
+	meta.IsLoaded = false
+	meta.snapshot, meta.seen = nil, noted{}
+	for _, field := range s.PrimaryFields {
+		if key, ok := fieldAt(v, field); ok && !inserted[field.DBName] && key.CanSet() {
+			key.SetZero()
+		}
+	}
+}
+
 // updateEntity handles the actual update logic for an domain.
+//
+// A row that a soft-deleting model marked as deleted is as gone as one that was removed, and the
+// caller is told: its save would write nothing otherwise, and say that it did.
 //
 // requireRow asks it to treat a statement that matched nothing as a failure. That is not the
 // default, and the reason is that the row count alone does not say what happened. Postgres
@@ -404,9 +424,6 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 		meta.TableName = tableName
 	}
 
-	// Create a builder for the UPDATE query
-	builder := o.db.Query().Update(tableName)
-
 	// Every key column identifies the row, so none of them is written: the SET list leaves
 	// them all out and the WHERE names them all.
 	key, err := pkPredicate(o.context(), entitySchema, val)
@@ -423,6 +440,18 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 		return err
 	}
 
+	// A row that was soft-deleted since is as gone as one that was removed. Without this, writing
+	// back a copy read before that would have cleared the mark.
+	alive := slices.Concat(key, o.aliveOnly(entitySchema, ""))
+
+	// What the entity belongs to is written before its own row, so a guard that refuses it is asked
+	// first. It is asked again by the UPDATE.
+	if (requireRow || len(meta.UpdateGuard) > 0) && holdsParent(o.context(), entitySchema, val) {
+		if err := o.requireRowWithoutWrite(tableName, entitySchema.PrimaryFieldDBNames, alive, meta.UpdateGuard); err != nil {
+			return err
+		}
+	}
+
 	// What the entity belongs to comes first: its key goes into this row, whatever DirtyColumns
 	// names.
 	if err := o.saveParents(entity, entitySchema); err != nil {
@@ -434,10 +463,6 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 		updateFields[column] = value
 	}
 
-	// A row that was soft-deleted since is as gone as one that was removed. Without this, writing
-	// back a copy read before that would have cleared the mark.
-	key = append(key, o.aliveOnly(entitySchema, "")...)
-
 	// A DirtyColumns set that named nothing writable leaves no SET clause, and so does a model
 	// whose every column is a key column, such as a join row. An UPDATE with no SET is a syntax
 	// error rather than a no-op. Nothing was asked for, so nothing is written, but the meta is
@@ -448,7 +473,7 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 	// followed it, or a row that is gone reads as a success.
 	if len(updateFields) == 0 {
 		if requireRow || len(meta.UpdateGuard) > 0 {
-			if err := o.requireRowWithoutWrite(tableName, entitySchema.PrimaryFieldDBNames, key, meta.UpdateGuard); err != nil {
+			if err := o.requireRowWithoutWrite(tableName, entitySchema.PrimaryFieldDBNames, alive, meta.UpdateGuard); err != nil {
 				return err
 			}
 		}
@@ -467,78 +492,23 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 		return err
 	}
 
-	// Add fields to SET clause
-	for columnName, value := range updateFields {
-		builder = builder.Set(columnName, value)
+	update := o.updateOf(entity, entitySchema, key, meta.UpdateGuard)
+	err = update.send(updateFields, requireRow || o.softDeleteOf(entitySchema) != nil)
+	if update.result.Error == nil {
+		meta.QueryResult = &update.result
 	}
-
-	// Add WHERE clause for primary key
-	builder = whereAll(builder, key)
-
-	// And the caller's own guard, if it set one. Successive Where calls are ANDed, so this
-	// narrows the statement rather than replacing the key predicate.
-	for _, guard := range meta.UpdateGuard {
-		builder = builder.Where(guard)
-	}
-
-	// The columns the server changes on this write — its grgorm:"readback" fields — are read in
-	// the UPDATE itself where the dialect's RETURNING can be used on this table, so the entity
-	// holds the values this write produced. A separate SELECT afterwards would take a later
-	// write's values if another session committed one in between, and a guard on the column
-	// would then match over that write (see rereadReadbackFields for where that SELECT is still
-	// used). The rows RETURNING yields are the rows the UPDATE matched, so the guard logic below
-	// reads its count just as it reads Exec's.
-	readback := readbackFields(entitySchema)
-	returned := map[string]interface{}{}
-	returning := len(readback) > 0 && o.canReturn(entity)
-	var queryRes dbCore.QueryResult
-	if returning {
-		builder = builder.Returning(fieldColumns(readback)...)
-		queryRes = o.db.Executor().Find(o.context(), builder, &returned)
-	} else {
-		queryRes = o.db.Executor().Exec(o.context(), builder)
-	}
-	if queryRes.Error != nil {
-		return fmt.Errorf("failed to update domain: %w", queryRes.Error)
-	}
-	meta.QueryResult = &queryRes
-
-	if (requireRow || len(meta.UpdateGuard) > 0) && queryRes.RowsAffected == 0 {
-		exists, existsErr := o.rowExists(tableName, entitySchema.PrimaryFieldDBNames, key)
-		if existsErr != nil {
-			return existsErr
-		}
-		if !exists {
-			return fmt.Errorf("%w: %s where %s", ErrRowGone, tableName, describeKey(key))
-		}
-		// The row is there and the statement still matched nothing, so it was the guard that
-		// refused. Only reachable when a guard was set: without one, zero matched rows against
-		// a row that exists is the ordinary MySQL "wrote the values it already held" case
-		// described above, and must not be reported as a failure.
-		if len(meta.UpdateGuard) > 0 {
-			return fmt.Errorf("%w: %s where %s", ErrRowConflict, tableName, describeKey(key))
-		}
-	}
-
-	// The columns the server changed on this write replace the entity's copies, which are the
-	// values from before it: from the UPDATE's RETURNING when it had one, and otherwise re-read.
-	switch {
-	case returning && queryRes.Found:
-		if err := setReadbackFields(o.context(), tableName, readback, returned, val); err != nil {
-			return err
-		}
-	case !returning && len(readback) > 0:
-		if err := o.rereadReadbackFields(tableName, readback, key, val); err != nil {
-			return err
-		}
+	if err != nil {
+		return err
 	}
 
 	// Update metadata
 	meta.IsDirty = false
 	meta.IsLoaded = true
+	written := update.columns
 	if len(meta.DirtyColumns) == 0 {
-		meta.snapshot = takeSnapshot(o.context(), entitySchema, val)
+		written = nil
 	}
+	noteRow(o.db, entity, entitySchema, written)
 	state.written, state.linked = true, nil
 
 	// Execute after hooks
@@ -560,6 +530,112 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 	}
 
 	return nil
+}
+
+// holdsParent reports whether the struct v holds an entity it belongs to.
+func holdsParent(ctx context.Context, s *schema.Schema, v reflect.Value) bool {
+	for _, rel := range sortedRelations(s) {
+		if rel.Type == schema.BelongsTo && len(heldBy(ctx, v, rel)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// rowUpdate is an UPDATE of the row of one entity.
+type rowUpdate struct {
+	set func(columns map[string]any) (dbCore.QueryResult, func() error)
+	// missing explains a statement that matched nothing: ErrRowGone, ErrRowConflict, or nil when
+	// the row held these values already.
+	missing func() error
+	guarded bool
+	deletes bool // it marks the row as deleted
+
+	result  dbCore.QueryResult
+	columns []string // those of the entity that hold what the row does now
+}
+
+// send sends the UPDATE and reads back the columns the server changed with it. With mustMatch, or a
+// guard, a row that is not there is an error.
+func (u *rowUpdate) send(columns map[string]any, mustMatch bool) error {
+	var readBack func() error
+	u.result, readBack = u.set(columns)
+	if u.result.Error != nil {
+		return fmt.Errorf("failed to update domain: %w", u.result.Error)
+	}
+	if (mustMatch || u.guarded) && u.result.RowsAffected == 0 {
+		if err := u.missing(); err != nil {
+			return err
+		}
+	}
+	if u.deletes && u.result.RowsAffected == 0 {
+		return nil // somebody else did
+	}
+	for column := range columns {
+		u.columns = append(u.columns, column)
+	}
+	return readBack()
+}
+
+// updateOf returns the UPDATE of entity's row, which key addresses, unless it is marked as deleted.
+// guard narrows it further.
+//
+// The columns the server changes on a write — its grgorm:"readback" fields — are read in the UPDATE
+// itself where the dialect's RETURNING can be used on this table, so the entity holds the values this
+// write produced. A separate SELECT afterwards would take a later write's values if another session
+// committed one in between, and a guard on the column would then match over that write (see
+// rereadReadbackFields for where that SELECT is still used). The rows RETURNING yields are the rows
+// the UPDATE matched, so their count reads just as Exec's.
+func (o *ORM[T]) updateOf(entity EntityWithMeta, s *schema.Schema, key, guard []dbCore.Condition) *rowUpdate {
+	tableName, v := tableNameOf(entity), structOf(entity)
+	readback := readbackFields(s)
+	alive := slices.Concat(key, o.aliveOnly(s, ""))
+	update := &rowUpdate{guarded: len(guard) > 0, columns: fieldColumns(readback)}
+
+	update.set = func(columns map[string]any) (dbCore.QueryResult, func() error) {
+		builder := o.db.Query().Update(tableName)
+		for column, value := range columns {
+			builder = builder.Set(column, value)
+		}
+		// Successive Where calls are ANDed, so the caller's own guard narrows the statement rather
+		// than replacing the key predicate.
+		builder = whereAll(whereAll(builder, alive), guard)
+		if len(readback) == 0 {
+			return o.db.Executor().Exec(o.context(), builder), func() error { return nil }
+		}
+		if !o.canReturn(entity) {
+			return o.db.Executor().Exec(o.context(), builder), func() error {
+				if update.deletes {
+					return o.rereadReadbackFields(tableName, readback, key, v)
+				}
+				return o.rereadReadbackFields(tableName, readback, alive, v)
+			}
+		}
+		returned := map[string]any{}
+		result := o.db.Executor().Find(o.context(), builder.Returning(fieldColumns(readback)...), &returned)
+		return result, func() error {
+			if !result.Found {
+				return nil
+			}
+			return setReadbackFields(o.context(), tableName, readback, returned, v)
+		}
+	}
+
+	update.missing = func() error {
+		exists, err := o.rowExists(tableName, s.PrimaryFieldDBNames, alive)
+		switch {
+		case err != nil:
+			return err
+		case !exists:
+			return fmt.Errorf("%w: %s where %s", ErrRowGone, tableName, describeKey(alive))
+		case update.guarded:
+			return fmt.Errorf("%w: %s where %s", ErrRowConflict, tableName, describeKey(alive))
+		}
+		// Without a guard, zero matched rows against a row that exists is the ordinary MySQL "wrote
+		// the values it already held" case (see updateEntity), and must not be reported as a failure.
+		return nil
+	}
+	return update
 }
 
 // requireRowWithoutWrite answers, for an update that had nothing to write, what the

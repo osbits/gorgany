@@ -1,0 +1,332 @@
+package orm
+
+import (
+	"context"
+	"database/sql/driver"
+	"testing"
+	"time"
+
+	dbCore "github.com/osbits/gorgany/v2/db/sql/core"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+// What a cascading Save goes by: which entity holds which row. The live tests run the same against
+// the engines.
+
+// read returns entity as a query of db would.
+func read[T EntityWithMeta](t *testing.T, db dbCore.ISession, entity T) T {
+	t.Helper()
+	metaOf(entity).IsLoaded = true
+	noteRow(db, entity, mustSchema(t, entity), nil)
+	return entity
+}
+
+func TestAnEntityWithAnotherKeyIsAnotherRow(t *testing.T) {
+	mockDS, sent := answering(t, dbCore.DataSourcePolicy{}, nil)
+	db := mockDS.session
+	book := read(t, db, &savedBook{ID: 1, AuthorID: 7, Title: "one"})
+	copied := *book
+	copied.ID, copied.Title = 0, "copy"
+	author := read(t, db, &savedAuthor{ID: 7, Books: []*savedBook{book, &copied}})
+	require.NoError(t, New[*savedAuthor](db).SaveRelations(author))
+	assert.Equal(t, []string{"INSERT INTO saved_books (author_id, title) VALUES (?, ?) RETURNING id"}, *sent)
+	assert.EqualValues(t, 100, copied.ID)
+
+	*sent = nil
+	require.NoError(t, New[*savedAuthor](db).SaveRelations(author))
+	assert.Empty(t, *sent, "the original and its copy share no notes")
+
+	db.executor.countRawFunc = func(_ context.Context, sql string, args ...any) (int64, error) {
+		*sent = append(*sent, sql)
+		return int64(1), nil
+	}
+	genre := read(t, db, &savedGenre{ID: 1, Name: "one"})
+	genre.ID = 2
+	held := read(t, db, &savedBook{ID: 3, AuthorID: 7, Genres: []savedGenre{*genre}})
+	require.NoError(t, New[*savedBook](db).SaveRelations(held))
+	assert.Equal(t, []string{
+		"SELECT COUNT(*) FROM saved_genres WHERE id = ?",
+		"INSERT INTO saved_book_genres (saved_book_id, saved_genre_id) VALUES (?, ?) ON CONFLICT (saved_book_id, saved_genre_id) DO NOTHING",
+		"DELETE FROM saved_book_genres WHERE saved_book_id = ? AND saved_genre_id NOT IN (?)",
+	}, *sent, "genre 2 is linked, not overwritten with what genre 1 holds")
+}
+
+func TestACopyHasNoLinksYet(t *testing.T) {
+	mockDS, sent := answering(t, dbCore.DataSourcePolicy{}, func(dest any) {
+		*dest.(*[]*savedGenre) = []*savedGenre{{ID: 1, Name: "one"}}
+	})
+	books := New[*savedBook](mockDS.session)
+	book := read(t, mockDS.session, &savedBook{ID: 5, AuthorID: 7, Title: "t"})
+	require.NoError(t, books.LoadRelation(book, "Genres"))
+	copied := *book
+	copied.ID = 0
+	*sent = nil
+	require.NoError(t, books.Create(&copied))
+	assert.Equal(t, []string{
+		"INSERT INTO saved_books (author_id, title) VALUES (?, ?) RETURNING id",
+		"INSERT INTO saved_book_genres (saved_book_id, saved_genre_id) VALUES (?, ?) ON CONFLICT (saved_book_id, saved_genre_id) DO NOTHING",
+	}, *sent)
+
+	*sent = nil
+	require.NoError(t, books.SaveRelations(book))
+	require.NoError(t, books.SaveRelations(&copied))
+	assert.Empty(t, *sent, "both have theirs now")
+
+	copied.ID = 6
+	require.NoError(t, books.SaveRelations(&copied))
+	assert.Equal(t, []string{
+		"INSERT INTO saved_book_genres (saved_book_id, saved_genre_id) VALUES (?, ?) ON CONFLICT (saved_book_id, saved_genre_id) DO NOTHING",
+		"DELETE FROM saved_book_genres WHERE saved_book_id = ? AND saved_genre_id NOT IN (?)",
+	}, *sent, "what book 6 has is not known")
+}
+
+func TestAnEntityOfAnotherDatabase(t *testing.T) {
+	from, _ := answering(t, dbCore.DataSourcePolicy{}, nil)
+	for name, there := range map[string]int64{"copied": 0, "from a replica": 1} {
+		t.Run(name, func(t *testing.T) {
+			to, sent := answering(t, dbCore.DataSourcePolicy{}, nil)
+			to.session.executor.countRawFunc = func(context.Context, string, ...any) (int64, error) { return there, nil }
+			author := read(t, from.session, &savedAuthor{ID: 7, Books: []*savedBook{
+				read(t, from.session, &savedBook{ID: 1, AuthorID: 7, Title: "one"})}})
+			want := "INSERT INTO saved_books (id, author_id, title) VALUES (?, ?, ?) RETURNING id"
+			if there > 0 {
+				want = "UPDATE saved_books SET author_id = ?, title = ? WHERE id = ?"
+			}
+			require.NoError(t, New[*savedAuthor](to.session).SaveRelations(author))
+			assert.Equal(t, []string{want}, *sent)
+		})
+	}
+}
+
+// mockTransaction is the IDBTransaction of a session an application wrote for one.
+type mockTransaction struct {
+	*MockExecutor
+	dbCore.IQueryBuilder
+	session *MockSession
+}
+
+func (m *mockTransaction) Query() dbCore.IQueryBuilder { return m.session.Query() }
+
+func (m *mockTransaction) Count(ctx context.Context, q dbCore.IQueryBuilder) (int64, error) {
+	return m.MockExecutor.Count(ctx, q)
+}
+
+type ownSession struct {
+	*MockSession
+	tx *mockTransaction
+}
+
+func (s ownSession) Executor() dbCore.IQueryExecutor { return s.tx }
+
+// TestWhatATransactionWroteIsForgottenWithIt: a transaction was rolled back, and the retry with the
+// same entities skipped what they had been changed to and reported success.
+func TestWhatATransactionWroteIsForgottenWithIt(t *testing.T) {
+	mockDS, sent := answering(t, dbCore.DataSourcePolicy{}, nil)
+	begin := func() ownSession {
+		return ownSession{mockDS.session, &mockTransaction{MockExecutor: mockDS.session.executor, session: mockDS.session}}
+	}
+	book := read(t, mockDS.session, &savedBook{ID: 1, AuthorID: 7, Title: "one"})
+	author := read(t, mockDS.session, &savedAuthor{ID: 7, Books: []*savedBook{book}})
+	book.Title = "changed"
+	update := []string{"UPDATE saved_books SET author_id = ?, title = ? WHERE id = ?"}
+
+	first := begin()
+	require.NoError(t, New[*savedAuthor](first).SaveRelations(author))
+	require.NoError(t, New[*savedAuthor](first).SaveRelations(author))
+	assert.Equal(t, update, *sent, "the transaction knows what it wrote")
+	*sent = nil
+	require.NoError(t, New[*savedAuthor](begin()).SaveRelations(author))
+	assert.Equal(t, update, *sent, "another one does not")
+	*sent = nil
+	require.NoError(t, New[*savedAuthor](mockDS.session).SaveRelations(author))
+	require.NoError(t, New[*savedAuthor](mockDS.session).SaveRelations(author))
+	assert.Equal(t, update, *sent)
+
+	genre := read(t, mockDS.session, &savedGenre{ID: 3})
+	book.Genres = []savedGenre{*genre}
+	book.GetMeta().SetRelationLoaded("Genres", &RelationMeta{links: joinRows{owner: "n1", related: map[string]any{}}})
+	link := "INSERT INTO saved_book_genres (saved_book_id, saved_genre_id) VALUES (?, ?) ON CONFLICT (saved_book_id, saved_genre_id) DO NOTHING"
+	for _, tx := range []ownSession{begin(), begin()} {
+		*sent = nil
+		require.NoError(t, New[*savedBook](tx).SaveRelations(book))
+		assert.Contains(t, *sent, link, "join rows too")
+	}
+}
+
+// TestALinkIsACascadeOnAnExternalSchema: the author is not changed, and neither is the book,
+// but the book gets another author.
+func TestALinkIsACascadeOnAnExternalSchema(t *testing.T) {
+	type shelf struct {
+		BaseEntity
+		ID     int64
+		BookID int64
+		Book   *savedBook
+	}
+	mockDS, sent := answering(t, externalSchema, nil)
+	db := mockDS.session
+	hold := func(author *savedAuthor) *shelf {
+		return read(t, db, &shelf{ID: 1, BookID: 2, Book: read(t, db, &savedBook{ID: 2, AuthorID: 7, Author: author})})
+	}
+	require.NoError(t, New[*shelf](db).SaveRelations(hold(read(t, db, &savedAuthor{ID: 7}))))
+	err := New[*shelf](db).SaveRelations(hold(read(t, db, &savedAuthor{ID: 8})))
+	assert.ErrorIs(t, err, dbCore.ErrExternalSchema)
+	assert.ErrorContains(t, err, `"Book"`)
+	assert.Empty(t, *sent)
+}
+
+func TestAWriteOfSomeColumnsIsNoted(t *testing.T) {
+	mockDS, sent := answering(t, dbCore.DataSourcePolicy{}, nil)
+	db := mockDS.session
+	book := read(t, db, &savedBook{ID: 1, AuthorID: 7, Title: "one"})
+	book.Title = "two"
+	book.GetMeta().DirtyColumns = map[string]bool{"title": true}
+	require.NoError(t, New[*savedBook](db).Save(book))
+	book.GetMeta().DirtyColumns = nil
+	*sent = nil
+	author := read(t, db, &savedAuthor{ID: 7, Books: []*savedBook{book}})
+	require.NoError(t, New[*savedAuthor](db).SaveRelations(author))
+	assert.Empty(t, *sent)
+	book.Title = "one"
+	require.NoError(t, New[*savedAuthor](db).SaveRelations(author))
+	assert.Len(t, *sent, 1, "back to what it was when it was read is a change too")
+}
+
+type versioned struct {
+	BaseEntity
+	ID        int64
+	BookID    int64
+	Book      *savedBook
+	Version   int64 `gorm:"->" grgorm:"readback"`
+	UpdatedAt time.Time
+	DeletedAt gorm.DeletedAt
+}
+
+// TestEveryUpdateReadsBack: a link that is stored by itself, and a soft delete, change the row as any
+// update does. The entity kept the version from before, and its next guarded save conflicted.
+func TestEveryUpdateReadsBack(t *testing.T) {
+	mockDS, sent := answering(t, dbCore.DataSourcePolicy{}, nil)
+	db := mockDS.session
+	version := 10
+	db.executor.queryOneFunc = func(_ context.Context, q dbCore.IQueryBuilder, dest any) dbCore.QueryResult {
+		sql, _, err := q.ToSQL()
+		require.NoError(t, err)
+		*sent = append(*sent, sql)
+		version++
+		*dest.(*map[string]any) = map[string]any{"version": version}
+		return dbCore.QueryResult{Found: true, RowsAffected: 1}
+	}
+	entity := read(t, db, &versioned{ID: 1, BookID: 2, Version: 10, Book: read(t, db, &savedBook{ID: 3})})
+	require.NoError(t, New[*versioned](db).SaveRelations(entity))
+	assert.EqualValues(t, 11, entity.Version)
+	assert.WithinDuration(t, time.Now(), entity.UpdatedAt, time.Minute)
+	require.NoError(t, New[*versioned](db).Delete(entity))
+	assert.EqualValues(t, 12, entity.Version)
+	assert.Equal(t, []string{
+		"UPDATE versioneds SET book_id = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL RETURNING version",
+		"UPDATE versioneds SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL RETURNING version",
+	}, *sent)
+	assert.False(t, needsWrite(db, entity, mustSchema(t, entity)))
+}
+
+// tags has a value when it is nil, and sealed one that is another each time.
+type tags []string
+
+func (l tags) Value() (driver.Value, error) {
+	if l == nil {
+		return "[]", nil
+	}
+	return "[…]", nil
+}
+
+type sealed struct{ plain string }
+
+var seals int
+
+func (s sealed) Value() (driver.Value, error) {
+	seals++
+	return seals, nil
+}
+
+func TestASnapshotSeesEveryChange(t *testing.T) {
+	type row struct {
+		BaseEntity
+		ID      int64
+		Tags    tags `gorm:"type:text"`
+		Sealed  sealed
+		Options map[string]any `gorm:"serializer:json"`
+		Labels  []string       `gorm:"serializer:json"`
+		At      *time.Time
+		Raw     []byte
+		Score   float64
+	}
+	at := time.Now()
+	fresh := func() *row {
+		return &row{ID: 1, Options: map[string]any{"a": 1, "b": []any{"x"}}, Labels: []string{"l"}, At: &at, Sealed: sealed{"s"}}
+	}
+	s := mustSchema(t, &row{})
+	seals = 0 // gorm asks for one, to learn the type
+	taken := takeSnapshot(s, structOf(fresh()))
+	assert.True(t, taken.unchanged(s, structOf(fresh())))
+	elsewhere := at.In(time.FixedZone("x", 3600)).Round(0)
+	same := fresh()
+	same.At = &elsewhere
+	assert.True(t, taken.unchanged(s, structOf(same)), "one instant is one value")
+	assert.Zero(t, seals, "Value is not called to look at an entity")
+
+	later := at.Add(1)
+	for name, change := range map[string]func(*row){
+		"an empty list":     func(r *row) { r.Tags = tags{} },
+		"a hidden field":    func(r *row) { r.Sealed.plain = "t" },
+		"in a map":          func(r *row) { r.Options["b"] = []any{"y"} },
+		"in a slice":        func(r *row) { r.Labels[0] = "m" },
+		"behind a pointer":  func(r *row) { r.At = &later },
+		"no pointer":        func(r *row) { r.At = nil },
+		"empty for NULL":    func(r *row) { r.Raw = []byte{} },
+		"a number":          func(r *row) { r.Score = -1 },
+		"another type in a": func(r *row) { r.Options["a"] = int64(1) },
+	} {
+		changed := fresh()
+		change(changed)
+		assert.False(t, taken.unchanged(s, structOf(changed)), name)
+		assert.True(t, taken.sameKey(s, structOf(changed)), name)
+	}
+	moved := fresh()
+	moved.ID = 2
+	assert.False(t, taken.sameKey(s, structOf(moved)))
+
+	text, ok := digest(tags(nil))
+	assert.True(t, ok)
+	assert.Equal(t, "s[]", text, "a nil slice can have a value")
+}
+
+// TestAParentHeldByValueMoves: the relation was compared by its address, which is another one in a
+// copy of the struct.
+func TestAParentHeldByValueMoves(t *testing.T) {
+	type label struct {
+		BaseEntity
+		ID      int64
+		GenreID int64
+		Genre   savedGenre
+	}
+	mockDS, sent := answering(t, dbCore.DataSourcePolicy{}, func(dest any) {
+		*dest.(*[]*savedGenre) = []*savedGenre{{ID: 1, Name: "one"}}
+	})
+	labels := New[*label](mockDS.session)
+	held := read(t, mockDS.session, &label{ID: 5, GenreID: 1})
+	require.NoError(t, labels.LoadRelation(held, "Genre"))
+	moved := *held
+	moved.GenreID = 2
+	*sent = nil
+	require.NoError(t, labels.Save(&moved))
+	assert.EqualValues(t, 2, moved.GenreID, "the key that was changed is what counts")
+	assert.Equal(t, []string{"UPDATE labels SET genre_id = ? WHERE id = ?"}, *sent)
+}
+
+func TestAGuardIsAskedBeforeParentsAreWritten(t *testing.T) {
+	mockDS, sent := answering(t, dbCore.DataSourcePolicy{}, nil)
+	book := read(t, mockDS.session, &savedBook{ID: 1, Author: &savedAuthor{Name: "new"}})
+	assert.ErrorIs(t, New[*savedBook](mockDS.session).UpdateExisting(book), ErrRowGone)
+	assert.Equal(t, []string{"SELECT id FROM saved_books WHERE id = ? LIMIT 1"}, *sent)
+}

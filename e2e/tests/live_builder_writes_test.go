@@ -119,6 +119,7 @@ func TestALimitedWriteOnPostgresPartitionsAndWorkers(t *testing.T) {
 			}()
 		}
 		wg.Wait()
-		assert.EqualValues(t, 5-len(idsIn(t, g, "new")), took, "every row a worker was told it took is its own")
+		assert.EqualValues(t, 5, took, "a worker waits for the row it wants, and takes the next when it is gone")
+		assert.Empty(t, idsIn(t, g, "new"))
 	}
 }

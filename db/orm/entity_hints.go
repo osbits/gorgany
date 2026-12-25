@@ -11,8 +11,8 @@ import (
 // on an external_schema datasource.
 //
 // Save cascades: saving an entity also saves the related entities it holds that are new or were
-// changed since they were loaded, and brings the join rows of its many-to-many relations up to date. On a datasource gorgany owns that is a
-// convenience. On one whose schema another system owns (external_schema: true) — tables an
+// changed since they were read, and brings the join rows of its many-to-many relations up to date. On
+// a datasource gorgany owns that is a convenience. On one whose schema another system owns (external_schema: true) — tables an
 // EF Core model created, say — the related tables belong to that system too, and it usually
 // has rules about them gorgany cannot see: triggers, audit columns, rows it expects to write
 // itself, a join table it manages. A cascade there writes into tables the caller never

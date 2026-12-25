@@ -4951,8 +4951,9 @@ A model with a `gorm.DeletedAt` field, which includes every one that embeds `gor
 soft-deleted now:
 
 - `Delete` sets the field. It used to remove the row.
-- `Find`, `All`, `Count`, queries, preloads and updates pass over rows where it is set. They used to
-  return them. `RawQuery` and the query builder without the ORM are as before.
+- `Find`, `All`, `Count`, queries and preloads pass over rows where it is set. They used to return
+  them. `RawQuery` and the query builder without the ORM are as before.
+- `Save` and `Update` of an entity whose row was deleted return `orm.ErrRowGone`.
 
 **How to detect whether you are affected.**
 
@@ -4968,7 +4969,8 @@ err := users.Unscoped().Delete(user)
 ```
 
 `Unscoped()` also reads deleted rows. To restore one, clear the field and save it with
-`users.Unscoped().Save(user)`.
+`users.Unscoped().Save(user)`. A plain `Save` does not restore it any more, so look for code that sets
+the field to `gorm.DeletedAt{}`.
 
 ### UPDATE and DELETE do what they say, or fail (behaviour)
 
@@ -4983,6 +4985,8 @@ rg -n -A8 '\.(Update|Delete)\("' --glob '*.go' .
 ```
 
 - A `Limit` now limits. A clean-up job that emptied a table in one go needs a loop until no row is left.
+  On Postgres it locks the rows, for which the database user needs the `UPDATE` privilege, for a
+  `DELETE` too.
 - A join is an error. Filter with `IN` or `EXISTS` and a subquery instead.
 - Conditions that are all empty, such as an `And` of filters none of which was set, are an error.
   Add no condition when every row is meant.
@@ -4996,8 +5000,9 @@ rg -n -A8 '\.(Update|Delete)\("' --glob '*.go' .
 | Relation | v2.8.2 | v2.9.0 |
 |---|---|---|
 | Belongs-to | The key was set on the struct, not in the row | The parent is saved first, and its key is stored |
-| Loaded, and not changed | Inserted again, or written back whole | Not written, and its hooks do not run |
+| Read, and not changed | Inserted again, or written back whole | Not written, and its hooks do not run |
 | New, with the key of a row that is there | Inserted | Linked, and left as it is |
+| Read, and given another key since | Updated under the new key | A new one: inserted, or linked as above |
 | Many-to-many, loaded | All links written again, others deleted | Only what you added or removed |
 | Many-to-many, not loaded | The slice became the whole relation | The same; a `nil` slice changes nothing |
 | No row | An empty entity, stored on the next save | `nil`, or an empty slice |
@@ -5019,8 +5024,18 @@ rg -n 'SaveRelations\(|LoadRelation\(|Preload(With|First)?\w*\(' --glob '*.go' .
 - Rows an earlier version stored twice, or with an empty foreign key, are still there. The release
   does not repair them.
 
-A save writes several rows. Call it inside `session.Transaction(ctx, callback)` where a failure half
-way must leave nothing behind, as before.
+A save writes several rows. Where a failure half way must leave nothing behind, run it in a
+transaction. `orm.Transaction` is new and gives you a session to pass to `orm.New`:
+
+```go
+err := orm.Transaction(ctx, session, func(session dbCore.ISession) error { // dbCore is db/sql/core
+	return orm.New[*domain.Order](session).WithContext(ctx).Save(order)
+})
+```
+
+If it is rolled back you can save the same entities again. With a session of your own around an
+`IDBTransaction`, the first save after the transaction writes related entities whole, as v2.8.2 did,
+since the ORM cannot know how it ended. An entity that was new in it has to be saved with `Create`.
 
 ### Every subscriber of an event runs (behaviour)
 
@@ -5041,6 +5056,7 @@ func (s *Welcome) Handle(ctx context.Context) {
 }
 ```
 
+Each subscriber gets maps of its own, but a pointer in them points to the same value for all.
 A payload you carry in the context still arrives. The context of an asynchronous subscriber no longer
 ends with the request, so `context.WithoutCancel` around it is not needed any more. Set a timeout in
 the subscriber if it may hang.
@@ -5058,13 +5074,18 @@ fields were written among those of the outer DTO. Compare such a response with w
   for that error if you call the method yourself.
 - `GET` on the CSRF endpoint can answer 409 with `Retry-After: 1` right after a login, to a request
   that was sent before it. Ask again, and the browser sends the new cookie.
+- A page that is rendered without a session, for such a request, has a form without a CSRF token.
+  Reloading it is enough. It takes a login whose answer never reached the browser.
 - Attributes set with `SetItem` survive the timed renewal of a session. If you relied on losing them
   after a break, remove them yourself.
 
 ### Requests that are answered differently (behaviour)
 
-- Lists in a query string or a form take an index up to 999, and 10 000 entries in all. Send more as
-  JSON.
+- Lists in a query string or a form take an index up to 999, and 10 000 entries in all, when they are
+  bound to a DTO. Send more as JSON. A form that uses the id of a record as the index, such as
+  `prices[10452][amount]`, needs consecutive numbers and the id in a field. `QueryParam` with the whole
+  name still reads it from a query string.
+- An object where a text is expected, such as `{"name": {"a": 1}}`, is refused.
 - `NaN` and `Inf` for a number are refused.
 - `NewSortParam` still takes any name. Use `NewSortParamWithAccess` for one from a request.
 

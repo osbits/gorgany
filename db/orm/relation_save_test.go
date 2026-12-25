@@ -153,7 +153,7 @@ func TestALoadedManyToManyWritesTheDifference(t *testing.T) {
 func TestALinkDoesNotChangeTheKeyOfARow(t *testing.T) {
 	mockDS, sent := answering(t, dbCore.DataSourcePolicy{}, nil)
 	line := loadedEntity(&savedLine{BookID: 1, No: 1, Book: loadedEntity(&savedBook{ID: 2})})
-	line.Book.GetMeta().snapshot = takeSnapshot(context.Background(), mustSchema(t, line.Book), structOf(line.Book))
+	line.Book.GetMeta().snapshot = takeSnapshot(mustSchema(t, line.Book), structOf(line.Book))
 	err := New[*savedLine](mockDS.session).Save(line)
 	assert.ErrorContains(t, err, `primary key column "book_id"`)
 	assert.Empty(t, *sent)

@@ -181,6 +181,7 @@ func (o *ORM[T]) Find(id interface{}) (T, error) {
 		}
 
 		entity.SetMeta(meta)
+		o.noteRead(entitySchema, entity)
 	}
 
 	return entity, nil
@@ -266,6 +267,7 @@ func (o *ORM[T]) All() ([]T, error) {
 			entityMeta.QueryResult = &queryResult
 		}
 	}
+	o.noteRead(entitySchema, entities...)
 
 	return entities, nil
 }
@@ -312,6 +314,7 @@ func (o *ORM[T]) RawQuery(query string, args ...interface{}) (T, error) {
 		}
 
 		entity.SetMeta(meta)
+		o.noteRead(nil, entity)
 	}
 
 	return entity, nil
@@ -371,6 +374,7 @@ func (o *ORM[T]) RawQueryAll(query string, args ...interface{}) ([]T, error) {
 			meta.TableName = GetTableName(entities[i])
 		}
 	}
+	o.noteRead(nil, entities...)
 
 	return entities, nil
 }
@@ -507,7 +511,7 @@ func (o *ORM[T]) Refresh(entity T) error {
 	meta.IsLoaded = true
 	meta.IsDirty = false
 	meta.DataSource = o.db.DataSource()
-	meta.snapshot = takeSnapshot(o.context(), entitySchema, entityVal)
+	noteRow(o.db, entity, entitySchema, nil)
 
 	return nil
 }
@@ -592,6 +596,7 @@ func (o *ORM[T]) AllByQuery(qb dbCore.IQueryBuilder) ([]T, error) {
 			meta.QueryResult = &queryResult
 		}
 	}
+	o.noteRead(entitySchema, entities...)
 
 	return entities, nil
 }
@@ -646,6 +651,7 @@ func (o *ORM[T]) FirstByQuery(qb dbCore.IQueryBuilder) (T, error) {
 			meta.LastArgs = args
 			meta.QueryResult = &queryResult
 		}
+		o.noteRead(entitySchema, entity)
 	}
 
 	return entity, nil

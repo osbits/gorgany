@@ -15,13 +15,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   name, or an expression marked `Raw`. Anything else was written into the SQL as it stood, so a sort
   field taken from a request could inject SQL. A window with such a field is refused now.
   `WindowDefinition.Validate` tells in advance.
-- A query string or form is refused when it asks for more than 10 000 list entries, all lists
-  together, or for an index above 999.
+- A DTO is not bound from a query string or form that asks for more than 10 000 list entries, all
+  lists together, or for an index above 999. `QueryParam` and the like still return the parameters of
+  such a query string, each under its whole name.
 - `Inf` and `NaN` are no numbers, in a query string, a form or a filter.
 
 ### Added
 
 - `orm.Unscoped()` reads, updates and deletes the rows of a soft-deleting model like any others.
+- `orm.Transaction(ctx, session, fn)` runs `fn` with a session for `orm.New` whose statements are all
+  stored, or none. After a rollback the same entities can be saved again.
 - `core.EventArgs(ctx)` returns the arguments an event was published with, in a subscriber.
   `core.WithEventArgs` is for an event bus of your own, and for tests.
 - `model.NewSortParamWithAccess` checks a sort field from a request against the model and the access
@@ -34,16 +37,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - **Soft delete.** A model with a `gorm.DeletedAt` field, as one that embeds `gorm.Model` has, is
   soft-deleted by the ORM. `Delete` sets the field, and reads, updates and relations leave out the
-  rows where it is set. `Delete` removed the row, and reads returned deleted ones. **Upgrade note:** use
-  `orm.Unscoped()` where a row has to go, or where deleted ones have to be read.
+  rows where it is set. `Delete` removed the row, and reads returned deleted ones. Saving an entity
+  whose row was deleted returns `orm.ErrRowGone`. **Upgrade note:** use `orm.Unscoped()` where a row
+  has to go, where deleted ones have to be read, and to restore one.
 - **Events.** An event goes to every subscriber registered for its name, in the order they were
-  registered. Only the last one got it. **Upgrade note:** a subscriber that another one had replaced
-  runs now.
+  registered. Only the last one got it. Each has argument maps of its own. **Upgrade note:** a
+  subscriber that another one had replaced runs now.
 - An asynchronous subscriber gets a context that does not end with the request. Its queries failed
   once the response was written.
-- `Save` writes a related entity only if it is new or was changed since it was loaded. All of them were
-  written back whole, over what another request had stored in the meantime. **Upgrade note:** the hooks
-  of an unchanged one no longer run.
+- `Save` writes a related entity only if it is new or was changed since it was read. All of them were
+  written back whole, over what another request had stored in the meantime. One that was given another
+  key since is a new one, so a copy with its key set to zero is inserted. **Upgrade note:** the hooks of
+  an unchanged one no longer run.
 - An embedded struct with a json name is a field of that name in a response, wherever its
   `AllowedFields` is declared. With the method on the value instead of the pointer, its fields were
   written among those of the outer DTO. **Upgrade note:** such a response has another shape now.
@@ -54,8 +59,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - An `UPDATE` or `DELETE` built with the query builder keeps every clause on Postgres and MySQL, or is
   refused. `Limit`, `OrderBy`, joins, `From` and CTEs were left out without an error, so
-  `Delete("sessions").Limit(100)` emptied the table. A `Limit` works on every engine now. **Upgrade
-  note:** a join, another table in `From`, `GroupBy`, `Having`, `Union` and, on MySQL, `Offset` are errors.
+  `Delete("sessions").Limit(100)` emptied the table. A `Limit` works on every engine now, and on
+  Postgres it locks the rows it picks, so several workers can share a queue. **Upgrade note:** a join,
+  another table in `From`, `GroupBy`, `Having`, `Union` and, on MySQL, `Offset` are errors.
 - An `UPDATE` or `DELETE` whose conditions all come out empty is an error on Postgres and MySQL. It
   reached every row.
 - The left side of a comparison in the `WHERE` of an `UPDATE` or `DELETE` has to be a column or `Raw`,
@@ -79,6 +85,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Entities that refer to each other are saved once. `Save` never ended.
 - Changing the parent of a row whose foreign key is part of its own key is refused. The `UPDATE`
   addressed another row.
+- A guarded update, or `UpdateExisting`, that is refused has not written what the entity belongs to.
+- A soft delete, and a foreign key stored by itself, read the `grgorm:"readback"` columns back.
 - `Preload` works for a model whose key field is not named like its column, reads each relation of
   all entities in one go, and takes nested paths such as `"Orders.Items"` and conditions for each.
   Conditions of an unknown type and unknown relations are errors.
@@ -105,7 +113,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   anonymous session, whose cookie took the place of the login's. For ten seconds after a login, the
   old cookie gets no session, and the CSRF endpoint answers it with 409 and `Retry-After`.
 - A session keeps its attributes when it is renewed because of its age or after a break. Everything
-  but the user and the CSRF token was lost. A login still starts an empty one.
+  but the user and the CSRF token was lost. What another request changes on it at that moment is kept
+  too. A login still starts an empty one.
 
 **Request binding**
 
@@ -113,6 +122,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   lines lost the rest.
 - `items=x` together with `items[0][name]=y` is a 400 every time. It depended on the order of a map.
 - An object for a `NullField` of a DTO is bound as the DTO, the way it is written in a response.
+- An object for a text field is a validation error. It was stored as `map[a:1]`.
 - A path parameter may have a type of its own, such as `type UserID string`, and a handler that takes
   more of them than its route has is an error instead of a panic.
 
