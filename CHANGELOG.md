@@ -9,6 +9,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.10.1] - 2026-12-26
+
+A security release. A client with IPv6 could get around every rate limit, the one on a login included, and
+errors in the log had the identifiers of sessions, with which one could take them over. No API is removed,
+and neither configuration nor a database migration is needed. Look at who can read your old logs, and read
+the [2.10.1 migration guide](MIGRATION_v2.md#59-upgrading-to-v2101) if your code calls
+`RateLimitMiddleware.ClientIP` or your servers are behind a translator from IPv4 to IPv6.
+
 ### Security
 
 - The rate limiter counts a client with a public IPv6 address by its network of 64 bits. It counted each
