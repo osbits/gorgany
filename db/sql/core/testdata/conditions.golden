@@ -644,8 +644,8 @@ args: [int(1)]
 sql:  "(? < events.created_at)"
 args: [int(5)]
 
-=== subquery/ctes-unions-windows-returning-dropped
-sql:  "EXISTS (SELECT a FROM t)"
+=== subquery/ctes-and-unions-kept-windows-returning-dropped
+sql:  "EXISTS (WITH c AS (SELECT user_id FROM orders) SELECT a FROM t UNION ALL SELECT user_id FROM orders)"
 args: nil
 
 === subquery/distinct-on-needs-distinct-flag
@@ -744,12 +744,12 @@ args: nil
 sql:  "EXISTS (SELECT a FROM t ORDER BY )"
 args: nil
 
+=== subquery/order-by-hardened
+sql:  "EXISTS (SELECT a FROM t ORDER BY a desc, ? ASC, b, c || d ASC, t.e desc nulls last)"
+args: [string("lower(name)")]
+
 === subquery/order-by-limit-offset
 sql:  "EXISTS (SELECT a FROM t ORDER BY a DESC LIMIT 1 OFFSET 0)"
-args: nil
-
-=== subquery/order-by-verbatim
-sql:  "EXISTS (SELECT a FROM t ORDER BY a desc, lower(name) sideways, b, c || d ASC)"
 args: nil
 
 === subquery/select-distinct

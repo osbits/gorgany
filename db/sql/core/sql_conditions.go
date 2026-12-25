@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -727,10 +728,60 @@ func cloneArgs(args []any) []any {
 	return append(make([]any, 0, len(args)), args...)
 }
 
+// subqueryOrderBySQL renders one ORDER BY entry of a subquery nested in a condition.
+//
+// It keeps the promise Builder.OrderBy makes, by the rule the dialects' orderByField applies to
+// the outer query: a Raw field is the caller's SQL, an identifier is an identifier, and anything
+// else is data, so it is bound. Both slots used to be written out verbatim, which made a sort
+// field taken from a request injectable as soon as the sorted query was used in a condition
+// rather than run by itself:
+//
+//	OrderBy("id) OR 1=1 --", "asc")
+//	    →  WHERE id IN (SELECT id … ORDER BY id) OR 1=1 -- asc LIMIT 10)
+//
+// An identifier is left unquoted, like every identifier a condition renders without a
+// RenderContext: there is no dialect here to say how it is quoted.
+func subqueryOrderBySQL(field OrderByField) (string, []any) {
+	sql, args := field.Field, []any(nil)
+	if !field.Raw && !IsSimpleIdentifier(field.Field) {
+		sql, args = "?", []any{field.Field}
+	}
+	if direction := subqueryOrderDirection(field.Direction); direction != "" {
+		sql += " " + direction
+	}
+	return sql, args
+}
+
+// orderDirection matches the directions a subquery's ORDER BY may carry. NULLS FIRST and NULLS
+// LAST are among them because they always rendered here, and a page of ids may depend on them.
+var orderDirection = regexp.MustCompile(`(?i)^(ASC|DESC)?$|^((ASC|DESC) )?NULLS (FIRST|LAST)$`)
+
+// subqueryOrderDirection returns direction as the caller spelled it when it is one, and ASC
+// when it is not, which is what the dialects make of an unknown direction.
+func subqueryOrderDirection(direction string) string {
+	direction = strings.Join(strings.Fields(direction), " ")
+	if orderDirection.MatchString(direction) {
+		return direction
+	}
+	return "ASC"
+}
+
 // buildSubquerySQL builds SQL for a subquery and returns its SQL and arguments
 func buildSubquerySQL(query *Query) (string, []interface{}) {
 	var sqlBuilder strings.Builder
 	var args []interface{}
+
+	// Add the WITH clause. It and the UNION arms at the end were dropped without a word, and a
+	// dropped arm is a weaker filter: NOT IN (banned UNION suspended) excluded the banned only.
+	if len(query.CTEs) > 0 {
+		ctes := make([]string, len(query.CTEs))
+		for i, cte := range query.CTEs {
+			cteSQL, cteArgs := buildSubquerySQL(cte.Query)
+			ctes[i] = fmt.Sprintf("%s AS (%s)", cte.Name, cteSQL)
+			args = append(args, cteArgs...)
+		}
+		sqlBuilder.WriteString("WITH " + strings.Join(ctes, ", ") + " ")
+	}
 
 	// Add SELECT clause
 	if query.Select != nil {
@@ -810,11 +861,9 @@ func buildSubquerySQL(query *Query) (string, []interface{}) {
 		sqlBuilder.WriteString(" ORDER BY ")
 		orderByParts := make([]string, len(query.OrderBy.Fields))
 		for i, field := range query.OrderBy.Fields {
-			if field.Direction != "" {
-				orderByParts[i] = fmt.Sprintf("%s %s", field.Field, field.Direction)
-			} else {
-				orderByParts[i] = field.Field
-			}
+			fieldSQL, fieldArgs := subqueryOrderBySQL(field)
+			orderByParts[i] = fieldSQL
+			args = append(args, fieldArgs...)
 		}
 		sqlBuilder.WriteString(strings.Join(orderByParts, ", "))
 	}
@@ -827,6 +876,18 @@ func buildSubquerySQL(query *Query) (string, []interface{}) {
 	// Add OFFSET clause
 	if query.Offset != nil {
 		sqlBuilder.WriteString(fmt.Sprintf(" OFFSET %d", *query.Offset))
+	}
+
+	// Add UNION clauses, where the dialects put them
+	for _, union := range query.Unions {
+		unionSQL, unionArgs := buildSubquerySQL(union.Query)
+		if union.All {
+			sqlBuilder.WriteString(" UNION ALL ")
+		} else {
+			sqlBuilder.WriteString(" UNION ")
+		}
+		sqlBuilder.WriteString(unionSQL)
+		args = append(args, unionArgs...)
 	}
 
 	return sqlBuilder.String(), args

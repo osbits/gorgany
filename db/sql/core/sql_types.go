@@ -115,6 +115,10 @@ type OrderByClause struct {
 // interpolated, so a request-supplied value cannot inject through the ORDER BY
 // position. Set Raw when the caller is trusted and Field is a deliberate SQL
 // expression (e.g. "first_name || ' ' || last_name") that must be emitted verbatim.
+//
+// That holds for the ORDER BY of a query and of a subquery. The one inside a window or an
+// aggregate (WindowDefinition, AggregateFunction) is written as it stands, so what goes there
+// must never come from a request.
 type OrderByField struct {
 	Field     string
 	Direction string

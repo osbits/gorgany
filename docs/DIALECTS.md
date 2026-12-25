@@ -259,7 +259,8 @@ func (d *SQLiteDialect) orderByField(f dbCore.OrderByField) (string, []any) {
 ```
 
 `Builder.OrderBy` is the untrusted entry point; `Builder.OrderByRaw` is the
-trusted one. Never route request input through `OrderByRaw`.
+trusted one. Never route request input through `OrderByRaw`. The same rule holds for a query
+used inside a condition, such as `InSubquery` and `Exists`.
 
 The SQL Server dialect refuses the third case instead of binding it. SQL Server
 answers a constant `ORDER BY` item with Msg 1008, so binding would only move the

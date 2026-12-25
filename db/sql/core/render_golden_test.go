@@ -144,7 +144,7 @@ func everyClauseSubquery() *dbCore.Query {
 		},
 		OrderBy: &dbCore.OrderByClause{Fields: []dbCore.OrderByField{
 			{Field: "o.user_id", Direction: "desc"},
-			{Field: "COUNT(*)"},
+			{Field: "COUNT(*)", Raw: true},
 		}},
 		Limit:  intPtr(10),
 		Offset: intPtr(20),
@@ -514,12 +514,13 @@ func subqueryEntries() []goldenEntry {
 		sqlEntry("subquery/having-without-condition", exists(with(selectFrom("a"), func(q *dbCore.Query) {
 			q.Having = &dbCore.HavingClause{}
 		}))),
-		sqlEntry("subquery/order-by-verbatim", exists(with(selectFrom("a"), func(q *dbCore.Query) {
+		sqlEntry("subquery/order-by-hardened", exists(with(selectFrom("a"), func(q *dbCore.Query) {
 			q.OrderBy = &dbCore.OrderByClause{Fields: []dbCore.OrderByField{
 				{Field: "a", Direction: "desc"},
 				{Field: "lower(name)", Direction: "sideways"},
 				{Field: "b"},
 				{Field: "c || d", Raw: true, Direction: "ASC"},
+				{Field: "t.e", Direction: " desc  nulls last "},
 			}}
 		}))),
 		sqlEntry("subquery/order-by-empty", exists(with(selectFrom("a"), func(q *dbCore.Query) {
@@ -537,7 +538,7 @@ func subqueryEntries() []goldenEntry {
 			q.Limit = intPtr(1)
 			q.Offset = intPtr(0)
 		}))),
-		sqlEntry("subquery/ctes-unions-windows-returning-dropped", exists(with(selectFrom("a"), func(q *dbCore.Query) {
+		sqlEntry("subquery/ctes-and-unions-kept-windows-returning-dropped", exists(with(selectFrom("a"), func(q *dbCore.Query) {
 			q.CTEs = []*dbCore.CTEClause{{Name: "c", Query: plainSubquery()}}
 			q.Unions = []*dbCore.UnionClause{{Query: plainSubquery(), All: true}}
 			q.Windows = []*dbCore.WindowClause{{Name: "w", Definition: &dbCore.WindowDefinition{PartitionBy: []string{"a"}}}}

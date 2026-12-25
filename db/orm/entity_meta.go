@@ -17,19 +17,24 @@ type RelationMeta struct {
 }
 
 // EntityMeta stores metadata about an domain
+//
+// Every field is tagged out of the request binders and of JSON. The ORM writes TableName into
+// its SQL as it stands and picks INSERT or UPDATE by IsLoaded, so a client that can set either
+// chooses the statement; and LastQuery and LastArgs are not a response's to carry. BaseEntity
+// tags its Meta field as well, and these tags cover an entity that declares the field itself.
 type EntityMeta struct {
-	TableName     string
-	PrimaryKey    string
-	DatabaseName  string
-	IsLoaded      bool
-	IsDirty       bool
-	LoadedColumns map[string]bool
-	LastQuery     string
-	LastArgs      []interface{}
-	QueryBuilder  dbCore.IQueryBuilder
-	QueryResult   *dbCore.QueryResult
-	RelationMeta  map[string]*RelationMeta
-	DataSource    dbCore.IDataSource
+	TableName     string                   `json:"-" scheme:"-"`
+	PrimaryKey    string                   `json:"-" scheme:"-"`
+	DatabaseName  string                   `json:"-" scheme:"-"`
+	IsLoaded      bool                     `json:"-" scheme:"-"`
+	IsDirty       bool                     `json:"-" scheme:"-"`
+	LoadedColumns map[string]bool          `json:"-" scheme:"-"`
+	LastQuery     string                   `json:"-" scheme:"-"`
+	LastArgs      []interface{}            `json:"-" scheme:"-"`
+	QueryBuilder  dbCore.IQueryBuilder     `json:"-" scheme:"-"`
+	QueryResult   *dbCore.QueryResult      `json:"-" scheme:"-"`
+	RelationMeta  map[string]*RelationMeta `json:"-" scheme:"-"`
+	DataSource    dbCore.IDataSource       `json:"-" scheme:"-"`
 
 	// DirtyColumns, when non-empty, restricts an UPDATE's SET list to these columns.
 	//
@@ -43,7 +48,7 @@ type EntityMeta struct {
 	// whatever the in-memory copy happens to hold. For an entity two processes share — a
 	// session row is the one the framework ships — that turns a routine heartbeat into a
 	// silent overwrite of state the other process changed.
-	DirtyColumns map[string]bool
+	DirtyColumns map[string]bool `json:"-" scheme:"-"`
 
 	// UpdateGuard is ANDed into an UPDATE's WHERE on top of the primary key. It is how a
 	// caller says "only if the row still looks the way I read it".
@@ -51,7 +56,7 @@ type EntityMeta struct {
 	// A guarded statement that matches nothing, against a row that is still there, is
 	// ErrRowConflict — a different answer from ErrRowGone, and callers act on them
 	// differently: gone means fail closed, conflict means re-read and reconcile.
-	UpdateGuard []dbCore.Condition
+	UpdateGuard []dbCore.Condition `json:"-" scheme:"-"`
 }
 
 // isDirtyColumn reports whether an UPDATE should carry this column.
@@ -99,8 +104,11 @@ type EntityWithMeta interface {
 }
 
 // BaseEntity provides the Meta field and implementation of EntityWithMeta
+//
+// Meta is never bound from a request and never marshalled; see EntityMeta. Before v2.8.1 only
+// `json:"-"` on the embed kept it out, and the embed is written without one in most models.
 type BaseEntity struct {
-	Meta *EntityMeta `gorm:"-"`
+	Meta *EntityMeta `gorm:"-" json:"-" scheme:"-"`
 }
 
 func (e *BaseEntity) GetMeta() *EntityMeta {
