@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 
@@ -111,11 +112,19 @@ func marshalReadableFields(dto interface{}, readableFields []string) ([]byte, er
 	copyReadableFields(dto, newDto.Interface(), readableFields)
 
 	// The fields of a DTO nested in this one answer to its own AllowedFields.
-	if err := restrictChildren(newDto.Elem(), true, &nesting{}); err != nil {
+	// The copy is written as it is when one of them hides a field that has no zero value.
+	restrictedDto := reflect.New(dtoValue.Type())
+	restrictedDto.Elem().Set(newDto.Elem())
+	err := restrictChildren(restrictedDto.Elem(), true, &nesting{})
+	var noZero *noZeroValueError
+	if errors.As(err, &noZero) && !marshalsItself(dtoValue.Type(), true) {
+		return writeStruct(newDto.Elem(), []string{"*"}, true, &nesting{})
+	}
+	if err != nil {
 		return nil, err
 	}
 
-	return json.Marshal(newDto.Interface())
+	return json.Marshal(restrictedDto.Interface())
 }
 
 // copyReadableFields copies only the readable fields from source to destination

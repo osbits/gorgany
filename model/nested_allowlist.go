@@ -299,11 +299,17 @@ func settable(v reflect.Value) reflect.Value {
 	return reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem()
 }
 
-// restricted returns a copy of v for encoding/json, in which every nested DTO keeps to its list.
+// restricted returns what encoding/json has to write for v, with every nested DTO keeping to its
+// list: a copy of v, or the finished JSON when a hidden field has no zero value to stand for it.
 func restricted(v reflect.Value) (any, error) {
 	copied := reflect.New(v.Type()).Elem()
 	copied.Set(v)
-	if err := restrictNested(copied, false, &nesting{}); err != nil {
+	err := restrictNested(copied, false, &nesting{})
+	var noZero *noZeroValueError
+	if errors.As(err, &noZero) {
+		return writeNested(v, false, &nesting{})
+	}
+	if err != nil {
 		return nil, err
 	}
 	return copied.Interface(), nil

@@ -1765,7 +1765,7 @@ func (rbac *RoleBasedAccessControl) GenerateDBFilters(ctx context.Context, opera
 		// Exempt from ownership is not exempt from the role's own filters. A processor that
 		// returned none, for a manager of no team, used to open every team's rows. One that
 		// means "no restriction" says so with RawSQL: "1 = 1". A role that is exempt and has no
-		// filters configured has full access, whatever other roles the user has besides.
+		// filters configured has full access here, where no other role of the user's made one.
 		hasFullAccessRole := false
 		for _, userRole := range userCache.roles {
 			roleFilters, _ := rbac.customFiltersFor(userRole)

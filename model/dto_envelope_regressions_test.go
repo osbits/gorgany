@@ -1,10 +1,15 @@
 package model
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"reflect"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -98,23 +103,126 @@ func (orderWithStatus) AllowedProtectedFields() []string { return nil }
 // the DTO sits in an any. An enum may refuse to write that, which failed the whole response.
 func TestAHiddenFieldWithoutAZeroValueIsLeftOut(t *testing.T) {
 	order := orderWithStatus{"1", "paid", "private"}
-	for want, body := range map[string]any{
-		`{"items":{"id":"1"}}`:       anyField{&order},
-		`{"items":[{"id":"1"}]}`:     anyField{[]orderWithStatus{order}},
-		`{"items":{"a":{"id":"1"}}}`: anyField{map[string]*orderWithStatus{"a": &order}},
-		`{"Order":{"id":"1"},"N":1}`: struct {
-			Order *orderWithStatus
-			N     int
-		}{&order, 1},
-		`{"Orders":[{"id":"1"}]}`:        struct{ Orders [1]orderWithStatus }{[1]orderWithStatus{order}},
-		`{"items":{"Order":{"id":"1"}}}`: anyField{struct{ Order orderWithStatus }{order}},
+	const written = `{"id":"1","note":""}`
+	for name, test := range map[string]struct {
+		body any
+		want string
+	}{
+		"pointer":           {anyField{&order}, `{"items":` + written + `}`},
+		"slice":             {anyField{[]orderWithStatus{order}}, `{"items":[` + written + `]}`},
+		"map":               {anyField{map[string]*orderWithStatus{"a": &order}}, `{"items":{"a":` + written + `}}`},
+		"map with int keys": {anyField{map[int]orderWithStatus{7: order}}, `{"items":{"7":` + written + `}}`},
+		"pointer field":     {struct{ Order *orderWithStatus }{&order}, `{"Order":` + written + `}`},
+		"array field":       {struct{ Orders [1]orderWithStatus }{[1]orderWithStatus{order}}, `{"Orders":[` + written + `]}`},
+		"nested":            {anyField{struct{ Order orderWithStatus }{order}}, `{"items":{"Order":` + written + `}}`},
+		"the errors":        {nil, `null`},
 	} {
-		assert.JSONEq(t, want, bodyWritten(t, body))
+		raw, err := json.Marshal(&ApiReturnObject{Body: test.body, Errors: []any{order, "text", nil}})
+		require.NoError(t, err, name)
+		assert.JSONEq(t, `{"status":0,"status_code":"","body":`+test.want+`,"errors":[`+written+`,"text",null]}`, string(raw), name)
 	}
-	raw, err := json.Marshal(&ApiReturnObject{Errors: []any{order, "text", nil}})
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), `"errors":[{"id":"1"},"text",null]`)
 	assert.Equal(t, orderWithStatus{"1", "paid", "private"}, order, "the application's value is untouched")
+
+	readsAll := NewAccessControlConfig()
+	readsAll.AddDomainOperation("read", OperationConfig{Allowed: true})
+	readsAll.AddFieldAccess("order", map[string]OperationConfig{"read": {Allowed: true}})
+	user := &DBTestUser{ID: "7", Roles: []string{"user"}}
+	filtered := NewFieldFilteredDto(struct{ Order orderWithStatus }{order}, rbacFor(readsAll, user, nil), context.Background(), user)
+	raw, err := json.Marshal(filtered)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"Order":`+written+`}`, string(raw), "a filtered DTO holding one")
+}
+
+type pointerText struct{ V string }
+
+func (p *pointerText) MarshalText() ([]byte, error) { return []byte("text " + p.V), nil }
+
+type Base struct {
+	Name   string `json:"name"`
+	Shared string
+	Deep   int `json:"deep,omitempty"`
+}
+type Other struct {
+	Shared string
+	Tagged string `json:"Shared2"`
+}
+type lowerBase struct{ Promoted []any }
+type NamedEmbed struct{ X int }
+type everyShape struct {
+	Base
+	*Other
+	*lowerBase
+	NamedEmbed `json:"embed"`
+	Name       string `json:"name"`
+	Any        any
+	Totals     map[int]any
+	IDs        map[uuid.UUID][]any `json:"ids,omitempty"`
+	Cursor     []byte
+	Extra      json.RawMessage
+	ExtraPtr   *json.RawMessage `json:",omitempty"`
+	Tags       []string
+	Empty      []any
+	None       []any           `json:"none,omitempty"`
+	Quoted     int             `json:"quoted,string"`
+	Zero       struct{ A any } `json:"zero,omitzero"`
+	When       time.Time       `json:"when,omitzero"`
+	WhenPtr    *time.Time
+	IP         net.IP
+	Text       pointerText
+	TextPtr    *pointerText
+	Texts      []pointerText
+	TextMap    map[string]pointerText
+	Pair       [2]any
+	HTML       string `json:"<html>"`
+	Odd        string `json:"a b$"`
+	Hidden     any    `json:"-"`
+	Dash       any    `json:"-,"`
+	unexported any
+}
+
+type selfEmbedding struct {
+	X int
+	*selfEmbedding
+}
+
+// TestTheWriterAgreesWithEncodingJSON: what stands around a DTO must not change its shape
+// because of a field that DTO hides.
+func TestTheWriterAgreesWithEncodingJSON(t *testing.T) {
+	when, raw := time.Date(2026, 12, 25, 1, 2, 3, 4, time.UTC), json.RawMessage(`{"q": "<1>"}`)
+	full := everyShape{
+		Base: Base{"base", "base", 1}, Other: &Other{"other", "tagged"}, lowerBase: &lowerBase{[]any{1, nil}},
+		NamedEmbed: NamedEmbed{3}, Name: "outer", Any: &everyShape{Any: 1.5}, Totals: map[int]any{2: "b", 1: nil},
+		IDs: map[uuid.UUID][]any{{1}: {pointerText{"x"}, &pointerText{"y"}}}, Cursor: []byte("abc"), Extra: raw, ExtraPtr: &raw,
+		Tags: []string{"<b>"}, Empty: []any{}, None: []any{}, Quoted: 5, When: when, WhenPtr: &when, IP: net.IPv4(1, 2, 3, 4),
+		Text: pointerText{"a"}, TextPtr: &pointerText{"b"}, Texts: []pointerText{{"c"}}, TextMap: map[string]pointerText{"k": {"d"}},
+		Pair: [2]any{when, map[string]any{"z": 1, "a": []any{}}}, HTML: "h", Odd: "o", Hidden: "SECRET", Dash: "d", unexported: "SECRET",
+	}
+	for i, value := range []any{
+		full, &full, []everyShape{full}, [1]everyShape{full}, map[string]everyShape{"k": full}, []any{full, &full, nil},
+		selfEmbedding{X: 1}, everyShape{}, &everyShape{}, struct {
+			Base
+			Other
+		}{}, struct {
+			Base
+			*Other
+		}{}, (*everyShape)(nil), map[int]any(nil),
+	} {
+		want, err := json.Marshal(value)
+		require.NoError(t, err)
+		got, err := writeNested(reflect.ValueOf(value), false, &nesting{})
+		require.NoError(t, err)
+		assert.JSONEq(t, string(want), string(got), "value %d", i)
+		assert.NotContains(t, string(got), "SECRET")
+	}
+
+	// The shape around a DTO is the same whether or not it hides an enum.
+	around := func(item any) string {
+		return bodyWritten(t, anyField{struct {
+			Page any
+			Item any
+		}{full, item}})
+	}
+	assert.JSONEq(t, around(json.RawMessage(`{"id":"1","note":""}`)), around(orderWithStatus{"1", "paid", "private"}))
 }
 
 type chainNode struct {

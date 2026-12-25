@@ -2,7 +2,6 @@ package model
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -51,7 +50,7 @@ func (thiz *ApiReturnObject) MarshalJSON() ([]byte, error) {
 		if item == nil {
 			continue
 		}
-		if tmpStruct.Errors[i], e = thiz.buildBodyOther(reflect.ValueOf(item), &nesting{}); e != nil {
+		if tmpStruct.Errors[i], e = restricted(reflect.ValueOf(item)); e != nil {
 			return nil, e
 		}
 	}
@@ -108,39 +107,13 @@ func (thiz *ApiReturnObject) callBuilderFunc(reflectedValue reflect.Value, path 
 	} else if reflectedValue.Kind() == reflect.Map {
 		body, e = thiz.buildBodyMap(reflectedValue, path)
 	} else {
-		body, e = thiz.buildBodyOther(reflectedValue, path)
+		// encoding/json writes the rest: a scalar, and also an interface, an array, or a
+		// pointer in a field. It knows nothing of AllowedFields, so the DTOs in there are
+		// held to their lists first.
+		body, e = restricted(reflectedValue)
 	}
 
 	return body, e
-}
-
-// buildBodyOther prepares a value that encoding/json writes: a scalar, and also an interface, an
-// array, or a pointer in a field. It knows nothing of AllowedFields, so the DTOs in there are
-// held to their lists first.
-//
-// A field hidden that way is written as its zero value. When it has none that can be written,
-// the DTO is built here instead, which leaves a hidden field out.
-func (thiz *ApiReturnObject) buildBodyOther(value reflect.Value, path *nesting) (any, error) {
-	body, cause := restricted(value)
-	var noZero *noZeroValueError
-	if !errors.As(cause, &noZero) {
-		return body, cause
-	}
-
-	for value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer {
-		value = value.Elem()
-	}
-	switch value.Kind() {
-	case reflect.Struct, reflect.Slice:
-		return thiz.callBuilderFunc(value, path)
-	case reflect.Array:
-		return thiz.buildBodySlice(value, path)
-	case reflect.Map:
-		if value.Type().Key().Kind() == reflect.String {
-			return thiz.callBuilderFunc(value, path)
-		}
-	}
-	return nil, cause
 }
 
 func (thiz *ApiReturnObject) buildBodySlice(reflectSlice reflect.Value, path *nesting) ([]any, error) {
