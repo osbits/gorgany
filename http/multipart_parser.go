@@ -5,19 +5,15 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
-	"reflect"
-	"sync"
 
 	"github.com/gorilla/schema"
+	"github.com/spf13/viper"
+
 	"github.com/osbits/gorgany/v2/app/core"
-	"github.com/osbits/gorgany/v2/db"
 	"github.com/osbits/gorgany/v2/decoder"
 	mpart "github.com/osbits/gorgany/v2/decoder/multipart"
 	error2 "github.com/osbits/gorgany/v2/err"
 	"github.com/osbits/gorgany/v2/model"
-	"github.com/osbits/gorgany/v2/service/cache"
-	"github.com/osbits/gorgany/v2/util"
-	"github.com/spf13/viper"
 )
 
 // Upload limit defaults. These were compile-time constants, so an app that needed
@@ -87,14 +83,6 @@ func countUploadedParts(files map[string][]*multipart.FileHeader) int {
 	return total
 }
 
-// multipartTypeCache stores reflection information for types to avoid repeated lookups
-var multipartTypeCache = struct {
-	sync.RWMutex
-	m map[reflect.Type]*typeInfo
-}{
-	m: make(map[reflect.Type]*typeInfo),
-}
-
 // MultipartParser handles parsing of multipart form data into Go structures
 type MultipartParser struct {
 	message core.HttpMessage
@@ -144,10 +132,10 @@ func (p *MultipartParser) Parse(arg interface{}) error {
 
 	queryParams, err := decoder.ParseUrlValues(multipartForm.Value)
 	if err != nil {
-		return fmt.Errorf("failed to parse form values: %w", err)
+		return error2.NewInputBodyParseError("", string(core.MultipartFormData), err)
 	}
 
-	err = p.initStruct(arg, queryParams)
+	err = formBinder.initStruct(arg, queryParams)
 	if err != nil {
 		validationErrors := make(error2.ValidationErrors, 0)
 		if errors.As(err, &schema.MultiError{}) {
@@ -277,319 +265,4 @@ func (p *MultipartParser) validateFileSizes(files map[string][]*multipart.FileHe
 		}
 	}
 	return nil
-}
-
-func (p *MultipartParser) initStruct(dest interface{}, inputMap map[string]any) error {
-	if dest == nil {
-		return fmt.Errorf("destination cannot be nil")
-	}
-
-	rvDest := reflect.ValueOf(dest)
-	if rvDest.Kind() != reflect.Ptr {
-		return fmt.Errorf("destination must be a pointer")
-	}
-
-	for key, value := range inputMap {
-		if err := p.processValue(dest, value, key); err != nil {
-			return fieldParseError(key, err)
-		}
-	}
-	return nil
-}
-
-func (p *MultipartParser) processValue(dest any, value interface{}, key string) error {
-	if dest == nil {
-		return fmt.Errorf("destination cannot be nil")
-	}
-
-	rvDest := reflect.ValueOf(dest)
-	if rvDest.Kind() != reflect.Ptr || !rvDest.IsValid() {
-		return fmt.Errorf("destination must be a valid pointer")
-	}
-	rvDest = rvDest.Elem()
-
-	field := rvDest
-	if key != "" {
-		found, err := p.callBindMethodIfExists(dest, key, value)
-		if err != nil {
-			return err
-		}
-		if found {
-			return nil
-		}
-
-		if util.IndirectValue(rvDest).Kind() == reflect.Struct {
-			info := getTypeInfo(rvDest.Type(), model.SchemeTagName)
-			var ok bool
-			if field, ok = info.field(rvDest, key); !ok {
-				return nil
-			}
-		}
-	}
-
-	return p.setFieldValue(field, key, value)
-}
-
-func (p *MultipartParser) setFieldValue(field reflect.Value, key string, value interface{}) error {
-	if !field.IsValid() {
-		return fmt.Errorf("invalid field")
-	}
-
-	if !field.CanSet() {
-		return fmt.Errorf("field %s cannot be set", key)
-	}
-
-	switch field.Kind() {
-	case reflect.Ptr:
-		return p.setPointer(field, key, value)
-	case reflect.Slice:
-		return p.setSlice(field, key, value)
-	case reflect.Struct:
-		return p.setStruct(field, key, value)
-	case reflect.Map:
-		return p.setMap(field, key, value)
-	case reflect.Interface:
-		return p.setInterface(field, key, value)
-	default:
-		return p.setPrimitive(field, value)
-	}
-}
-
-func (p *MultipartParser) setInterface(field reflect.Value, key string, value interface{}) error {
-	if value == nil {
-		field.Set(reflect.Zero(field.Type()))
-		return nil
-	}
-
-	reflectedValue := reflect.ValueOf(value)
-	if !reflectedValue.Type().AssignableTo(field.Type()) {
-		return newValidationError(key, "Cannot assign value of type %s to type %s", reflectedValue.Type(), field.Type())
-	}
-
-	field.Set(reflectedValue)
-	return nil
-}
-
-func (p *MultipartParser) setPointer(field reflect.Value, key string, value interface{}) error {
-	if value == nil && field.Kind() == reflect.Ptr {
-		return nil
-	}
-	indirectType := field.Type().Elem()
-	field.Set(reflect.New(indirectType).Elem().Addr().Convert(reflect.PointerTo(indirectType)))
-	return p.setFieldValue(field.Elem(), key, value)
-}
-
-func (p *MultipartParser) setSlice(field reflect.Value, key string, value interface{}) error {
-	if !field.IsValid() || !field.CanSet() {
-		return fmt.Errorf("invalid or unsettable slice field")
-	}
-
-	elementType := field.Type().Elem()
-
-	reflectedValue := reflect.ValueOf(value)
-	if reflectedValue.Kind() != reflect.Slice {
-		return &error2.ValidationErrors{
-			error2.ValidationError{Field: key, Err: "Value must be a slice"},
-		}
-	}
-
-	sliceLen := reflectedValue.Len()
-	// Create a new slice with the correct capacity
-	newSlice := reflect.MakeSlice(field.Type(), 0, sliceLen)
-
-	for i := 0; i < sliceLen; i++ {
-		// Create a new element of the correct type
-		rv := reflect.New(elementType).Elem()
-		if err := p.processValue(rv.Addr().Interface(), reflectedValue.Index(i).Interface(), ""); err != nil {
-			return sliceElementError(key, err)
-		}
-		newSlice = reflect.Append(newSlice, rv)
-	}
-
-	field.Set(newSlice)
-	return nil
-}
-
-func (p *MultipartParser) setMap(field reflect.Value, key string, value interface{}) error {
-	m, ok := value.(map[string]any)
-	if !ok {
-		return &error2.ValidationErrors{
-			error2.ValidationError{Field: key, Err: "Value must be map"},
-		}
-	}
-
-	field.Set(reflect.MakeMap(field.Type()))
-	for k, v := range m {
-		mapValueRType := field.Type().Elem()
-		rv := reflect.New(mapValueRType).Elem().Addr().Convert(reflect.PointerTo(mapValueRType)).Elem()
-		err := p.processValue(rv.Addr().Interface(), v, "")
-		if err != nil {
-			return err
-		}
-		field.SetMapIndex(reflect.ValueOf(k), rv)
-	}
-	return nil
-}
-
-func (p *MultipartParser) setStruct(field reflect.Value, key string, value interface{}) error {
-	// Handle time-like structs from string form values
-	if ok, err := setTimeLikeFromValue(field, value); ok {
-		if err != nil {
-			return newValidationError(key, "Cannot parse time value: %v", err)
-		}
-		return nil
-	}
-
-	if bound, err := bindObject(field, key, value); bound {
-		return err
-	}
-
-	found, err := p.initDomain(field, key, value)
-	if err != nil {
-		return err
-	}
-	if found {
-		return nil
-	}
-
-	if nestedValue, ok := value.(map[string]any); ok {
-		err = p.initStruct(field.Addr().Interface(), nestedValue)
-		if err != nil {
-			return err
-		}
-		return nil
-	}
-	return nil
-}
-
-func (p *MultipartParser) setPrimitive(field reflect.Value, value interface{}) error {
-	if value == nil {
-		return nil
-	}
-
-	primitive, err := util.ResolvePrimitive(field.Kind(), fmt.Sprintf("%v", value))
-	if err != nil {
-		return err
-	}
-	field.Set(reflect.ValueOf(primitive).Convert(field.Type()))
-	return nil
-}
-
-func (p *MultipartParser) callBindMethodIfExists(command any, fieldName string, value any) (bool, error) {
-	rvArg := reflect.ValueOf(command)
-	t := rvArg.Type()
-
-	if util.IndirectValue(rvArg).Kind() != reflect.Struct {
-		return false, nil
-	}
-
-	info := getTypeInfo(t, "scheme")
-
-	if _, ok := info.fields[fieldName]; !ok {
-		return false, nil
-	}
-
-	method, ok := info.bindMethods[util.StudlyCase(fieldName)]
-	if !ok {
-		return false, nil
-	}
-
-	// Get the method value from the receiver
-	methodValue := rvArg.MethodByName(method.Name)
-	if !methodValue.IsValid() {
-		return false, nil
-	}
-
-	var processedValue any
-	if _, ok := value.(map[string]any); !ok {
-		var err error
-		// Check if method expects a parameter
-		if methodValue.Type().NumIn() > 0 {
-			processedValue, err = util.ResolvePrimitive(methodValue.Type().In(0).Kind(), fmt.Sprintf("%v", value))
-			if err != nil {
-				return false, &error2.ValidationErrors{
-					error2.ValidationError{Field: fieldName, Err: err.Error()},
-				}
-			}
-		}
-	}
-
-	outputs := methodValue.Call([]reflect.Value{reflect.ValueOf(processedValue)})
-	if len(outputs) > 0 {
-		if outputs[0].IsZero() {
-			return true, nil
-		}
-
-		output, ok := outputs[0].Interface().(error)
-		if !ok {
-			return false, fmt.Errorf("Bind method must return error or nothing")
-		}
-
-		var validationErrors *error2.ValidationErrors
-		if errors.As(output, &validationErrors) {
-			return false, output
-		}
-
-		return false, &error2.ValidationErrors{error2.ValidationError{
-			Field: fieldName,
-			Err:   output.Error(),
-		}}
-	}
-
-	return true, nil
-}
-
-func (p *MultipartParser) initDomain(field reflect.Value, fieldName string, value any) (bool, error) {
-	if field.Kind() != reflect.Struct {
-		return false, nil
-	}
-
-	s := reflect.New(field.Type()).Interface()
-	if !util.IsGenericImplemented(s, (*core.IDomain[any])(nil)) {
-		return false, nil
-	}
-
-	scheme := cache.GetDomainSchemeCache().ParseDomain(s)
-	if scheme == nil {
-		return false, fmt.Errorf("failed to Parse domain scheme")
-	}
-
-	primaryField := scheme.PrioritizedPrimaryField
-	if primaryField == nil {
-		return false, fmt.Errorf("no primary field found in domain scheme")
-	}
-
-	dest := reflect.New(field.Type()).Interface()
-
-	id, err := util.ResolvePrimitive(primaryField.FieldType.Kind(), fmt.Sprintf("%v", value))
-	if err != nil {
-		return false, &error2.ValidationErrors{
-			error2.ValidationError{Field: fieldName, Err: fmt.Sprintf("invalid ID value: %v", err)},
-		}
-	}
-
-	neededGeneralType := core.GeneralDataTypeOf(util.IndirectType(primaryField.FieldType).Kind())
-	if neededGeneralType != core.GeneralDataTypeOf(reflect.TypeOf(id).Kind()) {
-		return false, &error2.ValidationErrors{
-			error2.ValidationError{Field: fieldName, Err: fmt.Sprintf("Input value must be %s", neededGeneralType)},
-		}
-	}
-
-	if err := db.Builder().WhereEqual(primaryField.DBName, value).Get(dest); err != nil {
-		return false, fmt.Errorf("failed to fetch domain: %w", err)
-	}
-
-	domainMeta, ok := dest.(core.IDomainMeta)
-	if !ok {
-		return false, fmt.Errorf("destination does not implement IDomainMeta")
-	}
-
-	if !domainMeta.GetLoaded() {
-		return false, &error2.ValidationErrors{
-			error2.ValidationError{Field: fieldName, Err: fmt.Sprintf("Record with specified primary key (%v) was not found", value)},
-		}
-	}
-
-	field.Set(reflect.ValueOf(dest).Elem())
-	return true, nil
 }

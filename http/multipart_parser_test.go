@@ -199,7 +199,7 @@ func TestMultipartParser_Parse_InterfaceValues(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if err := parser.initStruct(&got, map[string]any{
+	if err := formBinder.initStruct(&got, map[string]any{
 		"data": map[string]any{
 			"rows": []map[string]string{{"a": "1"}},
 			"n":    "181750",

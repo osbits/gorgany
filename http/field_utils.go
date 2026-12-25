@@ -9,6 +9,7 @@ import (
 
 	"github.com/osbits/gorgany/v2/app/core"
 	error2 "github.com/osbits/gorgany/v2/err"
+	"github.com/osbits/gorgany/v2/model"
 )
 
 // sanitizeFieldName removes potentially dangerous characters from field names
@@ -46,15 +47,15 @@ func fieldParseError(field string, err error) error {
 	return newValidationError(sanitizeFieldName(field), "%s", err.Error())
 }
 
-// sliceElementError is the error of a list one of whose elements could not be bound.
+// elementError is the error of a list or map one of whose elements could not be bound.
 //
 // Validation errors are returned as they are, under the name of the list when they have none.
 // Catch goes by the type of the error, so wrapped in another one a client's mistake in a JSON
 // body was answered with a 500.
-func sliceElementError(list string, err error) error {
+func elementError(list string, err error) error {
 	var nested *error2.ValidationErrors
 	if !errors.As(err, &nested) || nested == nil {
-		return fmt.Errorf("failed to process slice element: %w", err)
+		return fmt.Errorf("failed to process an element: %w", err)
 	}
 	for i := range *nested {
 		if (*nested)[i].Field == "" {
@@ -64,10 +65,11 @@ func sliceElementError(list string, err error) error {
 	return nested
 }
 
-// isTimeLikeType reports whether t is time.Time or a struct that directly contains/embeds a time.Time field
+// isTimeLikeType reports whether a single value can stand for t: a time.Time, or a struct
+// around one. The field is not one that a request must not set, unless it is all t has.
 func isTimeLikeType(t reflect.Type) (bool, int, bool) {
 	// returns: ok, fieldIndex, directTime
-	if t == reflect.TypeOf(time.Time{}) {
+	if t == timeType {
 		return true, -1, true
 	}
 	if t.Kind() != reflect.Struct {
@@ -75,9 +77,11 @@ func isTimeLikeType(t reflect.Type) (bool, int, bool) {
 	}
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
-		ft := f.Type
-		if ft == reflect.TypeOf(time.Time{}) {
-			// consider either embedded or named field
+		if f.Type != timeType {
+			continue
+		}
+		hidden := model.ParseStructTag(f, model.JSONTagName).Skip || model.ParseStructTag(f, model.SchemeTagName).Skip
+		if !hidden || t.NumField() == 1 {
 			return true, i, false
 		}
 	}
@@ -115,6 +119,11 @@ func setTimeLikeFromValue(field reflect.Value, value any) (bool, error) {
 
 	ok, idx, direct := isTimeLikeType(field.Type())
 	if !ok {
+		return false, nil
+	}
+
+	// An object is bound member by member. A DTO with a date among its fields is no date.
+	if _, isObject := asObject(value); isObject && !direct {
 		return false, nil
 	}
 
@@ -174,13 +183,7 @@ type objectBinder interface {
 
 // bindObject hands value to a field that is an objectBinder, and reports whether it was one.
 func bindObject(field reflect.Value, key string, value any) (bool, error) {
-	object, ok := value.(map[string]any)
-	if form, isForm := value.(map[string]string); isForm { // filters[0][field]=…
-		object, ok = make(map[string]any, len(form)), true
-		for name, text := range form {
-			object[name] = text
-		}
-	}
+	object, ok := asObject(value)
 	if !ok || !field.CanAddr() || !field.Addr().CanInterface() {
 		return false, nil
 	}
@@ -188,7 +191,11 @@ func bindObject(field reflect.Value, key string, value any) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	if err := binder.BindRequestObject(object); err != nil {
+	plain, err := plainValue(object)
+	if err != nil {
+		return true, newValidationError(key, "%v", err)
+	}
+	if err := binder.BindRequestObject(plain.(map[string]any)); err != nil {
 		return true, newValidationError(key, "%v", err)
 	}
 	return true, nil

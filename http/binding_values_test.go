@@ -1,0 +1,367 @@
+package http
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"math"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	error2 "github.com/osbits/gorgany/v2/err"
+	"github.com/osbits/gorgany/v2/model"
+)
+
+type colour string
+
+type boundItem struct {
+	Name string `json:"name" scheme:"name"`
+	Age  int    `json:"age" scheme:"age"`
+}
+
+type boundEvent struct {
+	Title     string    `json:"title" scheme:"title"`
+	StartsAt  time.Time `json:"startsAt" scheme:"startsAt"`
+	CreatedAt time.Time `json:"-" scheme:"-"`
+}
+
+type boundValues struct {
+	Int     int                    `json:"int" scheme:"int"`
+	Int8    int8                   `json:"int8" scheme:"int8"`
+	Int64   int64                  `json:"int64" scheme:"int64"`
+	Uint8   uint8                  `json:"uint8" scheme:"uint8"`
+	Uint16  uint16                 `json:"uint16" scheme:"uint16"`
+	Uint32  uint32                 `json:"uint32" scheme:"uint32"`
+	Uint64  uint64                 `json:"uint64" scheme:"uint64"`
+	Float   float64                `json:"float" scheme:"float"`
+	Float32 float32                `json:"float32" scheme:"float32"`
+	Text    string                 `json:"text" scheme:"text"`
+	Any     any                    `json:"any" scheme:"any"`
+	Bag     map[string]any         `json:"bag" scheme:"bag"`
+	Counts  map[string]int         `json:"counts" scheme:"counts"`
+	ByAge   map[int]string         `json:"byAge" scheme:"byAge"`
+	Colours map[colour]int         `json:"colours" scheme:"colours"`
+	Tags    []string               `json:"tags" scheme:"tags"`
+	Numbers []int                  `json:"numbers" scheme:"numbers"`
+	Items   []boundItem            `json:"items" scheme:"items"`
+	Refs    []*boundItem           `json:"refs" scheme:"refs"`
+	Pair    [2]int                 `json:"pair" scheme:"pair"`
+	ID      uuid.UUID              `json:"id" scheme:"id"`
+	IDs     []uuid.UUID            `json:"ids" scheme:"ids"`
+	Parent  *uuid.UUID             `json:"parent" scheme:"parent"`
+	Address netip.Addr             `json:"address" scheme:"address"`
+	Event   boundEvent             `json:"event" scheme:"event"`
+	Events  []boundEvent           `json:"events" scheme:"events"`
+	Day     model.DateLocal        `json:"day" scheme:"day"`
+	When    model.FormDateLocal    `json:"when" scheme:"when"`
+	Sort    []model.SortParam      `json:"sort" scheme:"sort"`
+	Secret  time.Time              `json:"-" scheme:"-"`
+	Bound   []string               `json:"bound" scheme:"bound"`
+	Colour  colour                 `json:"colour" scheme:"colour"`
+	Options map[string]interface{} `json:"options" scheme:"options"`
+
+	bound []string
+}
+
+func (b *boundValues) BindBound(values []string) error { b.bound = values; return nil }
+func (b *boundValues) BindColour(value colour) error   { b.Colour = "bound " + value; return nil }
+
+func bindJSON(t *testing.T, body string) (boundValues, error) {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	message, _ := newTestMessage(t, request)
+	var dest boundValues
+	err := (&JsonParser{message: message}).Parse(&dest)
+	return dest, err
+}
+
+func bindQuery(t *testing.T, query string) (boundValues, error) {
+	t.Helper()
+	message, _ := newTestMessage(t, httptest.NewRequest(http.MethodGet, "/?"+query, nil))
+	var dest boundValues
+	err := (&QueryParser{message: message}).Parse(&dest)
+	return dest, err
+}
+
+func bindForm(t *testing.T, query string) (boundValues, error) {
+	t.Helper()
+	values, err := url.ParseQuery(query)
+	require.NoError(t, err)
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	for name, all := range values {
+		for _, value := range all {
+			require.NoError(t, writer.WriteField(name, value))
+		}
+	}
+	require.NoError(t, writer.Close())
+	request := httptest.NewRequest(http.MethodPost, "/", body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	message, _ := newTestMessage(t, request)
+	var dest boundValues
+	err = (&MultipartParser{message: message}).Parse(&dest)
+	return dest, err
+}
+
+const anID = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+
+func TestJSONValuesBindAsWritten(t *testing.T) {
+	id, starts := uuid.MustParse(anID), time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	for body, want := range map[string]boundValues{
+		// A float64 prints a million as 1e+06, which is not an integer.
+		`{"int":1000000}`:                  {Int: 1000000},
+		`{"int64":9007199254740993}`:       {Int64: 9007199254740993},
+		`{"int64":-9223372036854775808}`:   {Int64: math.MinInt64},
+		`{"uint64":18446744073709551615}`:  {Uint64: math.MaxUint64},
+		`{"int":1.0,"int8":1e2}`:           {Int: 1, Int8: 100},
+		`{"int":"7"}`:                      {Int: 7},
+		`{"text":1000000}`:                 {Text: "1000000"},
+		`{"text":12345678901234567890123}`: {Text: "12345678901234567890123"},
+		`{"text":1.50}`:                    {Text: "1.5"},
+		`{"float":2500000.5}`:              {Float: 2500000.5},
+		`{"float32":1.5}`:                  {Float32: 1.5},
+		`{"any":1000000}`:                  {Any: float64(1000000)},
+		`{"any":[1,{"a":2}]}`:              {Any: []any{float64(1), map[string]any{"a": float64(2)}}},
+		`{"bag":{"a":1000000,"b":[1]}}`:    {Bag: map[string]any{"a": float64(1000000), "b": []any{float64(1)}}},
+		`{"counts":{"a":1000000}}`:         {Counts: map[string]int{"a": 1000000}},
+		`{"byAge":{"7":"x"}}`:              {ByAge: map[int]string{7: "x"}},
+		`{"colours":{"red":1}}`:            {Colours: map[colour]int{"red": 1}},
+		`{"numbers":[1000000,2]}`:          {Numbers: []int{1000000, 2}},
+
+		`{"tags":null,"bag":null,"items":null,"id":null,"event":null,"when":null}`: {},
+		`{"tags":["a",null]}`:           {Tags: []string{"a", ""}},
+		`{"items":[{"name":"a"},null]}`: {Items: []boundItem{{Name: "a"}, {}}},
+		`{"refs":[{"name":"a"},null]}`:  {Refs: []*boundItem{{Name: "a"}, nil}},
+
+		`{"id":"` + anID + `"}`:     {ID: id},
+		`{"ids":["` + anID + `"]}`:  {IDs: []uuid.UUID{id}},
+		`{"parent":"` + anID + `"}`: {Parent: &id},
+		`{"address":"10.0.0.1"}`:    {Address: netip.MustParseAddr("10.0.0.1")},
+
+		`{"event":{"title":"a","startsAt":"2026-05-01T10:00:00Z"}}`:    {Event: boundEvent{Title: "a", StartsAt: starts}},
+		`{"events":[{"title":"a","startsAt":"2026-05-01T10:00:00Z"}]}`: {Events: []boundEvent{{Title: "a", StartsAt: starts}}},
+		`{"when":"` + starts.Format("2006-01-02") + `"}`:               {When: model.FormDateLocal{Time: starts.Truncate(24 * time.Hour)}},
+
+		// The empty name addressed the whole DTO, and its first time.Time whatever its tag said.
+		`{"":"2026-05-01T10:00:00Z"}`:                       {},
+		`{"event":{"":"2026-05-01T10:00:00Z","title":"a"}}`: {Event: boundEvent{Title: "a"}},
+
+		`{"bound":["a","b"]}`: {bound: []string{"a", "b"}},
+		`{"bound":null}`:      {},
+		`{"colour":"red"}`:    {Colour: "bound red"},
+	} {
+		t.Run(body, func(t *testing.T) {
+			got, err := bindJSON(t, body)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
+func TestJSONValuesThatDoNotFitNameTheirField(t *testing.T) {
+	for body, field := range map[string]string{
+		`{"int":1.5}`:                   "int",
+		`{"int8":300}`:                  "int8", // was stored as 44
+		`{"uint8":256}`:                 "uint8",
+		`{"uint8":-1}`:                  "uint8",
+		`{"int64":9223372036854775808}`: "int64",
+		`{"float32":1e300}`:             "float32",
+		`{"any":1e999}`:                 "any",
+		`{"tags":"a"}`:                  "tags",
+		`{"numbers":["x"]}`:             "numbers",
+		`{"counts":{"a":"x"}}`:          "counts",
+		`{"byAge":{"x":"y"}}`:           "byAge",
+		`{"items":["x"]}`:               "items",
+		`{"items":[{"age":"x"}]}`:       "age",
+		`{"pair":[1,2]}`:                "pair",
+		`{"id":"nope"}`:                 "id",
+		`{"id":5}`:                      "id",
+		`{"ids":["nope"]}`:              "ids",
+		`{"address":"nope"}`:            "address",
+		`{"event":"nope"}`:              "event",
+		`{"event":{"startsAt":"x"}}`:    "startsAt",
+		`{"bound":"a"}`:                 "bound",
+		`{"colour":["a"]}`:              "",
+	} {
+		if field == "" {
+			continue
+		}
+		t.Run(body, func(t *testing.T) {
+			_, err := bindJSON(t, body)
+			var refused *error2.ValidationErrors
+			require.IsType(t, refused, err, "Catch goes by the type, and answers anything else with a 500")
+			require.Len(t, *err.(*error2.ValidationErrors), 1)
+			assert.Equal(t, field, (*err.(*error2.ValidationErrors))[0].Field)
+		})
+	}
+}
+
+func TestQueryAndFormValuesBind(t *testing.T) {
+	for query, want := range map[string]boundValues{
+		"tags=a":                    {Tags: []string{"a"}},
+		"tags=a&tags=b":             {Tags: []string{"a", "b"}},
+		"numbers=5":                 {Numbers: []int{5}},
+		"uint16=65535&uint32=70000": {Uint16: 65535, Uint32: 70000},
+		"sort[0][field]=Email&sort[0][order]=desc&sort[1][field]=Id": {Sort: []model.SortParam{
+			{Field: "Email", Order: "desc"}, {Field: "Id"}}},
+		"items[0][name]=a&items[0][age]=5": {Items: []boundItem{{Name: "a", Age: 5}}},
+		"refs[0][name]=a":                  {Refs: []*boundItem{{Name: "a"}}},
+		"id=" + anID:                       {ID: uuid.MustParse(anID)},
+		"ids=" + anID:                      {IDs: []uuid.UUID{uuid.MustParse(anID)}},
+		"when=2026-05-01":                  {When: model.FormDateLocal{Time: time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)}},
+		"=2026-05-01":                      {},
+		"bound=a":                          {bound: []string{"a"}},
+		"bound=a&bound=b":                  {bound: []string{"a", "b"}},
+		"colour=red":                       {Colour: "bound red"},
+	} {
+		for name, bind := range map[string]func(*testing.T, string) (boundValues, error){"query": bindQuery, "form": bindForm} {
+			t.Run(name+" "+query, func(t *testing.T) {
+				got, err := bind(t, query)
+				require.NoError(t, err)
+				assert.Equal(t, want, got)
+			})
+		}
+	}
+
+	for query, field := range map[string]string{
+		"uint8=256":         "uint8",
+		"int8=-200":         "int8",
+		"id=nope":           "id",
+		"items[0][age]=x":   "age",
+		"event=nope":        "event",
+		"items=a":           "items",
+		"pair=1":            "pair",
+		"event[0][title]=a": "event",
+	} {
+		for name, bind := range map[string]func(*testing.T, string) (boundValues, error){"query": bindQuery, "form": bindForm} {
+			t.Run(name+" "+query, func(t *testing.T) {
+				_, err := bind(t, query)
+				var refused *error2.ValidationErrors
+				require.IsType(t, refused, err)
+				assert.Equal(t, field, (*err.(*error2.ValidationErrors))[0].Field)
+			})
+		}
+	}
+}
+
+// TestNoValueCrashesABinder sends every kind of value to every kind of field. A request that does
+// not fit is the client's mistake: 422, never a panic and never an error Catch answers with 500.
+func TestNoValueCrashesABinder(t *testing.T) {
+	dto := reflect.TypeOf(boundValues{})
+	check := func(t *testing.T, input string, bind func(*testing.T, string) (boundValues, error)) {
+		t.Helper()
+		var err error
+		require.NotPanics(t, func() { _, err = bind(t, input) }, input)
+		if err != nil {
+			var refused *error2.ValidationErrors
+			require.IsType(t, refused, err, input)
+			for _, entry := range *err.(*error2.ValidationErrors) {
+				assert.NotEmpty(t, entry.Field, input)
+			}
+		}
+	}
+	for i := 0; i < dto.NumField(); i++ {
+		name := dto.Field(i).Tag.Get("scheme")
+		if name == "" || name == "-" {
+			continue
+		}
+		for _, value := range []string{
+			`null`, `true`, `0`, `-1`, `1.5`, `1e400`, `123456789012345678901234567890`, `""`, `"x"`, `"5"`,
+			`"2026-05-01"`, `[]`, `[null]`, `[1,"a",null,{},[]]`, `{}`, `{"":1}`, `{"a":null}`, `{"a":[{"b":1}]}`, `{"1":2}`,
+			`{"title":{"a":1},"startsAt":5}`, `[[[]]]`,
+		} {
+			check(t, `{"`+name+`":`+value+`}`, bindJSON)
+		}
+		for _, query := range []string{"%s=x", "%s=5&%s=x", "%s=-1", "%s=2026-05-01", "%s[0][a]=1", "%s[3][field]=1", "%s[0][title]=1&%s[1][title]=2"} {
+			query = strings.ReplaceAll(query, "%s", name)
+			check(t, query, bindQuery)
+			check(t, query, bindForm)
+		}
+	}
+}
+
+func TestARecordIsNamedByAKeyOfItsType(t *testing.T) {
+	number, id := reflect.TypeOf(uint(0)), reflect.TypeOf(uuid.UUID{})
+	for _, test := range []struct {
+		binder valueBinder
+		key    reflect.Type
+		value  any
+		want   any
+	}{
+		{jsonBinder, number, json.Number("1000000"), uint(1000000)},
+		{jsonBinder, number, "5", nil},
+		{jsonBinder, number, json.Number("-5"), nil},
+		{jsonBinder, number, map[string]any{}, nil},
+		{jsonBinder, id, anID, uuid.MustParse(anID)},
+		{jsonBinder, id, "nope", nil}, // the database refused it: a 500
+		{jsonBinder, id, json.Number("5"), nil},
+		{jsonBinder, id, []any{}, nil},
+		{formBinder, number, "5", uint(5)},
+		{formBinder, number, "x", nil},
+		{formBinder, number, []string{"5", "6"}, nil},
+		{formBinder, id, anID, uuid.MustParse(anID)},
+	} {
+		got, err := test.binder.domainKey(test.key, "owner", test.value)
+		assert.Equal(t, test.want, got, "%v", test.value)
+		if test.want == nil {
+			var refused *error2.ValidationErrors
+			assert.ErrorAs(t, err, &refused, "%v", test.value)
+		}
+	}
+}
+
+func TestPathParametersOfEverySize(t *testing.T) {
+	resolve := func(handler any, value string) ([]reflect.Value, error) {
+		request := httptest.NewRequest(http.MethodGet, "/", nil)
+		route := chi.NewRouteContext()
+		route.URLParams.Add("id", value)
+		request = request.WithContext(context.WithValue(request.Context(), chi.RouteCtxKey, route))
+		message, _ := newTestMessage(t, request)
+		return (&InputResolver{ReflectedHandler: reflect.ValueOf(handler), Message: message}).Resolve()
+	}
+
+	var got any
+	for _, handler := range []any{
+		func(id uint8) { got = id }, func(id uint16) { got = id }, func(id uint32) { got = id }, func(id uint64) { got = id },
+		func(id int8) { got = id }, func(id int16) { got = id }, func(id int32) { got = id }, func(id uint) { got = id },
+	} {
+		args, err := resolve(handler, "7")
+		require.NoError(t, err)
+		require.NotPanics(t, func() { reflect.ValueOf(handler).Call(args) })
+		assert.EqualValues(t, 7, got)
+	}
+
+	_, err := resolve(func(uint16) {}, "70000")
+	var refused *error2.ValidationErrors
+	require.ErrorAs(t, err, &refused)
+}
+
+// TestAFormThatContradictsItselfIsMalformed: the decoder's refusal was answered with a 500.
+func TestAFormThatContradictsItselfIsMalformed(t *testing.T) {
+	_, err := bindForm(t, "items[0][name]=a&items[0][name]=b")
+	var malformed *error2.InputBodyParseError
+	require.ErrorAs(t, err, &malformed)
+}
+
+func TestABodyIsOneJSONObject(t *testing.T) {
+	for _, body := range []string{`{"int":1} x`, `{"int":1}{"int":2}`, `[1]`, `5`, ` `, `{"int":`} {
+		_, err := bindJSON(t, body)
+		var malformed *error2.InputBodyParseError
+		require.ErrorAs(t, err, &malformed, body)
+	}
+	_, err := bindJSON(t, "{\"int\":1}\n ")
+	require.NoError(t, err)
+}

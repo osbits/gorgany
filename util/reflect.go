@@ -1,10 +1,11 @@
 package util
 
 import (
-	err2 "github.com/osbits/gorgany/v2/err"
 	"reflect"
 	"strconv"
 	"strings"
+
+	err2 "github.com/osbits/gorgany/v2/err"
 )
 
 func ConvertReflectedValue(vf reflect.Value) any {
@@ -130,30 +131,41 @@ type PrimitiveResolver interface {
 type IntResolver struct {
 }
 
+// Resolve refuses a number that kind cannot hold. It used to wrap around: 300 was 44 in an int8.
 func (thiz IntResolver) Resolve(kind reflect.Kind, value string) (any, error) {
-	var arg any
-	val, err := strconv.ParseInt(value, 10, 64)
+	val, err := strconv.ParseInt(value, 10, kindBits(kind))
 	if err != nil {
-		return nil, err2.NewInputParamParseError(value, "int64")
+		return nil, err2.NewInputParamParseError(value, kind.String())
 	}
-	reflectedValue := reflect.ValueOf(val)
-	arg = ConvertReflectedValue(reflectedValue)
-	return ResolveIntegerValuer(kind, arg.(int64)).Value(), nil
+	return ResolveIntegerValuer(kind, val).Value(), nil
 }
 
 // Common uinteger resolver
 type UintResolver struct {
 }
 
+// Resolve refuses a number that kind cannot hold, as IntResolver does.
 func (thiz UintResolver) Resolve(kind reflect.Kind, value string) (any, error) {
-	var arg any
-	val, err := strconv.ParseUint(value, 10, 64)
+	val, err := strconv.ParseUint(value, 10, kindBits(kind))
 	if err != nil {
-		return nil, err2.NewInputParamParseError(value, "uint64")
+		return nil, err2.NewInputParamParseError(value, kind.String())
 	}
-	reflectedValue := reflect.ValueOf(val)
-	arg = ConvertReflectedValue(reflectedValue)
-	return ResolveUIntegerValuer(kind, arg.(uint64)).Value(), nil
+	return ResolveUIntegerValuer(kind, val).Value(), nil
+}
+
+// kindBits is the size of a kind of number, as strconv takes it.
+func kindBits(kind reflect.Kind) int {
+	switch kind {
+	case reflect.Int8, reflect.Uint8:
+		return 8
+	case reflect.Int16, reflect.Uint16:
+		return 16
+	case reflect.Int32, reflect.Uint32, reflect.Float32:
+		return 32
+	case reflect.Int, reflect.Uint, reflect.Uintptr:
+		return strconv.IntSize
+	}
+	return 64
 }
 
 // Common float resolver
@@ -162,9 +174,9 @@ type FloatResolver struct {
 
 func (thiz FloatResolver) Resolve(kind reflect.Kind, value string) (any, error) {
 	var arg any
-	val, err := strconv.ParseFloat(value, 64)
+	val, err := strconv.ParseFloat(value, kindBits(kind))
 	if err != nil {
-		return nil, err2.NewInputParamParseError(value, "float64")
+		return nil, err2.NewInputParamParseError(value, kind.String())
 	}
 	reflectedValue := reflect.ValueOf(val)
 	arg = ConvertReflectedValue(reflectedValue)
@@ -276,9 +288,9 @@ func ResolveUIntegerValuer(kind reflect.Kind, value uint64) PrimitiveValuer {
 		return Uint{val: value}
 	case reflect.Uint8:
 		return Uint8{val: value}
-	case reflect.Int16:
+	case reflect.Uint16:
 		return Uint16{val: value}
-	case reflect.Int32:
+	case reflect.Uint32:
 		return Uint32{val: value}
 	default:
 		return Uint64{val: value}
