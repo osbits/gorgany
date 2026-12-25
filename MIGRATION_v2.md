@@ -5205,8 +5205,9 @@ go test ./...
 
 ## 58. Upgrading to v2.10.0
 
-v2.10.0 changes one default and fixes logins that were undone at once. It removes no API and needs no
-database/schema migration; coming from a release before v2.9.1, read §57 as well.
+v2.10.0 changes one default, lets two deploys migrate at the same time, and keeps a login that a late
+answer undid. It removes no API and needs no database/schema migration, but one call that did nothing may
+no longer compile. Coming from a release before v2.9.1, read §57 as well.
 
 ### Build and deployment requirements
 
@@ -5230,7 +5231,8 @@ trace are in the log in any mode.
   test that compares them needs `t.Setenv("MODE", "dev")`.
 - **Your own code:** `app.GetRunMode()` returns `prod` without the variable. Search for it, and for
   `os.Getenv("MODE")`, which still returns an empty string.
-- **Your documents:** `docs/configuration.md` of the application template names `dev` as the default.
+- **Your documents:** `docs/configuration.md` of the application template names `dev` as the
+  default, and so does its `.env.sample`.
 
 ### `db:migrate` and `db:seed` take turns
 
@@ -5244,6 +5246,19 @@ of its own: if your pipeline has none either, give the step one.
 Nothing to do, unless your application puts a response writer or a cookie manager of its own in place of
 `http.ResponseWriterWrapper` or `http.CookieManager`. Give it a `BeforeHeaders(func(http.Header))` that
 runs the function just before the headers are sent, or it works there as it did in v2.9.1.
+
+### Errors while the application starts are in the log
+
+Look at the log of the first start. An error in it that you have not seen before was there, and was
+dropped. `no binding for type core.IUserService`, twice, comes from an application that binds no user
+service, which the built-in authentication needs. Every console command says so too.
+
+### `core.Controllers.AddController` adds the controller
+
+Search for `AddController` on a variable of the type `core.Controllers`; `AddController` of the route
+provider is not meant. The call did nothing, and now adds a controller whose routes your application may
+serve from then on. On something that is not a variable, such as the result of a function, it no longer
+compiles.
 
 ### Upgrade checks
 

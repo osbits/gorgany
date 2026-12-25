@@ -607,7 +607,11 @@ func (thiz *File) Write(p string, reader io.Reader) (int64, error) {
 
 	//thiz.StoredFilePath = path.Join(PublicStorage, thiz.Path, thiz.Name)
 
-	return io.Copy(rawFile, reader)
+	written, err := io.Copy(rawFile, reader)
+	if closeErr := rawFile.Close(); err == nil {
+		err = closeErr
+	}
+	return written, err
 }
 
 func (thiz *File) Scan(value interface{}) error {

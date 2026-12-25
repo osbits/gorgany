@@ -173,7 +173,7 @@ func (p *RouteProvider) Boot(c core.IContainer) {
 		panic(err)
 	}
 
-	_ = c.Invoke(func(wc core.IWebContext, grgRouter core.Router) {
+	err2.HandleErrorWithStacktrace(c.Invoke(func(wc core.IWebContext, grgRouter core.Router) {
 		for _, mw := range p.standardMiddlewares() {
 			m := mw.GetMiddleware()
 			if err := c.Make(m); err != nil {
@@ -215,5 +215,5 @@ func (p *RouteProvider) Boot(c core.IContainer) {
 				chiAdapter.RegisterRoute(rc)
 			}
 		}
-	})
+	}))
 }

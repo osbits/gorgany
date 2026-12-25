@@ -24,6 +24,9 @@ go test -v ./...
 
 # Run a specific test
 go test -run TestName ./package/...
+
+# Lint. CI fails on any report; .golangci.yml says which rules are off, and why
+golangci-lint run ./...
 ```
 
 ## Architecture

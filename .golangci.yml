@@ -36,7 +36,7 @@ linters:
         - -SA1029
   exclusions:
     presets:
-      # Close, os.Remove and the like. Where a failed Close could lose data, the file is synced first.
+      # Close, os.Remove and the like. An upload is synced before it is closed, or its Close is checked.
       - std-error-handling
     rules:
       # The tests need `json:"-,"`, for a field that is named "-", and test what is deprecated.

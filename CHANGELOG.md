@@ -44,6 +44,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - When a request cannot be handled because the application has not bound what every message needs, a
   `core.IEngineRenderer` for example, the log says so. The answer was an empty 500, and nothing told why.
 
+**Files**
+
+- `model.File.Write` closes the file it has written. Each upload stored with it left a file open until the
+  garbage collector came by.
+
 **Start of an application**
 
 - An error in the framework's providers while the application starts is in the log. Those from a binding

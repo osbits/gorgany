@@ -212,7 +212,7 @@ func TestAnUnknownUserContextFieldIsAnError(t *testing.T) {
 		"the diagnostic should name the misconfiguration, not silently use the user id")
 }
 
-// TestAnEmptyScopingAttributeIsRefused. `tenant_id = ”` is not "this caller's tenant".
+// TestAnEmptyScopingAttributeIsRefused. An empty tenant_id is not "this caller's tenant".
 func TestAnEmptyScopingAttributeIsRefused(t *testing.T) {
 	config := NewAccessControlConfig()
 	config.DBRBAC = &DBRBACConfig{

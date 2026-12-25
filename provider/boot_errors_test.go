@@ -13,10 +13,18 @@ import (
 // TestAnErrorAtBootIsLogged: a provider of the application whose binding fails left the framework's
 // without what it needs, and nothing told.
 func TestAnErrorAtBootIsLogged(t *testing.T) {
-	c := service.NewContainer()
-	require.NoError(t, c.SingletonLazy(func() (core.Ii18nManager, error) { return nil, errors.New("no texts") }))
-
-	log := captureProviderLog(t)
-	NewI18nProvider().Boot(c)
-	assert.Contains(t, log.text(), "no texts")
+	t.Run("texts", func(t *testing.T) {
+		c := service.NewContainer()
+		require.NoError(t, c.SingletonLazy(func() (core.Ii18nManager, error) { return nil, errors.New("no texts") }))
+		log := captureProviderLog(t)
+		NewI18nProvider().Boot(c)
+		assert.Contains(t, log.text(), "no texts")
+	})
+	t.Run("routes", func(t *testing.T) {
+		c := service.NewContainer()
+		require.NoError(t, c.SingletonLazy(func() (core.IWebContext, error) { return nil, errors.New("no web context") }))
+		log := captureProviderLog(t)
+		NewRouteProvider().Boot(c)
+		assert.Contains(t, log.text(), "no web context")
+	})
 }
