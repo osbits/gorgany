@@ -190,12 +190,24 @@ func limitRequestBodies(next http.Handler, ceiling int64) http.Handler {
 	})
 }
 
+// GetRunMode returns the mode the environment variable MODE names. Without one it is
+// gorgany.Dev, in which the answer to a request that failed holds the error and a stack trace.
 func GetRunMode() gorgany.RunMode {
 	mode := os.Getenv("MODE")
 	if mode == "" {
 		return gorgany.Dev
 	}
 	return gorgany.RunMode(mode)
+}
+
+// warnOfDevByDefault says so when a server shows its errors only because nobody chose a mode. It
+// is what a production server does whose environment was set up without MODE.
+func warnOfDevByDefault() {
+	if os.Getenv("MODE") == "" {
+		log.Log("").Warnf("MODE is not set, so this server runs in development mode and answers a " +
+			"failed request with the error and a stack trace. Set MODE=prod in production, or " +
+			"MODE=dev where that is wanted")
+	}
 }
 
 type app struct {
@@ -259,9 +271,9 @@ func (s *app) validate() error {
 	}
 
 	if !success {
-		return fmt.Errorf("\u001B[0;31mValidation error\u001B[0m")
+		return fmt.Errorf("Validation error")
 	}
-	s.log("").Infof("\u001B[0;32mSuccessfully validated\u001B[0m\n\n")
+	s.log("").Infof("Successfully validated")
 
 	return nil
 }
@@ -334,6 +346,7 @@ type ServerApp struct {
 
 func (s *ServerApp) Run() {
 	s.app.Run()
+	warnOfDevByDefault()
 
 	port := viper.GetInt("app.server.port")
 	if port == 0 {
@@ -367,7 +380,7 @@ func (s *ServerApp) Run() {
 	// that is taking too long.
 	context.AfterFunc(signals, stopSignals)
 
-	log.Log().Infof("Server is running on port\u001B[0;32m :%d \u001B[0m", port)
+	log.Log().Infof("Server is running on port :%d", port)
 	if err := s.serve(signals, listener, ShutdownTimeout()); err != nil {
 		// errors.Join puts one error per line; a log line is one line.
 		log.Log("").Errorf("Error occurred on server shutting down: %s",

@@ -2,6 +2,7 @@ package validator
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 
 	goValidator "github.com/go-playground/validator/v10"
@@ -13,7 +14,7 @@ import (
 )
 
 func New() core.IValidator {
-	v := goValidator.New()
+	v := &Validator{Validate: goValidator.New(), settings: newSettings()}
 
 	// Report a field by the name the client used for it, not by its Go name.
 	//
@@ -52,13 +53,12 @@ func New() core.IValidator {
 		panic(err)
 	}
 
-	return &Validator{
-		Validate: v,
-	}
+	return v
 }
 
 type Validator struct {
 	*goValidator.Validate
+	settings *settings
 }
 
 var (
@@ -78,6 +78,11 @@ func (v *Validator) ValidateStruct(s any) error {
 func (v *Validator) ValidateStructForLocale(s any, locale string) error {
 	overridden, err := v.overriddenFields(s)
 	if err != nil {
+		return err
+	}
+
+	// Following a value that contains itself overflows the stack, which ends the process.
+	if err := v.refuseCycle(s, overridden); err != nil {
 		return err
 	}
 
@@ -121,6 +126,11 @@ func (v *Validator) ValidateStructForLocale(s any, locale string) error {
 // the outer struct shadows a field promoted from an embedded one. Validating both would
 // report the same field twice, the second time against rules the client has no way to
 // satisfy through the promoted path — the promoted field is unreachable in Go.
+//
+// Two embedded structs next to each other do not shadow one another. When both have a field of
+// one Go name, a request can set each of them if their wire names differ, so the rules of both
+// apply. The second one is excluded when no request reaches it, because the binder gives a value to
+// the first field on a wire name, or when it was not made for the way s is read (see reach).
 //
 // The namespaces are built from **Go** field names, because that is what StructExcept
 // matches against; the tag-name function rewrites what FieldError reports, not what
@@ -167,29 +177,128 @@ func (v *Validator) overriddenFields(s any) ([]string, error) {
 	}
 
 	w := &overrideWalk{
-		takenGoNames: map[string]bool{},
-		seenTypes:    map[reflect.Type]bool{},
-		excluded:     make([]string, 0),
+		seenNames: map[string]bool{},
+		seenTypes: map[reflect.Type]bool{},
+		excluded:  make([]string, 0),
 	}
-	if err := w.walk(rt, ""); err != nil {
+	for i := range w.bound {
+		w.bound[i] = map[string]bool{}
+	}
+	for i := range rt.NumField() {
+		w.embeds = w.embeds || rt.Field(i).Anonymous
+	}
+	if err := w.walk(rt, "", nil, perTag{}); err != nil {
 		return nil, err
+	}
+	if len(w.siblings) == 0 {
+		return w.excluded, nil
+	}
+
+	used := boundBy(s)
+	if used == (perTag{}) {
+		used = w.named
+	}
+	for _, one := range w.siblings {
+		for i := range wireTags {
+			if (used[i] || used == perTag{}) && !one.reached[i] {
+				w.excluded = append(w.excluded, one.namespace)
+				break
+			}
+		}
 	}
 	return w.excluded, nil
 }
 
-// overrideWalk carries the state of one overriddenFields walk.
+// wireTags are the tags the body parsers bind by: json for a JSON body, scheme for a form and a
+// query string.
+var wireTags = [...]string{model.JSONTagName, model.SchemeTagName}
+
+// perTag has an answer for each of wireTags.
+type perTag [len(wireTags)]bool
+
+// boundBy returns which of wireTags a request is read into s by. It is none when s does not say, as
+// one the application fills itself.
+func boundBy(s any) (used perTag) {
+	defer func() { _ = recover() }() // its ContentType may be that of an embedded pointer, which is nil
+
+	type hasContentType interface{ ContentType() core.ContentType }
+	typed, ok := s.(hasContentType)
+	if !ok {
+		pointer := reflect.New(reflect.TypeOf(s))
+		pointer.Elem().Set(reflect.ValueOf(s))
+		if typed, ok = pointer.Interface().(hasContentType); !ok {
+			return used
+		}
+	}
+	switch typed.ContentType() {
+	case core.ApplicationJson:
+		used[0] = true
+	case core.MultipartFormData, core.Query:
+		used[1] = true
+	}
+	return used
+}
+
+// overrideWalk carries the state of one overriddenFields walk. The walk goes the way the body
+// parsers do, the fields of a struct first and then its embedded structs in order.
 type overrideWalk struct {
-	// takenGoNames spans the whole walk, outer struct first, so an embedded field is
-	// excluded when an outer one already claimed its Go name. This is the original
-	// semantics, preserved deliberately.
-	takenGoNames map[string]bool
+	// embeds is false for a struct without an embedded one, in which nothing is excluded.
+	embeds bool
+	// seenNames are the Go names of all fields so far.
+	seenNames map[string]bool
+	// bound are the wire names, for each of wireTags, that a field so far is bound by.
+	bound [len(wireTags)]map[string]bool
+	// named are the wireTags that some field has a name in.
+	named perTag
+	// siblings are the fields whose Go name another embedded struct had first.
+	siblings []sibling
 	// seenTypes breaks the cycle a struct embedding a pointer to its own type creates;
 	// without it the walk recurses until the stack runs out.
 	seenTypes map[reflect.Type]bool
 	excluded  []string
 }
 
-func (w *overrideWalk) walk(rt reflect.Type, namespace string) error {
+type sibling struct {
+	namespace string
+	reached   perTag
+}
+
+// reach returns by which of wireTags a request sets field, and takes its wire names. hidden says by
+// which the struct it is in is not bound.
+//
+// A field with a name in one tag only is not reached by the other. The binder does set it there, by a
+// name made of the Go name, but nobody chose that one, so its rules are not held against a request.
+// Nor are those of an upload, which goes to the first field with its Go name, whatever the tag says.
+func (w *overrideWalk) reach(field reflect.StructField, hidden perTag) (reached perTag) {
+	if field.Type.Implements(reflect.TypeFor[core.IFile]()) {
+		return reached
+	}
+	var tags [len(wireTags)]model.StructTag
+	named := false
+	for i, tagName := range wireTags {
+		tags[i] = model.ParseStructTag(field, tagName)
+		named = named || tags[i].HasName
+		w.named[i] = w.named[i] || tags[i].HasName
+	}
+	for i, tag := range tags {
+		if hidden[i] || tag.Skip {
+			continue
+		}
+		name := util.CamelCase(field.Name)
+		if tag.HasName {
+			name = tag.Name
+		}
+		reached[i] = !w.bound[i][name] && (tag.HasName || !named)
+		w.bound[i][name] = true
+	}
+	return reached
+}
+
+// walk visits the struct type rt. enclosing are the Go names of the fields of the structs it is
+// embedded in, which shadow its own.
+func (w *overrideWalk) walk(
+	rt reflect.Type, namespace string, enclosing map[string]bool, hidden perTag) error {
+
 	if w.seenTypes[rt] {
 		return nil
 	}
@@ -197,10 +306,15 @@ func (w *overrideWalk) walk(rt reflect.Type, namespace string) error {
 	defer delete(w.seenTypes, rt)
 
 	type embedded struct {
-		rt   reflect.Type
-		name string
+		rt     reflect.Type
+		name   string
+		hidden perTag
 	}
 	embeddeds := make([]embedded, 0)
+	names := maps.Clone(enclosing)
+	if names == nil {
+		names = make(map[string]bool)
+	}
 
 	// Wire names claimed within this one struct, for the collision check. Scoped per
 	// level, because a shadowing field legitimately reuses the promoted field's wire
@@ -216,12 +330,19 @@ func (w *overrideWalk) walk(rt reflect.Type, namespace string) error {
 				// Keyed by the field's own name, which Go defines as the embedded
 				// type's name and which is populated for an embedded pointer too —
 				// unlike reflect.Type.Name() on a pointer type.
-				embeddeds = append(embeddeds, embedded{rt: embeddedType, name: field.Name})
+				below := hidden
+				for i, tagName := range wireTags {
+					below[i] = below[i] || model.ParseStructTag(field, tagName).Skip
+				}
+				embeddeds = append(embeddeds, embedded{rt: embeddedType, name: field.Name, hidden: below})
 			}
 			continue
 		}
 
 		if !field.IsExported() {
+			if w.embeds {
+				w.reach(field, hidden) // it has no rules, but the binder lets it take a name
+			}
 			continue
 		}
 
@@ -236,14 +357,22 @@ func (w *overrideWalk) walk(rt reflect.Type, namespace string) error {
 		}
 		wireNames[wire] = field.Name
 
-		if w.takenGoNames[field.Name] {
-			w.excluded = append(w.excluded, join(namespace, field.Name))
+		if !w.embeds {
+			continue
 		}
-		w.takenGoNames[field.Name] = true
+		reached := w.reach(field, hidden)
+		switch {
+		case enclosing[field.Name]:
+			w.excluded = append(w.excluded, join(namespace, field.Name))
+		case w.seenNames[field.Name]:
+			w.siblings = append(w.siblings, sibling{join(namespace, field.Name), reached})
+		}
+		w.seenNames[field.Name] = true
+		names[field.Name] = true
 	}
 
 	for _, e := range embeddeds {
-		if err := w.walk(e.rt, join(namespace, e.name)); err != nil {
+		if err := w.walk(e.rt, join(namespace, e.name), names, e.hidden); err != nil {
 			return err
 		}
 	}

@@ -25,9 +25,7 @@ func HandleError(err any) {
 		return
 	}
 	_, file, line, _ := runtime.Caller(1)
-	//pc, file, line, _ := runtime.Caller(1)
-	//funcName := runtime.FuncForPC(pc).Name()
-	log.Log("").Errorf("\u001B[0;31mError in \u001B[0m%s:%d: %v\n", file, line, err)
+	log.Log("").Errorf("Error in %s:%d: %v", file, line, err)
 }
 
 func HandleErrorWithStacktrace(err any) {

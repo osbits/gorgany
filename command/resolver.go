@@ -1,15 +1,20 @@
 package command
 
 import (
+	"encoding"
+	"errors"
 	"flag"
-	goValidator "github.com/go-playground/validator/v10"
-	"github.com/osbits/gorgany/v2/app/core"
-	"github.com/osbits/gorgany/v2/log"
+	"fmt"
 	"os"
 	"reflect"
-	"regexp"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/osbits/gorgany/v2/app/core"
+	err2 "github.com/osbits/gorgany/v2/err"
+	"github.com/osbits/gorgany/v2/log"
+	"github.com/osbits/gorgany/v2/model"
 )
 
 type FlagConfig struct { //`command:"flag,default=value,name=name"`
@@ -43,31 +48,39 @@ func (thiz Resolver) ResolveCommand(commandName string) core.ICommand {
 		rvCommand = rvCommand.Elem()
 	}
 
-	rtCommand := rvCommand.Type()
 	commandFlags := flag.NewFlagSet(commandName, flagErrorHandling)
 
-	flags := thiz.parseDefinedFlags(rtCommand)
-	flags = thiz.parseInputFlags(flags, commandFlags)
-
-	for fieldName, flagConfig := range flags {
-		rvField := rvCommand.FieldByName(fieldName)
-		rvField.Set(reflect.ValueOf(flagConfig.Value).Elem())
-	}
+	flags := thiz.parseDefinedFlags(rvCommand.Type())
+	thiz.parseInputFlags(rvCommand, flags, commandFlags)
 
 	err := thiz.validator.ValidateStruct(command)
 	if err != nil {
 		commandFlags.PrintDefaults()
 
-		if _, ok := err.(*goValidator.InvalidValidationError); ok {
-			log.Log("").Panicf("Invalid validation error: %v", err)
+		var broken *err2.ValidationErrors
+		if !errors.As(err, &broken) {
+			log.Log("").Panicf("Command %s cannot be validated: %v", commandName, err)
 		}
 
-		for _, err := range err.(goValidator.ValidationErrors) {
-			log.Log("").Panicf("Invalid argument for %s flag, %v", flags[err.Field()].Name, err)
-		}
+		log.Log("").Panicf("Invalid argument: %s", strings.Join(describe(*broken, rvCommand.Type(), flags), "; "))
 	}
 
 	return command
+}
+
+// describe says which flag each error is about. An error has the wire name of its field.
+func describe(broken err2.ValidationErrors, rtCommand reflect.Type, flags Flags) []string {
+	flagNames := make(map[string]string, len(flags))
+	for fieldName, flagConfig := range flags {
+		if field, ok := rtCommand.FieldByName(fieldName); ok {
+			flagNames[model.WireFieldName(field)] = "flag -" + flagConfig.Name + ": "
+		}
+	}
+	messages := make([]string, 0, len(broken))
+	for _, one := range broken {
+		messages = append(messages, flagNames[one.Field]+one.Error())
+	}
+	return messages
 }
 
 func (thiz Resolver) parseDefinedFlags(rtCommand reflect.Type) Flags {
@@ -75,33 +88,27 @@ func (thiz Resolver) parseDefinedFlags(rtCommand reflect.Type) Flags {
 	for i := 0; i < rtCommand.NumField(); i++ {
 		field := rtCommand.Field(i)
 		vals, ok := field.Tag.Lookup("command")
-		if !ok {
+		if !ok || !strings.Contains(vals, "flag") {
 			continue
 		}
 
-		flagRegExp := regexp.MustCompile(".*flag.*")
-		if !flagRegExp.Match([]byte(vals)) {
-			continue
-		}
-
-		nameRegExp := regexp.MustCompile("name=.+")
-		defaultValueRegExp := regexp.MustCompile("default=.+")
-		descriptionRegExp := regexp.MustCompile("description=.+")
 		flagConfig := FlagConfig{Type: field.Type.Name()}
-		for _, val := range strings.Split(vals, ",") {
-			if nameRegExp.Match([]byte(val)) {
-				splitVal := strings.Split(val, "=")
-				flagConfig.Name = splitVal[1]
+		for i, val := range strings.Split(vals, ",") {
+			key, value, _ := strings.Cut(val, "=")
+			if value == "" {
+				continue
 			}
-
-			if defaultValueRegExp.Match([]byte(val)) {
-				splitVal := strings.Split(val, "=")
-				flagConfig.DefaultValue = splitVal[1]
+			if i == 0 { // `flag name=value` has always been read as well
+				key = strings.TrimPrefix(strings.TrimLeft(key, " "), "flag")
+				key = strings.TrimLeft(key, " :;")
 			}
-
-			if descriptionRegExp.Match([]byte(val)) {
-				splitVal := strings.Split(val, "=")
-				flagConfig.Description = splitVal[1]
+			switch strings.TrimSpace(key) {
+			case "name":
+				flagConfig.Name = strings.TrimSpace(value)
+			case "default":
+				flagConfig.DefaultValue = value
+			case "description":
+				flagConfig.Description = value
 			}
 		}
 		if flagConfig.Name == "" {
@@ -114,86 +121,125 @@ func (thiz Resolver) parseDefinedFlags(rtCommand reflect.Type) Flags {
 	return flags
 }
 
-func (thiz Resolver) parseInputFlags(flags Flags, commandFlags *flag.FlagSet) Flags {
-	for fieldName, _ := range flags {
-		flagConfig := flags[fieldName]
-
-		var value any
-		var convertError error
-
-		switch flagConfig.Type {
-		case "string":
-			value = commandFlags.String(flagConfig.Name, flagConfig.DefaultValue, flagConfig.Description)
-			break
-		case "int", "int8", "int16", "int32":
-			defaultValue := 0
-			if flagConfig.DefaultValue != "" {
-				defaultValue, convertError = strconv.Atoi(flagConfig.DefaultValue)
-				if convertError != nil {
-					panic(convertError)
-				}
+// parseInputFlags declares flags on commandFlags, sets the fields of the command they belong to to
+// their defaults, and then to what the command line says.
+func (thiz Resolver) parseInputFlags(rvCommand reflect.Value, flags Flags, commandFlags *flag.FlagSet) {
+	for fieldName, flagConfig := range flags {
+		field := rvCommand.FieldByName(fieldName)
+		if !field.CanSet() {
+			log.Log("").Panicf("%s.%s cannot hold the flag -%s: the field has to be exported and the "+
+				"command registered as a pointer", rvCommand.Type(), fieldName, flagConfig.Name)
+		}
+		field.SetZero()
+		if !(flagValue{field}).supported() {
+			log.Log("").Panicf("%s.%s cannot hold the flag -%s: a %s is not a type a flag can have",
+				rvCommand.Type(), fieldName, flagConfig.Name, field.Type())
+		}
+		if flagConfig.DefaultValue != "" {
+			if err := (flagValue{field}).parse(flagConfig.DefaultValue, 10); err != nil {
+				log.Log("").Panicf("the default %q of the flag -%s does not fit %s.%s: %v",
+					flagConfig.DefaultValue, flagConfig.Name, rvCommand.Type(), fieldName, err)
 			}
-			value = commandFlags.Int(flagConfig.Name, defaultValue, flagConfig.Description)
-			break
-		case "int64":
-			defaultValue := int64(0)
-			if flagConfig.DefaultValue != "" {
-				defaultValue, convertError = strconv.ParseInt(flagConfig.DefaultValue, 10, 64)
-				if convertError != nil {
-					panic(convertError)
-				}
-			}
-			value = commandFlags.Int64(flagConfig.Name, defaultValue, flagConfig.Description)
-			break
-		case "uint", "uint8", "uint16", "uint32":
-			defaultValue := uint64(0)
-			if flagConfig.DefaultValue != "" {
-				defaultValue, convertError = strconv.ParseUint(flagConfig.DefaultValue, 10, 64)
-				if convertError != nil {
-					panic(convertError)
-				}
-			}
-			value = commandFlags.Uint(flagConfig.Name, uint(defaultValue), flagConfig.Description)
-			break
-		case "uint64":
-			defaultValue := uint64(0)
-			if flagConfig.DefaultValue != "" {
-				defaultValue, convertError = strconv.ParseUint(flagConfig.DefaultValue, 10, 64)
-				if convertError != nil {
-					panic(convertError)
-				}
-			}
-			value = commandFlags.Uint64(flagConfig.Name, defaultValue, flagConfig.Description)
-			break
-		case "float32", "float64":
-			defaultValue := float64(0)
-			if flagConfig.DefaultValue != "" {
-				defaultValue, convertError = strconv.ParseFloat(flagConfig.DefaultValue, 64)
-				if convertError != nil {
-					panic(convertError)
-				}
-			}
-			value = commandFlags.Float64(flagConfig.Name, defaultValue, flagConfig.Description)
-			break
-		case "bool":
-			defaultValue := false
-			if flagConfig.DefaultValue != "" {
-				defaultValue, convertError = strconv.ParseBool(flagConfig.DefaultValue)
-				if convertError != nil {
-					panic(convertError)
-				}
-			}
-			value = commandFlags.Bool(flagConfig.Name, defaultValue, flagConfig.Description)
-			break
 		}
 
-		flagConfig.Value = value
+		// The flag package describes its own types better in the usage it prints.
+		switch target := field.Addr().Interface().(type) {
+		case *string:
+			commandFlags.StringVar(target, flagConfig.Name, *target, flagConfig.Description)
+		case *int:
+			commandFlags.IntVar(target, flagConfig.Name, *target, flagConfig.Description)
+		case *int64:
+			commandFlags.Int64Var(target, flagConfig.Name, *target, flagConfig.Description)
+		case *uint:
+			commandFlags.UintVar(target, flagConfig.Name, *target, flagConfig.Description)
+		case *uint64:
+			commandFlags.Uint64Var(target, flagConfig.Name, *target, flagConfig.Description)
+		case *float64:
+			commandFlags.Float64Var(target, flagConfig.Name, *target, flagConfig.Description)
+		case *bool:
+			commandFlags.BoolVar(target, flagConfig.Name, *target, flagConfig.Description)
+		case *time.Duration:
+			commandFlags.DurationVar(target, flagConfig.Name, *target, flagConfig.Description)
+		default:
+			commandFlags.Var(flagValue{field}, flagConfig.Name, flagConfig.Description)
+		}
+		flagConfig.Value = field.Addr().Interface()
 	}
 
-	err := commandFlags.Parse(os.Args[2:])
-	if err != nil {
+	if err := commandFlags.Parse(os.Args[2:]); err != nil {
 		panic(err)
 	}
+}
 
-	return flags
+// flagValue is a field of a command as a flag.Value.
+type flagValue struct{ field reflect.Value }
+
+func (thiz flagValue) supported() bool {
+	if _, ok := thiz.field.Addr().Interface().(encoding.TextUnmarshaler); ok {
+		return true
+	}
+	switch thiz.field.Kind() {
+	case reflect.String, reflect.Bool, reflect.Float32, reflect.Float64,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return true
+	}
+	return false
+}
+
+// String is also called on the zero flagValue, by the flag package.
+func (thiz flagValue) String() string {
+	if !thiz.field.IsValid() || thiz.field.IsZero() {
+		return ""
+	}
+	return fmt.Sprint(thiz.field.Interface())
+}
+
+func (thiz flagValue) IsBoolFlag() bool {
+	return thiz.field.IsValid() && thiz.field.Kind() == reflect.Bool
+}
+
+// Set reads a number as the flag package does, which knows 0x10 and 010.
+func (thiz flagValue) Set(text string) error { return thiz.parse(text, 0) }
+
+func (thiz flagValue) parse(text string, base int) error {
+	target := thiz.field.Addr().Interface()
+	if duration, ok := target.(*time.Duration); ok {
+		value, err := time.ParseDuration(text)
+		*duration = value
+		return err
+	}
+	if unmarshaler, ok := target.(encoding.TextUnmarshaler); ok {
+		return unmarshaler.UnmarshalText([]byte(text))
+	}
+
+	switch thiz.field.Kind() {
+	case reflect.String:
+		thiz.field.SetString(text)
+	case reflect.Bool:
+		value, err := strconv.ParseBool(text)
+		if err != nil {
+			return err
+		}
+		thiz.field.SetBool(value)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		value, err := strconv.ParseInt(text, base, thiz.field.Type().Bits())
+		if err != nil {
+			return err
+		}
+		thiz.field.SetInt(value)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		value, err := strconv.ParseUint(text, base, thiz.field.Type().Bits())
+		if err != nil {
+			return err
+		}
+		thiz.field.SetUint(value)
+	case reflect.Float32, reflect.Float64:
+		value, err := strconv.ParseFloat(text, thiz.field.Type().Bits())
+		if err != nil {
+			return err
+		}
+		thiz.field.SetFloat(value)
+	}
+	return nil
 }
