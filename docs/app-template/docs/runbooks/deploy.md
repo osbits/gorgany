@@ -35,7 +35,8 @@ yours. To release by hand, run the same commands on the host from `/srv/myapp`, 
 3. Back up the database: `docker compose -f compose.prod.yml run --rm backup`.
 4. Migrate with the **new** image while the old version keeps serving:
    `docker compose -f compose.prod.yml run --rm migrate`. A failing migration exits
-   non-zero and the release stops here.
+   non-zero and the release stops here. If the log says `Waiting for our turn`, another
+   run is migrating or seeding this database, and this one goes on when that has finished.
 5. Seed reference data: `docker compose -f compose.prod.yml run --rm seed`. Each seeder
    runs once per name, so this is a no-op when nothing is new.
 6. Roll the app: `docker compose -f compose.prod.yml up -d --wait app`. `--wait` returns

@@ -101,7 +101,7 @@ deploy:
   stage: deploy
   tags: [deploy]                   # the protected, unprivileged runner, never the dind one
   environment: production          # protect it on GitLab Premium; on Free, protected refs are the gate
-  resource_group: production       # one deploy at a time: migrate takes no lock
+  resource_group: production       # one deploy at a time, from the backup to the roll
   rules:
     - if: $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       when: manual

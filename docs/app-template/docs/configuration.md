@@ -13,7 +13,7 @@ fails quietly unless something checks it.
 
 | Variable | Read by | Default | Required in prod | Secret |
 |----------|---------|---------|------------------|--------|
-| `MODE` | framework | `dev` | yes: `prod` (the image sets it) | no |
+| `MODE` | framework | `prod` | no: the image sets `prod` too | no |
 | `SERVER_PORT` | `app.server.port`; `app healthcheck` | – | yes | no |
 | `APP_URL` | `app.server.url`; the same-origin check | – | yes: the boot panics without it | no |
 | `TRUSTED_PROXIES` | `http.security.trustedProxies`; rate limits, `message.Request().IP()` | – | yes, behind a reverse proxy | no |
@@ -25,9 +25,9 @@ fails quietly unless something checks it.
 | `DB_SSL` | `databases.default.ssl` | – | yes: `require` or stricter | no |
 | `TZ` | the Go runtime, for `time.Local` | UTC in the image | recommended | no |
 
-- `MODE` defaults to `dev` when unset, and dev mode puts the error and a stack trace in
-  500 responses from the default error handler. The image sets `MODE=prod`; do not
-  override it in production.
+- `MODE=dev`, which `.env.sample` sets for development, puts the error and a stack trace in
+  500 responses from the default error handler. Unset means `prod`, and the image sets
+  `MODE=prod`; do not override it in production.
 - Set `TZ` in the container's environment: the image's `.env` is empty. In development a
   `TZ` line in `.env` also works, because `app.Run` loads `.env` before anything reads
   local time, unless the app's own `init` or `main` reads it first. `app.server.timezone`

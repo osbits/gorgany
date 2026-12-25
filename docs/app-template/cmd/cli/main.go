@@ -1,8 +1,8 @@
 // Command cli runs one console command and exits.
 //
-//	cli db:migrate up [--datasource=name]
-//	cli db:migrate down [--datasource=name] [--steps=n]
-//	cli db:seed
+//	cli db:migrate up [--datasource=name] [--no-lock]
+//	cli db:migrate down [--datasource=name] [--steps=n] [--no-lock]
+//	cli db:seed [--datasource=name] [--no-lock]
 //	cli version                         the version the build stamped
 //	cli <area>:<verb> [--flag=value]    the app's own commands, in pkg/command
 //
