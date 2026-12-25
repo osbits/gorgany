@@ -254,7 +254,8 @@ verify, lint-api ─► unit, integration, vuln, secret detection
   - `DEPLOY_HOST`, `SSH_KNOWN_HOSTS` and `SSH_PRIVATE_KEY` are protected variables.
   - GitLab cannot mask a value that spans lines or contains spaces. So store the key
     base64-encoded (`base64 -w0`) in a Variable, not a File, and let the job decode it.
-  - `resource_group: production` keeps two deploys from migrating the same database at once.
+  - `resource_group: production` lets one deploy run at a time. From v2.10.0 on, two that migrate
+    the same database at once take turns; before, both could run the same migration.
 - **Run deploy on a runner of its own.** A privileged runner gives every job on it root on the
   runner host, a merge request's jobs included. Register a separate, unprivileged runner,
   mark it protected so it runs only jobs from protected refs, and tag it `deploy`. Keep the
@@ -306,7 +307,8 @@ same commands on the host from `/srv/myapp`, after `export IMAGE=<the tag>`:
    way back from a migration that drops or rewrites data.
 3. **Migrate with the new image while the old version keeps serving**:
    `docker compose -f compose.prod.yml run --rm migrate`. A failing migration exits `1`, and the
-   release stops there.
+   release stops there. If the log says `Waiting for our turn`, see
+   [below](#two-runs-at-the-same-time).
 4. **Seed reference data**: `docker compose -f compose.prod.yml run --rm seed`. Each seeder runs
    once per `Name()`, so the step is a no-op when nothing is new. A failing seeder exits `1`
    with none of its rows saved, and the release stops there.
@@ -382,6 +384,23 @@ The tag's pipeline builds and tests that image, and offers the manual deploy.
   the tag on a tagged commit, otherwise the 8-character SHA.
 - `/healthz` reports it, and so does `cli version`. The template's own `version` command
   replaces the framework's, which prints the framework's version.
+
+### Two runs at the same time
+
+From v2.10.0 on, `db:migrate` and `db:seed` take a lock in the database for each migration or
+seeder. A run that finds it taken logs `Waiting for our turn`, waits as long as the other one takes,
+looks again, and skips what the other one has done. So every deploy of several may migrate.
+
+- The database frees the lock when the process that holds it ends, however it ends. If the machine or
+  its network was lost, the database may notice only when the connection times out. To free the lock
+  sooner, end that connection. The log names the lock. On Postgres it is in `pg_locks` with the
+  `locktype` `advisory`, on MySQL `SELECT IS_USED_LOCK('gorgany.migrate.<database>')` returns the
+  connection, and on SQL Server it is in `sys.dm_tran_locks` with the `resource_type` `APPLICATION`.
+- A database that gives no lock, behind a proxy that refuses the function for example, is migrated
+  without one. The log says so in a warning. So is one of an engine of your own (DIALECTS.md),
+  without a warning. Let one deploy run at a time there.
+- `db:migrate down --steps=<n>` picks its migrations before it waits, and rolls back none that another
+  run has already rolled back. Two of them at once do not go back twice as far.
 
 ## More than one datasource
 

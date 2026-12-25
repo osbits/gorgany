@@ -31,6 +31,17 @@ import (
 // sessionEngines are the engines with a fresh sessions table. MySQL's clock is five hours ahead
 // of the UTC the datasource writes.
 func sessionEngines(t *testing.T, run func(t *testing.T, g *gorm.DB)) {
+	everyEngine(t, func(t *testing.T, _ string, g *gorm.DB) {
+		require.NoError(t, g.Exec(`DROP TABLE IF EXISTS sessions`).Error)
+		t.Cleanup(func() { assert.NoError(t, g.Exec(`DROP TABLE IF EXISTS sessions`).Error) })
+		require.NoError(t, migration.NewSessionsMigration().Up()(g))
+		require.NoError(t, migration.NewSessionsVersionMigration().Up()(g))
+		run(t, g)
+	})
+}
+
+// everyEngine runs a test on each engine, configured as the default datasource.
+func everyEngine(t *testing.T, run func(t *testing.T, engine string, g *gorm.DB)) {
 	eastern := func() map[string]any {
 		cfg := mysqlConfig()
 		cfg["options"] = map[string]any{"time_zone": "'+05:00'"}
@@ -52,16 +63,12 @@ func sessionEngines(t *testing.T, run func(t *testing.T, g *gorm.DB)) {
 	} {
 		t.Run(engine.name, func(t *testing.T) {
 			g := gormOf(t, engine.open(t, engine.config()))
-			require.NoError(t, g.Exec(`DROP TABLE IF EXISTS sessions`).Error)
-			t.Cleanup(func() { assert.NoError(t, g.Exec(`DROP TABLE IF EXISTS sessions`).Error) })
-			require.NoError(t, migration.NewSessionsMigration().Up()(g))
-			require.NoError(t, migration.NewSessionsVersionMigration().Up()(g))
 
 			previous := viper.Get("databases")
 			viper.Set("databases", map[string]any{"default": engine.config()})
 			t.Cleanup(func() { viper.Set("databases", previous) })
 
-			run(t, g)
+			run(t, engine.name, g)
 		})
 	}
 }

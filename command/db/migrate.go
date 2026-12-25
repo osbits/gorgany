@@ -143,8 +143,22 @@ func ownedDefaultRefusal(dbContext core.IDBContext) string {
 
 // ensureMigrationsTable creates the bookkeeping table on the datasource if it is missing.
 func ensureMigrationsTable(gormInstance *gorm.DB, datasource string) error {
-	if err := migrateBookkeepingTable(gormInstance, &db.Migration{}, "migrations"); err != nil {
-		return fmt.Errorf("unable to migrate table `migrations` on datasource %q: %w", datasource, err)
+	return ensureBookkeepingTable(gormInstance, &db.Migration{}, "migrations", datasource)
+}
+
+// ensureBookkeepingTable is migrateBookkeepingTable, in turn if the table is missing: of two runs that
+// both create it, one failed.
+func ensureBookkeepingTable(gormInstance *gorm.DB, model any, table, datasource string) error {
+	create := func(on *gorm.DB) error { return migrateBookkeepingTable(on, model, table) }
+
+	var err error
+	if exists, lookupErr := hasTable(gormInstance, model); lookupErr == nil && !exists {
+		err = inTurn(gormInstance, "table "+table, create)
+	} else {
+		err = create(gormInstance)
+	}
+	if err != nil {
+		return fmt.Errorf("unable to migrate table `%s` on datasource %q: %w", table, datasource, err)
 	}
 	return nil
 }
@@ -222,26 +236,34 @@ func (thiz MigrateCommand) up(ctx context.Context) {
 // the first failure.
 func (thiz MigrateCommand) applyPending(gormInstance *gorm.DB, migrations []core.IMigration) error {
 	for _, migration := range migrations {
-		// A failed read used to count as "not applied", so the migration ran again.
-		var migrationDomain db.Migration
-		err := gormInstance.First(&migrationDomain, "name = ?", migration.Name()).Error
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return fmt.Errorf("cannot read whether migration %s is applied: %w", migration.Name(), err)
+		applied, err := isMigrationApplied(gormInstance, migration)
+		if err != nil {
+			return err
 		}
-		if thiz.isMigrationExists(migrationDomain) {
+		if applied {
 			continue
 		}
 
-		log.Log().Infof("Migration %s is executing\n", migration.Name())
 		if err := applyMigration(gormInstance, migration); err != nil {
 			return err
 		}
-		log.Log().Infof("Migration %s finished\n", migration.Name())
 	}
 	return nil
 }
 
-// applyMigration runs one migration's Up() and records it in the same transaction.
+// isMigrationApplied reports whether the migration is recorded. A failed read used to count as "not
+// applied", so the migration ran again.
+func isMigrationApplied(gormInstance *gorm.DB, migration core.IMigration) (bool, error) {
+	var record db.Migration
+	err := gormInstance.First(&record, "name = ?", migration.Name()).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, fmt.Errorf("cannot read whether migration %s is applied: %w", migration.Name(), err)
+	}
+	return !record.Date.IsZero() && record.Name != "", nil
+}
+
+// applyMigration runs one migration's Up() and records it in the same transaction, unless another
+// db:migrate has done so while this one waited for its turn (see inTurn).
 //
 // The row used to be written after the commit, on the pool rather than the transaction,
 // and neither the commit's error nor the insert's was checked. A migration whose COMMIT
@@ -255,23 +277,30 @@ func (thiz MigrateCommand) applyPending(gormInstance *gorm.DB, migrations []core
 // the row, written after that implicit commit, commits on its own. A failure still fails
 // the run, and the migration is recorded only if everything before the row succeeded.
 func applyMigration(gormInstance *gorm.DB, migration core.IMigration) error {
-	tx := gormInstance.Begin()
-	if tx.Error != nil {
-		return fmt.Errorf("cannot begin a transaction for migration %s: %w", migration.Name(), tx.Error)
+	applied := false
+	err := inTurn(gormInstance, "migration "+migration.Name(), func(tx *gorm.DB) error {
+		var err error
+		if applied, err = isMigrationApplied(tx, migration); err != nil || applied {
+			return err
+		}
+
+		log.Log().Infof("Migration %s is executing\n", migration.Name())
+		if err := migration.Up()(tx); err != nil {
+			return fmt.Errorf("migration %s failed: %w", migration.Name(), err)
+		}
+		if err := tx.Create(&db.Migration{Name: migration.Name(), Date: time.Now()}).Error; err != nil {
+			return fmt.Errorf("migration %s ran but could not be recorded: %w", migration.Name(), err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 
-	if err := migration.Up()(tx); err != nil {
-		tx.Rollback()
-		return fmt.Errorf("migration %s failed: %w", migration.Name(), err)
-	}
-
-	if err := tx.Create(&db.Migration{Name: migration.Name(), Date: time.Now()}).Error; err != nil {
-		tx.Rollback()
-		return fmt.Errorf("migration %s ran but could not be recorded: %w", migration.Name(), err)
-	}
-
-	if err := tx.Commit().Error; err != nil {
-		return fmt.Errorf("cannot commit migration %s: %w", migration.Name(), err)
+	if applied {
+		log.Log().Infof("Migration %s was applied by another run", migration.Name())
+	} else {
+		log.Log().Infof("Migration %s finished\n", migration.Name())
 	}
 	return nil
 }
@@ -350,31 +379,31 @@ func (thiz MigrateCommand) down(ctx context.Context) {
 
 		log.Log().Infof("Rolling back %s", record.Name)
 
-		tx := gormInstance.Begin()
-		if tx.Error != nil {
-			panic(fmt.Errorf("cannot begin transaction on datasource %q: %w", datasource, tx.Error))
-		}
-
-		if err := migration.Down()(tx); err != nil {
-			tx.Rollback()
+		undone := false
+		if err := inTurn(gormInstance, "the rollback of "+record.Name, func(tx *gorm.DB) error {
+			applied, err := isMigrationApplied(tx, migration)
+			if undone = err == nil && !applied; err != nil || undone {
+				return err
+			}
+			if err := migration.Down()(tx); err != nil {
+				return err
+			}
+			// The bookkeeping row is deleted inside the same transaction as the schema
+			// change, so a failure cannot leave the two disagreeing.
+			if err := tx.Where("name = ?", record.Name).Delete(&db.Migration{}).Error; err != nil {
+				return fmt.Errorf("could not clear its bookkeeping row: %w", err)
+			}
+			return nil
+		}); err != nil {
 			log.Log().Errorf("Error while rolling back %s: %v", record.Name, err)
 			log.Log().Warn("Rollback has finished with error")
 			os.Exit(1)
 		}
 
-		// The bookkeeping row is deleted inside the same transaction as the schema
-		// change, so a failure cannot leave the two disagreeing.
-		if err := tx.Where("name = ?", record.Name).Delete(&db.Migration{}).Error; err != nil {
-			tx.Rollback()
-			log.Log().Errorf("Rolled back %s but could not clear its bookkeeping row: %v", record.Name, err)
-			os.Exit(1)
+		if undone {
+			log.Log().Infof("%s was rolled back by another run", record.Name)
+			continue
 		}
-
-		if err := tx.Commit().Error; err != nil {
-			log.Log().Errorf("Cannot commit rollback of %s: %v", record.Name, err)
-			os.Exit(1)
-		}
-
 		log.Log().Infof("Rolled back %s", record.Name)
 	}
 
@@ -395,8 +424,12 @@ func (thiz MigrateCommand) down(ctx context.Context) {
 // a table that was not there. There the name is resolved as the reads after it resolve it (see
 // migrateBookkeepingTable).
 func hasMigrationsTable(gormInstance *gorm.DB) (bool, error) {
+	return hasTable(gormInstance, &db.Migration{})
+}
+
+func hasTable(gormInstance *gorm.DB, model any) (bool, error) {
 	statement := &gorm.Statement{DB: gormInstance}
-	if err := statement.Parse(&db.Migration{}); err != nil {
+	if err := statement.Parse(model); err != nil {
 		return false, err
 	}
 	if isSQLServer(gormInstance) {
@@ -408,8 +441,4 @@ func hasMigrationsTable(gormInstance *gorm.DB) (bool, error) {
 		return false, err
 	}
 	return slices.Contains(tables, statement.Table), nil
-}
-
-func (thiz MigrateCommand) isMigrationExists(migration db.Migration) bool {
-	return !migration.Date.IsZero() && migration.Name != ""
 }

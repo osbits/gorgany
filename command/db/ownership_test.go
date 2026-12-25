@@ -349,8 +349,9 @@ func TestMigrateUpCreatesTheTableWhenAMigrationMatches(t *testing.T) {
 
 	writes := withoutReads(r.log)
 	require.NotEmpty(t, writes)
-	assert.True(t, strings.HasPrefix(writes[0], `pool: CREATE TABLE "migrations"`),
-		"the bookkeeping table comes first, got %q", writes[0])
+	assert.Equal(t, "BEGIN", writes[0], "in turn with any other run that creates it")
+	assert.True(t, strings.HasPrefix(writes[1], `tx: CREATE TABLE "migrations"`),
+		"the bookkeeping table comes first, got %q", writes[1])
 	assert.Equal(t, []string{"BEGIN", "tx: CREATE TABLE widgets (id int)", recordSQL, "COMMIT"},
 		writes[len(writes)-4:])
 }
@@ -573,8 +574,9 @@ func TestSeedCreatesTheTableWhenASeederMatches(t *testing.T) {
 
 	writes := withoutReads(r.log)
 	require.NotEmpty(t, writes)
-	assert.True(t, strings.HasPrefix(writes[0], `pool: CREATE TABLE "seeders"`),
-		"the bookkeeping table comes first, got %q", writes[0])
+	assert.Equal(t, "BEGIN", writes[0], "in turn with any other run that creates it")
+	assert.True(t, strings.HasPrefix(writes[1], `tx: CREATE TABLE "seeders"`),
+		"the bookkeeping table comes first, got %q", writes[1])
 	assert.Equal(t, []string{"BEGIN", rowInsertSQL, tagInsertSQL, seedRecordSQL, "COMMIT"},
 		writes[len(writes)-5:])
 }

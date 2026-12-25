@@ -5232,6 +5232,13 @@ trace are in the log in any mode.
   `os.Getenv("MODE")`, which still returns an empty string.
 - **Your documents:** `docs/configuration.md` of the application template names `dev` as the default.
 
+### `db:migrate` and `db:seed` take turns
+
+Nothing to do. A run waits while another one changes the same database, and says so in the log. If your
+deploys call `db:migrate` through a proxy that does not let functions like `GET_LOCK` pass, a warning
+says that there is no lock; keep them from running at the same time, as before. The waiting has no limit
+of its own: if your pipeline has none either, give the step one.
+
 ### A login is no longer undone by a late answer
 
 Nothing to do, unless your application puts a response writer or a cookie manager of its own in place of

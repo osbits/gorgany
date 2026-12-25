@@ -71,9 +71,8 @@ func (thiz SeedCommand) Execute(ctx context.Context) {
 		return
 	}
 
-	err = migrateBookkeepingTable(gormInstance, &db.Seeder{}, "seeders")
-	if err != nil {
-		panic(fmt.Errorf("unable to migrate table `seeders` on datasource %q: %w", datasource, err))
+	if err := ensureBookkeepingTable(gormInstance, &db.Seeder{}, "seeders", datasource); err != nil {
+		panic(err)
 	}
 
 	log.Log().Infof("Seeding datasource %q", datasource)
@@ -90,26 +89,34 @@ func (thiz SeedCommand) Execute(ctx context.Context) {
 // first failure.
 func (thiz SeedCommand) applyPending(gormInstance *gorm.DB, seeders []core.ISeeder) error {
 	for _, seeder := range seeders {
-		// A failed read used to count as "not seeded", so the seeder ran again.
-		var seederDomain db.Seeder
-		err := gormInstance.First(&seederDomain, "name = ?", seeder.Name()).Error
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return fmt.Errorf("cannot read whether seeder %s has run: %w", seeder.Name(), err)
+		applied, err := isSeederApplied(gormInstance, seeder)
+		if err != nil {
+			return err
 		}
-		if thiz.isSeederExists(seederDomain) {
+		if applied {
 			continue
 		}
 
-		log.Log().Infof("Executing %s seeder", seeder.Name())
 		if err := applySeeder(gormInstance, seeder); err != nil {
 			return err
 		}
-		log.Log().Infof("Seeder %s successfully executed.", seeder.Name())
 	}
 	return nil
 }
 
-// applySeeder saves one seeder's models and records it in the same transaction.
+// isSeederApplied reports whether the seeder is recorded. A failed read used to count as "not seeded",
+// so the seeder ran again.
+func isSeederApplied(gormInstance *gorm.DB, seeder core.ISeeder) (bool, error) {
+	var record db.Seeder
+	err := gormInstance.First(&record, "name = ?", seeder.Name()).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, fmt.Errorf("cannot read whether seeder %s has run: %w", seeder.Name(), err)
+	}
+	return !record.Date.IsZero() && record.Name != "", nil
+}
+
+// applySeeder saves one seeder's models and records it in the same transaction, unless another db:seed
+// has done so while this one waited for its turn (see inTurn).
 //
 // The command used to open a transaction for the whole run and then save every model, and
 // write the row, on the pool instead, checking neither the insert's error nor the commit's.
@@ -122,31 +129,34 @@ func (thiz SeedCommand) applyPending(gormInstance *gorm.DB, seeders []core.ISeed
 // A seeder only saves rows, which PostgreSQL, InnoDB and SQL Server all roll back, so unlike
 // a migration on MySQL a failed seeder leaves nothing behind on any of them.
 func applySeeder(gormInstance *gorm.DB, seeder core.ISeeder) error {
+	log.Log().Infof("Executing %s seeder", seeder.Name())
 	models := seeder.CollectInsertModels()
 
-	tx := gormInstance.Begin()
-	if tx.Error != nil {
-		return fmt.Errorf("cannot begin a transaction for seeder %s: %w", seeder.Name(), tx.Error)
-	}
-
-	for _, model := range models {
-		if err := tx.Save(model).Error; err != nil {
-			tx.Rollback()
-			return fmt.Errorf("seeder %s failed: %w", seeder.Name(), err)
+	applied := false
+	err := inTurn(gormInstance, "seeder "+seeder.Name(), func(tx *gorm.DB) error {
+		var err error
+		if applied, err = isSeederApplied(tx, seeder); err != nil || applied {
+			return err
 		}
+
+		for _, model := range models {
+			if err := tx.Save(model).Error; err != nil {
+				return fmt.Errorf("seeder %s failed: %w", seeder.Name(), err)
+			}
+		}
+		if err := tx.Create(&db.Seeder{Name: seeder.Name(), Date: time.Now()}).Error; err != nil {
+			return fmt.Errorf("seeder %s ran but could not be recorded: %w", seeder.Name(), err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 
-	if err := tx.Create(&db.Seeder{Name: seeder.Name(), Date: time.Now()}).Error; err != nil {
-		tx.Rollback()
-		return fmt.Errorf("seeder %s ran but could not be recorded: %w", seeder.Name(), err)
-	}
-
-	if err := tx.Commit().Error; err != nil {
-		return fmt.Errorf("cannot commit seeder %s: %w", seeder.Name(), err)
+	if applied {
+		log.Log().Infof("Seeder %s was executed by another run", seeder.Name())
+	} else {
+		log.Log().Infof("Seeder %s successfully executed.", seeder.Name())
 	}
 	return nil
-}
-
-func (thiz SeedCommand) isSeederExists(seeder db.Seeder) bool {
-	return !seeder.Date.IsZero() && seeder.Name != ""
 }

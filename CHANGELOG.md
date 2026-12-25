@@ -18,6 +18,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+**Commands**
+
+- Two `db:migrate` or `db:seed` on the same database at the same time take turns, and the second one skips
+  what the first one has done. Both ran the same migration. On MySQL, which commits with every change of
+  the schema, its data changes were applied twice; on Postgres and SQL Server the second one failed. A run
+  that dies gives up its turn. The lock needs no table and no second connection, and a database that gives
+  none is migrated as before, with a warning: see
+  [DEPLOYMENT.md](docs/DEPLOYMENT.md#two-runs-at-the-same-time).
+- `db:migrate down` exits with 1, and not with 2, if it cannot begin a transaction.
+
 **Sessions**
 
 - A visitor who comes back after a break and signs in is no longer signed out by a request that was sent

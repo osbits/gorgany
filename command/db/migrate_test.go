@@ -31,6 +31,8 @@ type recording struct {
 	commitErr error
 	failExec  string // an Exec whose SQL contains this fails
 	failQuery string // a Query whose SQL contains this fails
+	taken     int    // how often another run still has the lock when it is asked for
+	whileHeld func() // runs each time the lock is refused
 }
 
 var errInjected = errors.New("injected failure")
@@ -97,6 +99,19 @@ func (c *recordingConn) QueryContext(_ context.Context, query string, args []dri
 	}
 
 	rows := &recordingRows{}
+	switch {
+	case strings.Contains(query, "SELECT DATABASE()"):
+		return &recordingRows{values: [][]driver.Value{{"shop"}}}, nil
+	case strings.Contains(query, "pg_try_advisory_xact_lock"), strings.Contains(query, "GET_LOCK"):
+		if c.r.taken == 0 {
+			return &recordingRows{values: [][]driver.Value{{int64(1)}}}, nil
+		}
+		c.r.taken--
+		if c.r.whileHeld != nil {
+			c.r.whileHeld()
+		}
+		return &recordingRows{values: [][]driver.Value{{int64(0)}}}, nil
+	}
 	if len(args) > 0 {
 		if name, ok := args[0].Value.(string); ok && c.r.applied[name] {
 			rows.values = [][]driver.Value{{name, time.Now()}}
@@ -108,8 +123,13 @@ func (c *recordingConn) QueryContext(_ context.Context, query string, args []dri
 // recordingRows answers the applied-migration lookup: one row when the name is recorded.
 type recordingRows struct{ values [][]driver.Value }
 
-func (r *recordingRows) Columns() []string { return []string{"name", "date"} }
-func (r *recordingRows) Close() error      { return nil }
+func (r *recordingRows) Columns() []string {
+	if len(r.values) > 0 {
+		return []string{"name", "date"}[:len(r.values[0])]
+	}
+	return []string{"name", "date"}
+}
+func (r *recordingRows) Close() error { return nil }
 func (r *recordingRows) Next(dest []driver.Value) error {
 	if len(r.values) == 0 {
 		return io.EOF
@@ -174,7 +194,7 @@ func TestApplyMigrationRecordsInsideTheTransaction(t *testing.T) {
 	err := applyMigration(recordingGorm(t, r), execMigration{name: "m1", sql: "CREATE TABLE widgets (id int)"})
 
 	require.NoError(t, err)
-	assert.Equal(t, []string{"BEGIN", "tx: CREATE TABLE widgets (id int)", recordSQL, "COMMIT"}, r.log)
+	assert.Equal(t, []string{"BEGIN", "tx: CREATE TABLE widgets (id int)", recordSQL, "COMMIT"}, withoutReads(r.log))
 }
 
 // TestApplyMigrationReportsAFailedCommit: the commit's error used to be discarded, so a
@@ -186,7 +206,7 @@ func TestApplyMigrationReportsAFailedCommit(t *testing.T) {
 
 	require.ErrorIs(t, err, errInjected)
 	assert.Contains(t, err.Error(), "cannot commit migration m1")
-	assert.Equal(t, []string{"BEGIN", "tx: CREATE TABLE widgets (id int)", recordSQL, "COMMIT"}, r.log,
+	assert.Equal(t, []string{"BEGIN", "tx: CREATE TABLE widgets (id int)", recordSQL, "COMMIT"}, withoutReads(r.log),
 		"the row must have been part of the transaction that failed to commit")
 }
 
@@ -199,7 +219,7 @@ func TestApplyMigrationRollsBackWhenTheRowCannotBeWritten(t *testing.T) {
 
 	require.ErrorIs(t, err, errInjected)
 	assert.Contains(t, err.Error(), "migration m1 ran but could not be recorded")
-	assert.Equal(t, []string{"BEGIN", "tx: CREATE TABLE widgets (id int)", recordSQL, "ROLLBACK"}, r.log)
+	assert.Equal(t, []string{"BEGIN", "tx: CREATE TABLE widgets (id int)", recordSQL, "ROLLBACK"}, withoutReads(r.log))
 }
 
 func TestApplyMigrationRollsBackAFailedUp(t *testing.T) {
@@ -209,7 +229,7 @@ func TestApplyMigrationRollsBackAFailedUp(t *testing.T) {
 
 	require.ErrorIs(t, err, errInjected)
 	assert.Contains(t, err.Error(), "migration m1 failed")
-	assert.Equal(t, []string{"BEGIN", "ROLLBACK"}, r.log, "nothing may be recorded")
+	assert.Equal(t, []string{"BEGIN", "ROLLBACK"}, withoutReads(r.log), "nothing may be recorded")
 }
 
 func TestApplyMigrationReportsAFailedBegin(t *testing.T) {

@@ -57,7 +57,7 @@ func TestApplySeederSavesAndRecordsInsideOneTransaction(t *testing.T) {
 	err := applySeeder(recordingGorm(t, r), twoModels("s1"))
 
 	require.NoError(t, err)
-	assert.Equal(t, []string{"BEGIN", rowInsertSQL, tagInsertSQL, seedRecordSQL, "COMMIT"}, r.log)
+	assert.Equal(t, []string{"BEGIN", rowInsertSQL, tagInsertSQL, seedRecordSQL, "COMMIT"}, withoutReads(r.log))
 }
 
 // TestApplySeederRollsBackAFailedSave: a model that failed to save used to leave the models
@@ -69,7 +69,7 @@ func TestApplySeederRollsBackAFailedSave(t *testing.T) {
 
 	require.ErrorIs(t, err, errInjected)
 	assert.Contains(t, err.Error(), "seeder s1 failed")
-	assert.Equal(t, []string{"BEGIN", rowInsertSQL, tagInsertSQL, "ROLLBACK"}, r.log,
+	assert.Equal(t, []string{"BEGIN", rowInsertSQL, tagInsertSQL, "ROLLBACK"}, withoutReads(r.log),
 		"the first model must be rolled back with the second, and nothing recorded")
 }
 
@@ -82,7 +82,7 @@ func TestApplySeederRollsBackWhenTheRowCannotBeWritten(t *testing.T) {
 
 	require.ErrorIs(t, err, errInjected)
 	assert.Contains(t, err.Error(), "seeder s1 ran but could not be recorded")
-	assert.Equal(t, []string{"BEGIN", rowInsertSQL, tagInsertSQL, seedRecordSQL, "ROLLBACK"}, r.log)
+	assert.Equal(t, []string{"BEGIN", rowInsertSQL, tagInsertSQL, seedRecordSQL, "ROLLBACK"}, withoutReads(r.log))
 }
 
 // TestApplySeederReportsAFailedCommit: the commit's error used to be discarded.
@@ -93,7 +93,7 @@ func TestApplySeederReportsAFailedCommit(t *testing.T) {
 
 	require.ErrorIs(t, err, errInjected)
 	assert.Contains(t, err.Error(), "cannot commit seeder s1")
-	assert.Equal(t, []string{"BEGIN", rowInsertSQL, tagInsertSQL, seedRecordSQL, "COMMIT"}, r.log,
+	assert.Equal(t, []string{"BEGIN", rowInsertSQL, tagInsertSQL, seedRecordSQL, "COMMIT"}, withoutReads(r.log),
 		"the models and the row must have been part of the transaction that failed to commit")
 }
 
@@ -115,7 +115,7 @@ func TestApplySeederWithNoModelsIsStillRecorded(t *testing.T) {
 	err := applySeeder(recordingGorm(t, r), modelSeeder{name: "s1"})
 
 	require.NoError(t, err)
-	assert.Equal(t, []string{"BEGIN", seedRecordSQL, "COMMIT"}, r.log)
+	assert.Equal(t, []string{"BEGIN", seedRecordSQL, "COMMIT"}, withoutReads(r.log))
 }
 
 // ------------------------------------------------------------ applyPending
