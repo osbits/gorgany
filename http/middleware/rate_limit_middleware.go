@@ -3,6 +3,7 @@ package middleware
 import (
 	"fmt"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -219,6 +220,10 @@ func (thiz *RateLimitMiddleware) key(message core.HttpMessage) string {
 // port is never part of it: keyed on the port, every connection would get its own bucket,
 // which is the same as no limit at all.
 //
+// An IPv6 client is keyed on its network, 2001:db8:1:2:: for 2001:db8:1:2::50. A connection to
+// the internet comes with a network of 64 bits at least, and whoever has it can send each request
+// from another of its addresses. message.Request().IP() has the address itself.
+//
 // Exported because a custom KeyFunc almost always wants it — keying on a username alone
 // lets one attacker lock out every account by guessing against each in turn.
 func (thiz *RateLimitMiddleware) ClientIP(message core.HttpMessage) string {
@@ -228,9 +233,28 @@ func (thiz *RateLimitMiddleware) ClientIP(message core.HttpMessage) string {
 	}
 
 	if ip := thiz.proxies().ClientIP(req.RawRequest()); ip != "" {
-		return ip
+		return networkOf(ip)
 	}
 	return "unknown"
+}
+
+// nat64 is where a translator puts the IPv4 clients of a server that has only IPv6, with their
+// address in the last 32 bits (RFC 6052).
+var nat64 = netip.MustParsePrefix("64:ff9b::/96")
+
+// networkOf returns the first address of the /64 that ip is in. An IPv4 address, and one that is not
+// reachable from the internet, is returned as it is: a private network has many clients in one /64,
+// and all of link-local is one.
+func networkOf(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || addr.Is4() || addr.IsPrivate() || !addr.IsGlobalUnicast() {
+		return ip
+	}
+	if nat64.Contains(addr) {
+		all := addr.As16()
+		return netip.AddrFrom4([4]byte(all[12:])).String()
+	}
+	return netip.PrefixFrom(addr, 64).Masked().Addr().String()
 }
 
 // proxies is the trusted-proxy policy in effect for this limiter.

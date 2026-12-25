@@ -58,6 +58,14 @@ Two details of the route half that matter:
   `/widgets/{id}`, and `/en/login` and `/de/login` that of `/{lang}/login`. Keyed on the path,
   walking the values of a parameter would bypass the limit entirely.
 
+An IPv6 client is its network of 64 bits, not its address. Every connection to the internet comes
+with such a network at least, so one client has more addresses than it could ever use up, and a
+bucket for each would be no limit. `limiter.ClientIP(message)` returns the first address of the
+network, `2001:db8:1:2::` for `2001:db8:1:2::50`; for the address itself, call
+`message.Request().IP()`. An office or a household whose devices are in one network shares its
+buckets, as it does behind one IPv4 address. Addresses that are not on the internet, such as
+`fd00::/8` and `::1`, are not grouped.
+
 Requests that match no route share one bucket per client. A limiter registered as a filter sees
 the path before later filters rewrite it, so register it after `CaseSensitiveMiddleware` and
 `SupportEndSlashMiddleware`; before them, a path they would still correct lands in that shared

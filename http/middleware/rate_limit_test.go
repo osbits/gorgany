@@ -718,3 +718,38 @@ func (s *spyStore) Allow(key string, rate RateLimit, now time.Time) (bool, int, 
 	s.lastKey = key
 	return true, rate.Burst - 1, 0
 }
+
+// TestAnIPv6ClientIsItsNetwork. Whoever has a connection has 2^64 addresses, and with a bucket for each a
+// login could be tried as often as one liked.
+func TestAnIPv6ClientIsItsNetwork(t *testing.T) {
+	addressesOf := func(network string, n int) (addresses []string) {
+		for i := 1; i <= n; i++ {
+			addresses = append(addresses, fmt.Sprintf("%s%x", network, i))
+		}
+		return addresses
+	}
+	mw := NewRateLimitMiddleware(PerMinute(2))
+	mw.Proxies = behindTheProxyAt("10.0.1.11")
+
+	assert.Equal(t, 2, countAllowed(mw, "10.0.1.11:1", addressesOf("2001:db8:1:2::", 20)))
+	assert.Equal(t, 2, countAllowed(mw, "10.0.1.11:1", addressesOf("2001:db8:1:3::", 20)), "a neighbour has its own")
+	assert.Equal(t, 6, countAllowed(mw, "10.0.1.11:1", addressesOf("198.51.100.", 6)), "an IPv4 client is its address")
+}
+
+func TestNetworkOf(t *testing.T) {
+	for ip, want := range map[string]string{
+		"2001:db8:1:2:3:4:5:6": "2001:db8:1:2::",
+		"2001:db8:1:2::":       "2001:db8:1:2::",
+		"2a00::1":              "2a00::",
+		"203.0.113.9":          "203.0.113.9",
+		"10.0.0.7":             "10.0.0.7",
+		"64:ff9b::cb00:7109":   "203.0.113.9", // an IPv4 client behind a translator
+		"64:ff9b::cb00:710a":   "203.0.113.10",
+		"fd00:1:2:3::7":        "fd00:1:2:3::7", // a private network
+		"fe80::7":              "fe80::7",
+		"::1":                  "::1",
+		"not an address":       "not an address", // a socket, or a test
+	} {
+		assert.Equal(t, want, networkOf(ip), ip)
+	}
+}
