@@ -16,7 +16,7 @@ the release can be rolled back without restoring a backup.
 
 - New environment variable `TRUSTED_PROXIES`: set it to the reverse proxy's address before
   deploying behind one (docs/configuration.md). Until then all clients share one rate limit.
-- The framework moves from v2.2.1 to v2.8.0 for its security fixes. An application already
+- The framework moves from v2.2.1 to v2.8.1 for its security fixes. An application already
   started from this template should read the framework's `CHANGELOG.md` for every release in
   between before it upgrades.
 - Build with Go 1.26.12 and the updated dependencies to receive the October to
