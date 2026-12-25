@@ -5,6 +5,7 @@ import (
 
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/osbits/gorgany/v2/event"
+	"github.com/osbits/gorgany/v2/log"
 )
 
 type EventProvider struct {
@@ -34,11 +35,6 @@ func (p *EventProvider) Register(c core.IContainer) {
 	c.SingletonLazy(func() core.IEventBus {
 		return event.NewEventBus()
 	})
-	for _, sub := range p.subs {
-		c.TransientLazy(func(ctor func() core.ISubscriber) func() core.ISubscriber {
-			return ctor
-		}(sub.ctor))
-	}
 }
 
 // Boot wires every registered subscriber onto the event bus.
@@ -59,10 +55,23 @@ func (p *EventProvider) boot(c core.IContainer) error {
 		return fmt.Errorf("event Boot: cannot Make EventBus: %w", err)
 	}
 
-	for _, sub := range p.subs {
-		inst := sub.ctor()
-		if err := c.Make(&inst); err != nil {
-			return fmt.Errorf("event Boot: cannot make subscriber %T: %w", inst, err)
+	subscribed := make(map[string]bool, len(p.subs))
+	for i, sub := range p.subs {
+		if subscribed[sub.event] {
+			log.Log().Warnf("event Boot: '%s' has more than one subscriber; the bus keeps one per event, so only the last one registered hears it", sub.event)
+		}
+		subscribed[sub.event] = true
+
+		// Each subscriber is bound under a name of its own. The container keeps one binding
+		// per type and name, so an unnamed one was always the subscriber registered last,
+		// and every event went to it.
+		name := fmt.Sprintf("event subscriber %d of %p", i, p)
+		if err := c.NamedTransientLazy(name, sub.ctor); err != nil {
+			return fmt.Errorf("event Boot: cannot bind the subscriber of '%s': %w", sub.event, err)
+		}
+		var inst core.ISubscriber
+		if err := c.NamedResolve(&inst, name); err != nil {
+			return fmt.Errorf("event Boot: cannot make the subscriber of '%s': %w", sub.event, err)
 		}
 
 		if sub.async {

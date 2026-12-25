@@ -137,6 +137,28 @@ func TestTheJobIsRegisteredUnderItsTypeName(t *testing.T) {
 	assert.Equal(t, []string{"countingJob"}, p.Scheduler().Jobs())
 }
 
+// TestJobsOfOneTypeAllRun: a second job of a type already registered was dropped without a word,
+// so of three reports built from one job type only the first was ever sent.
+func TestJobsOfOneTypeAllRun(t *testing.T) {
+	hits := make([]int32, 3)
+	p := NewJobProvider()
+	for i := range hits {
+		p.AddJob(func() core.IJob {
+			return countingJob{hits: &hits[i], schedule: core.JobSchedule{Every: time.Hour, RunAtStartup: true}}
+		})
+	}
+
+	c := service.NewContainer()
+	p.Register(c)
+	p.Boot(c)
+	t.Cleanup(p.Scheduler().Stop)
+
+	assert.Equal(t, []string{"countingJob", "countingJob#2", "countingJob#3"}, p.Scheduler().Jobs())
+	eventually(t, 2*time.Second, func() bool {
+		return atomic.LoadInt32(&hits[0]) == 1 && atomic.LoadInt32(&hits[1]) == 1 && atomic.LoadInt32(&hits[2]) == 1
+	}, "every job must run")
+}
+
 // TestAnUnschedulableJobIsFatalAtBoot: a job that could never run must stop the app
 // rather than be silently dropped. A silently unscheduled job is close to
 // undetectable — the symptom is a slow leak, which is exactly how A2 survived.

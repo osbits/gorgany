@@ -55,12 +55,6 @@ func (p *JobProvider) Register(c core.IContainer) {
 	c.SingletonLazy(func() *job.Scheduler {
 		return scheduler
 	})
-
-	for _, ctor := range p.ctors {
-		c.TransientLazy(func(ctor func() core.IJob) func() core.IJob {
-			return ctor
-		}(ctor))
-	}
 }
 
 // Boot registers every job on the provider's own scheduler and starts it.
@@ -95,9 +89,9 @@ func (p *JobProvider) Boot(c core.IContainer) {
 		p.scheduler = job.NewScheduler()
 	}
 
-	registered := make(map[string]bool, len(p.ctors)+1)
+	registered := make(map[string]int, len(p.ctors)+1)
 
-	for _, ctor := range p.addSessionGc(p.ctors) {
+	for i, ctor := range p.addSessionGc(p.ctors) {
 		instance := ctor()
 
 		if err := injectJobDependencies(c, instance); err != nil {
@@ -110,11 +104,15 @@ func (p *JobProvider) Boot(c core.IContainer) {
 		// used to be the only way — must not now fail to boot on
 		// `job "ClearExpiredSessionsJob" is already registered`. Skipping the framework's
 		// copy here means the app's own registration wins, keeping any Schedule override
-		// it made.
-		if registered[name] {
-			continue
+		// it made. Only that copy is skipped: two jobs of one type that the app added are two
+		// jobs, and the scheduler wants a name for each.
+		registered[name]++
+		if n := registered[name]; n > 1 {
+			if i >= len(p.ctors) {
+				continue
+			}
+			name = fmt.Sprintf("%s#%d", name, n)
 		}
-		registered[name] = true
 
 		if err := p.scheduler.Add(name, instance.Schedule(), instance.Run); err != nil {
 			panic(fmt.Errorf("job Boot: %w", err))

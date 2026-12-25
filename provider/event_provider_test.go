@@ -78,3 +78,48 @@ func TestAllShippedProvidersSatisfyIProvider(t *testing.T) {
 		})
 	}
 }
+
+type greeter struct{ greeting string }
+
+type injectedSubscriber struct {
+	Greeter *greeter `container:"inject"`
+	name    string
+	heard   *[]string
+}
+
+func (s *injectedSubscriber) Handle(context.Context) {
+	*s.heard = append(*s.heard, s.name+" "+s.Greeter.greeting)
+}
+
+// TestEachEventReachesItsOwnSubscriber: Boot asked the container for "the" core.ISubscriber,
+// which is the one registered last, and put it on every event.
+func TestEachEventReachesItsOwnSubscriber(t *testing.T) {
+	var heard []string
+	subscriber := func(name string) func() core.ISubscriber {
+		return func() core.ISubscriber { return &injectedSubscriber{name: name, heard: &heard} }
+	}
+	calls := 0
+
+	c := service.NewContainer()
+	require.NoError(t, c.SingletonLazy(func() *greeter { return &greeter{"hello"} }))
+
+	first, second := NewEventProvider(), NewEventProvider()
+	first.RegisterSubscriber("user.created", subscriber("created"))
+	first.RegisterAsyncSubscriber("user.deleted", subscriber("deleted"))
+	first.RegisterSubscriber("user.renamed", func() core.ISubscriber { return &recordingSubscriber{calls: &calls} })
+	second.RegisterSubscriber("order.paid", subscriber("paid"))
+
+	b := NewGorganyBootstrapper()
+	b.AddProvider(first)
+	b.Bootstrap(c)
+	require.NoError(t, second.boot(c))
+
+	var bus core.IEventBus
+	require.NoError(t, c.Make(&bus))
+	for _, name := range []string{"user.created", "user.deleted", "order.paid", "user.renamed"} {
+		require.NoError(t, bus.Publish(context.Background(), name))
+		bus.WaitAsync()
+	}
+	assert.Equal(t, []string{"created hello", "deleted hello", "paid hello"}, heard)
+	assert.Equal(t, 1, calls)
+}
