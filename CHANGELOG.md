@@ -9,6 +9,87 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Security
+
+- A logout that raced the timed renewal of its session left the renewed session signed in. The
+  logout now ends both.
+- Both login controllers take as long for a user who does not exist as for one who does, and the
+  web login answers a failed lookup like a wrong password. The difference told a caller which
+  users exist.
+- A DTO inside a `field.NullField` keeps to its `AllowedFields`. **Upgrade note:** fields the list
+  leaves out are sent as their zero value there.
+- A filter middleware (`AsFilter()`) and the `ExcludedPrefixes` of `SpaController` also cover a
+  path in another case, which leads to the same file where the file system ignores case. The SPA
+  exclusions cover doubled slashes and dot segments too. **Upgrade note:** a filter on `/admin/**`
+  now runs on `/Admin` as well.
+
+### Fixed
+
+**Events and jobs**
+
+- Each event reaches the subscriber registered for it. All of them went to the one registered
+  last.
+- `JobProvider` runs every job it is given. A second one of the same Go type was dropped without an
+  error. **Upgrade note:** a job registered twice by mistake now runs twice.
+
+**Sessions and logins**
+
+- Parallel requests no longer log the user out when a session is renewed. The old identifier leads
+  to the renewed session for a minute, on every server. This covers the framework's storages; one
+  of your own renews as before.
+- The session cookie is sent again as the session goes on, so the browser keeps it as long as the
+  server keeps the session.
+- The sweep of expired sessions deleted live ones on a MySQL server whose clock runs ahead of UTC.
+- A plain number in `auth.session.rotationInterval`, `auth.session.activityTimeout`,
+  `auth.session.lifeTime` or `app.server.timeout.*` means seconds. All but `lifeTime` were read
+  as nanoseconds. **Upgrade note:** such a setting takes effect now. `lifeTime` also accepts `1h`.
+- The API login controller issues tokens through the strategy `AppProvider` registers as `api`. It
+  asked for `jwt`, which nothing registers, and always answered 500. A strategy an application
+  registers as `jwt` still comes first.
+- The web login controller redirects with 303. Browsers keep a 301, so `/login` could lead to the
+  home page after a logout, and they repeat the POST for a 307.
+- The CSRF token is read from the field of a multipart form, so a form that uploads a file works
+  without a header.
+
+**Errors**
+
+- An error wrapped with `fmt.Errorf("...: %w", err)` or `errors.Join` reaches the handler
+  registered for its type, which is given the inner error. It was answered with 500. So was a
+  `ValidationError` passed by value.
+
+**Request binding**
+
+- Integers of a million or more in a JSON body are bound. They were refused, or stored as `1e+06`
+  in a text field.
+- A number that does not fit its field is a 422. It was cut to size, so 300 in an `int8` became 44.
+- Path parameters of type `uint16` and `uint32` work instead of ending in a panic.
+- A nested DTO with a `time.Time` among its fields is bound as an object. It was taken for a date.
+- `null` in a list, for a list or for a map, UUIDs and other types with `UnmarshalText`, and `Bind`
+  methods that take a list no longer end in a 500.
+- `?tags=a` binds to a `[]string`, and `sort[0][field]=name` to a query DTO.
+- Text sent for a struct or file field of a multipart form is a 422 when the field cannot take it.
+  It was skipped without an error. A form that sends one field of a list entry twice, such as
+  `items[0][name]`, is a 400 instead of a 500.
+
+**Filters and filtered DTOs**
+
+- `NewFilter` refuses an operator it does not know with a validation error. It was read as `=`, so
+  `<>` found the opposite of the request. An empty one, `==` and `eq` are still `=`.
+- `FieldFilteredDto` leaves out a field the caller may not read when its type cannot write a zero
+  value. The whole response failed.
+
+**Mail**
+
+- A sender or recipient with a display name, `App <app@example.com>`, is accepted. The SMTP
+  commands now get the bare address.
+- Without `SMTP_USERNAME` and `SMTP_PASSWORD` no sign-in is attempted, so a relay that asks for none
+  works.
+- `Send` keeps to the deadline of its context, and without one waits at most five minutes for each
+  answer of the server. It could wait forever. A cancelled context does not stop it, so mail sent
+  in the background of a request still goes out.
+- Bodies and attachments are written in lines of 76 characters. They were one line, which a server
+  may refuse or cut.
+
 ## [2.8.1] - 2026-12-25
 
 A security release. It closes two SQL injections, a login filter bypass, response fields sent

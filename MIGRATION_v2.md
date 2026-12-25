@@ -4808,6 +4808,111 @@ and confirm it is refused.
 
 ---
 
+## 55. Upgrading to v2.8.2
+
+v2.8.2 fixes features that did not work as documented. It removes no API and needs no
+configuration and no database/schema migration; coming from a release before v2.8.1, read §54 as
+well. Most applications only have to update. The parts below matter if you use what they name.
+
+### Build and deployment requirements
+
+The toolchain and the dependencies are those of v2.8.1.
+
+```bash
+go get github.com/osbits/gorgany/v2@v2.8.2
+go mod tidy
+```
+
+Commit `go.mod` and `go.sum`, then rebuild and redeploy the server, CLI and worker
+binaries/images. With sessions in the database, update all servers together: only an updated one
+follows the identifier of a session that was just renewed.
+
+### Events and jobs run that did not (behaviour)
+
+With several subscribers in `EventProvider`, all events went to the last one. Each subscriber now
+gets its own, so code runs that never ran before. The same goes for a second job of the same Go type
+in `JobProvider`.
+
+**How to detect whether you are affected.** List what is registered, and remove a job or a
+subscriber that is there twice by mistake:
+
+```bash
+rg -n 'RegisterSubscriber|RegisterAsyncSubscriber|AddJob' --glob '*.go' .
+```
+
+Check too that a subscriber which starts to run may do so: that its mail server, queue or table is
+there in every environment.
+
+### Plain numbers in timeouts are seconds (behaviour)
+
+`auth.session.rotationInterval`, `auth.session.activityTimeout` and `app.server.timeout.*` took a
+number without a unit for nanoseconds, so `activityTimeout: 1800` had no useful effect. It is half an
+hour now. A number of a billion or more is still read as nanoseconds.
+
+**How to detect whether you are affected.** Look for a value without a unit, and check that it is
+the time you want:
+
+```bash
+rg -n '(rotationInterval|activityTimeout|lifeTime|read|write|idle|shutdown|read_header): *[0-9]+ *$' config/
+```
+
+### Requests that are answered differently (behaviour)
+
+- A number that does not fit its field is a 422 naming the field. It was stored cut to size.
+- In a multipart form, text sent for a struct or file field that cannot take it is a 422. Browsers
+  send a file input that was left empty as an empty file, which is still accepted.
+- `NewFilter` refuses an unknown operator, such as `<>` or `ilike`, which it read as `=`. Clients
+  have to send one of `=`, `!=`, `>`, `>=`, `<`, `<=`, `like`, `not like`, `in` and `not in`.
+- `null` for a list or a map in a JSON body leaves it nil. It was refused before, so code that relied
+  on the refusal has to check for an empty list, or add a `required` rule.
+
+### Wrapped errors reach your handlers (behaviour)
+
+`fmt.Errorf("...: %w", err)` around an error with a handler is answered by that handler, with the
+inner error as its argument. The text added around it is no longer part of what the handler sees.
+Log it where you wrap the error if you need it.
+
+**How to detect whether you are affected.** A handler registered under the name `Default` still gets
+every other error as it was thrown, but is no longer called for a wrapped one that has a handler of
+its own. Look for one that unwraps typed errors itself:
+
+```bash
+rg -n 'AddHandler\(' --glob '*.go' .
+```
+
+### Logins (behaviour)
+
+- The API login controller uses the strategy registered as `jwt` if there is one, and `api`
+  otherwise. A second registration under `jwt`, added to make the controller work, can go.
+- The web login controller redirects with 303 where it sent 301 and 307. Change a test that expects
+  those. A browser that already keeps the old 301 for `/login` forgets it when its cache is cleared.
+- A failed lookup shows the message for a wrong password. The error itself is in the log.
+
+### Filters and SPA exclusions in any case (behaviour, security)
+
+A middleware added with `AsFilter()` on `/admin/**` also runs on `/Admin`. An exclude still applies
+only to the path as it is written. If your SPA has a client-side route that differs from a filtered
+path only in case, rename one of them.
+
+### Mail
+
+`SMTP_SENDER_EMAIL` and recipients may carry a display name now. If your relay takes mail without a
+sign-in, leave `SMTP_USERNAME` and `SMTP_PASSWORD` empty. `Send` returns an error when the deadline
+of its context passes, where it used to wait.
+
+### Upgrade checks
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+```
+
+Then sign in, stay signed in past `auth.session.rotationInterval`, and sign out. Send a form that
+uploads a file, and trigger one event of each subscriber.
+
+---
+
 ## Verification
 
 ```bash
