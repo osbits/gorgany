@@ -260,6 +260,9 @@ func (b valueBinder) setNullable(field reflect.Value, key string, value any) (bo
 	if value == nil || value == "" && (b.form || isDate) {
 		return true, nil
 	}
+	if reflect.TypeOf(value).Kind() == reflect.Slice && held.Kind() != reflect.Slice {
+		return true, newValidationError(key, "Value must be a single one")
+	}
 	if err := b.setFieldValue(held, key, value); err != nil {
 		return true, err
 	}

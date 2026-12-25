@@ -236,6 +236,7 @@ func TestJSONValuesThatDoNotFitNameTheirField(t *testing.T) {
 		`{"amount":1e30000000}`:         "amount", // a decimal of that many digits takes seconds
 		`{"amount":1e-30000000}`:        "amount",
 		`{"count":"x"}`:                 "count",
+		`{"remark":["a"]}`:              "remark", // not the text [a]
 		`{"due":"x"}`:                   "due",
 		`{"day":"x"}`:                   "day",
 		`{"colour":["a"]}`:              "",
@@ -292,6 +293,7 @@ func TestQueryAndFormValuesBind(t *testing.T) {
 		"event=nope":        "event",
 		"items=a":           "items",
 		"pair=1":            "pair",
+		"remark=a&remark=b": "remark",
 		"event[0][title]=a": "event",
 	} {
 		for name, bind := range map[string]func(*testing.T, string) (boundValues, error){"query": bindQuery, "form": bindForm} {
