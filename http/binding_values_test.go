@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -373,28 +374,32 @@ func TestARecordIsNamedByAKeyOfItsType(t *testing.T) {
 	}
 }
 
-func TestPathParametersOfEverySize(t *testing.T) {
-	resolve := func(handler any, value string) ([]reflect.Value, error) {
-		request := httptest.NewRequest(http.MethodGet, "/", nil)
-		route := chi.NewRouteContext()
-		route.URLParams.Add("id", value)
-		request = request.WithContext(context.WithValue(request.Context(), chi.RouteCtxKey, route))
-		message, _ := newTestMessage(t, request)
-		return (&InputResolver{ReflectedHandler: reflect.ValueOf(handler), Message: message}).Resolve()
+// resolve reads the parameters of handler from a request to a path with these values.
+func resolve(t *testing.T, handler any, values ...string) ([]reflect.Value, error) {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	route := chi.NewRouteContext()
+	for i, value := range values {
+		route.URLParams.Add("param"+strconv.Itoa(i), value)
 	}
+	request = request.WithContext(context.WithValue(request.Context(), chi.RouteCtxKey, route))
+	message, _ := newTestMessage(t, request)
+	return (&InputResolver{ReflectedHandler: reflect.ValueOf(handler), Message: message}).Resolve()
+}
 
+func TestPathParametersOfEverySize(t *testing.T) {
 	var got any
 	for _, handler := range []any{
 		func(id uint8) { got = id }, func(id uint16) { got = id }, func(id uint32) { got = id }, func(id uint64) { got = id },
 		func(id int8) { got = id }, func(id int16) { got = id }, func(id int32) { got = id }, func(id uint) { got = id },
 	} {
-		args, err := resolve(handler, "7")
+		args, err := resolve(t, handler, "7")
 		require.NoError(t, err)
 		require.NotPanics(t, func() { reflect.ValueOf(handler).Call(args) })
 		assert.EqualValues(t, 7, got)
 	}
 
-	_, err := resolve(func(uint16) {}, "70000")
+	_, err := resolve(t, func(uint16) {}, "70000")
 	var refused *error2.ValidationErrors
 	require.ErrorAs(t, err, &refused)
 }
@@ -495,4 +500,63 @@ func TestARefusalInAListSaysWhy(t *testing.T) {
 		require.Len(t, *err.(*error2.ValidationErrors), 1, how)
 		assert.Equal(t, "is taken", (*err.(*error2.ValidationErrors))[0].Err, how)
 	}
+}
+
+// TestAnObjectIsTheValueOfANullField: a NullField is written as the value it holds, and what a
+// client had just read could not be sent back.
+func TestAnObjectIsTheValueOfANullField(t *testing.T) {
+	want := nullOf(boundItem{Name: "a"})
+	for _, body := range []string{`{"item":{"name":"a"}}`, `{"item":{"v":{"name":"a"},"valid":true}}`} {
+		got, err := bindJSON(t, body)
+		require.NoError(t, err, body)
+		assert.Equal(t, want, got.Item, body)
+	}
+	got, err := bindJSON(t, `{"item":{}}`)
+	require.NoError(t, err)
+	assert.True(t, got.Item.Valid, "an empty object is one")
+	got, err = bindJSON(t, `{"item":null}`)
+	require.NoError(t, err)
+	assert.False(t, got.Item.Valid)
+
+	type coupon struct {
+		V     int  `json:"v"`
+		Valid bool `json:"valid"`
+	}
+	var dest struct {
+		Coupon dbfield.NullField[coupon]         `json:"coupon"`
+		Extra  dbfield.NullField[map[string]any] `json:"extra"`
+	}
+	require.NoError(t, jsonBinder.initStruct(&dest, map[string]any{
+		"coupon": map[string]any{"v": json.Number("3"), "valid": false},
+		"extra":  map[string]any{"valid": "until May"},
+	}))
+	assert.Equal(t, nullOf(coupon{V: 3}), dest.Coupon, "a value with members of these names")
+	assert.Equal(t, nullOf(map[string]any{"valid": "until May"}), dest.Extra)
+}
+
+// TestAFloatIsANumber: NaN and Inf were bound, and no response with them can be written as JSON.
+func TestAFloatIsANumber(t *testing.T) {
+	for _, text := range []string{"NaN", "Inf", "-inf", "Infinity"} {
+		_, err := resolve(t, func(float64) {}, text)
+		var refused *error2.ValidationErrors
+		require.ErrorAs(t, err, &refused, text)
+	}
+	args, err := resolve(t, func(float64) {}, "-1.5e3")
+	require.NoError(t, err)
+	assert.Equal(t, -1500.0, args[0].Interface())
+}
+
+// TestAPathParameterMayHaveATypeOfItsOwn: the route was registered, and every request to it failed.
+func TestAPathParameterMayHaveATypeOfItsOwn(t *testing.T) {
+	type userID string
+	type page int8
+	handler := func(userID, page) {}
+	require.NoError(t, ValidateHandlerParameters(handler))
+	args, err := resolve(t, handler, "u-1", "7")
+	require.NoError(t, err)
+	assert.Equal(t, userID("u-1"), args[0].Interface())
+	assert.Equal(t, page(7), args[1].Interface())
+
+	_, err = resolve(t, handler, "u-1")
+	assert.ErrorContains(t, err, "1 parameters", "a route with too few is an error, not a panic")
 }

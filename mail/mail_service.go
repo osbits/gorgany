@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"github.com/osbits/gorgany/v2/app/core"
@@ -12,6 +13,7 @@ import (
 	netmail "net/mail"
 	"net/smtp"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -230,8 +232,15 @@ func (thiz MailService) buildBody(ctx context.Context, mail core.IMail) ([]byte,
 		return nil, err
 	}
 
+	messageId, err := thiz.newMessageId()
+	if err != nil {
+		return nil, err
+	}
+
 	buf := new(bytes.Buffer)
 
+	buf.WriteString(fmt.Sprintf("Date: %s\r\n", time.Now().Format(time.RFC1123Z)))
+	buf.WriteString(fmt.Sprintf("Message-ID: %s\r\n", messageId))
 	buf.WriteString(fmt.Sprintf("From: %s\r\n", formatAddress(thiz.sender)))
 	buf.WriteString(fmt.Sprintf("To: %s\r\n", recipients))
 
@@ -315,6 +324,25 @@ func (thiz MailService) buildBody(ctx context.Context, mail core.IMail) ([]byte,
 
 	return buf.Bytes(), nil
 }
+
+// newMessageId returns an identifier no other message has. RFC 5322 asks for one and for a date. A
+// message without them looks like spam to a receiving server, and its answers find no thread.
+func (thiz MailService) newMessageId() (string, error) {
+	random := make([]byte, 16)
+	if _, err := rand.Read(random); err != nil {
+		return "", fmt.Errorf("mail: no message id: %w", err)
+	}
+
+	// The domain of the sender, if a header can hold it as it is.
+	domain := "localhost"
+	address := envelopeAddress(thiz.sender)
+	if at := strings.LastIndexByte(address, '@'); at >= 0 && messageIdDomain.MatchString(address[at+1:]) {
+		domain = address[at+1:]
+	}
+	return "<" + hex.EncodeToString(random) + "@" + domain + ">", nil
+}
+
+var messageIdDomain = regexp.MustCompile(`^[A-Za-z0-9.-]{1,253}$`)
 
 func (thiz MailService) buildSmtpAddress() string {
 	return thiz.host + ":" + thiz.port

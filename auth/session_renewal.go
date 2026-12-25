@@ -62,7 +62,9 @@ func (thiz *StandardAuthStrategy) replacer() (sessionReplacer, bool) {
 //
 // It differs from RotateSession in that the old identifier keeps leading to the new session for
 // sessionRenewalGrace. That is only right here, where nothing about the user has changed: after
-// a login the old identifier has to be worthless, since somebody else may have chosen it.
+// a login the old identifier has to be worthless, since somebody else may have chosen it. The
+// attributes go along for the same reason: it is the same visitor, who would find the basket empty
+// after half an hour away.
 //
 // The new session is stored first and handed out last. Whoever revokes the old one in between
 // wins: the replacement is refused, and the new session is deleted before anybody knew it.
@@ -78,6 +80,9 @@ func (thiz *StandardAuthStrategy) renewSession(
 	// itself, and a parallel request that is led to it would renew it a second time.
 	identity := identityOf(old)
 	identity.lastActivity = time.Now()
+	if holder, ok := old.(interface{ attributesCopy() AttributesMap }); ok {
+		identity.attributes = holder.attributesCopy()
+	}
 
 	next, cookie, err := thiz.sessionAfter(ctx, identity)
 	if err != nil {
@@ -136,6 +141,8 @@ type sessionIdentity struct {
 	userId       string
 	lastActivity time.Time
 	csrfToken    string
+	// attributes are all the session holds, when it is only renewed.
+	attributes AttributesMap
 }
 
 func identityOf(session core.ISession) sessionIdentity {
@@ -160,6 +167,8 @@ func (thiz *StandardAuthStrategy) sessionAfter(
 	// Copy last activity time to maintain user activity tracking
 	session.SetLastActivity(identity.lastActivity)
 
+	setItems(session, identity.attributes)
+
 	// newSessionWithoutUser has already minted a token for the new session; the old one
 	// replaces it so that a token already in a client's hands keeps working.
 	if identity.csrfToken != "" {
@@ -175,6 +184,18 @@ func (thiz *StandardAuthStrategy) sessionAfter(
 	}
 
 	return session, cookie, nil
+}
+
+// setItems sets several attributes of a session that is stored right afterwards. The session of the
+// framework's own database storage writes its row on every SetItem.
+func setItems(session core.ISession, items AttributesMap) {
+	var target interface{ SetItem(key, value string) } = session
+	if stored, ok := session.(*DbSessionEntityWithMediator); ok {
+		target = stored.DbSessionEntity
+	}
+	for key, value := range items {
+		target.SetItem(key, value)
+	}
 }
 
 // cookieFor builds the cookie that names session. MaxAge matches the session lifetime, so the

@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"io"
 	"mime"
 	"mime/multipart"
 	"net"
+	"net/http/httptest"
 	netmail "net/mail"
 	"strings"
 	"testing"
@@ -28,6 +31,7 @@ type smtpServer struct {
 	commands     []string
 	message      []byte
 	done         chan struct{}
+	secured      *tls.Config // TLS from the first byte
 }
 
 func (s *smtpServer) start(t *testing.T) MailService {
@@ -43,6 +47,9 @@ func (s *smtpServer) start(t *testing.T) MailService {
 		conn, err := listener.Accept()
 		if err != nil {
 			return
+		}
+		if s.secured != nil {
+			conn = tls.Server(conn, s.secured)
 		}
 		defer func() { _ = conn.Close() }()
 		if s.silent {
@@ -246,4 +253,34 @@ func partsOf(t *testing.T, raw []byte) [][]byte {
 	}
 	walk(message.Header.Get("Content-Type"), message.Body)
 	return leaves
+}
+
+// TestSendOverTLSFromTheFirstByte: a server on port 465 waits for the client to begin, and the
+// service waited for its hello, until the time was up.
+func TestSendOverTLSFromTheFirstByte(t *testing.T) {
+	web := httptest.NewUnstartedServer(nil)
+	web.StartTLS() // for its certificate, which is for 127.0.0.1
+	defer web.Close()
+	defer func(port string, roots *x509.CertPool) { implicitTlsPort, mailRoots = port, roots }(implicitTlsPort, mailRoots)
+
+	for _, trusted := range []bool{true, false} {
+		server := &smtpServer{auth: true, secured: &tls.Config{Certificates: web.TLS.Certificates}}
+		service := server.start(t)
+		service.username, service.password = "app", "secret"
+		implicitTlsPort, mailRoots = service.port, x509.NewCertPool()
+		if trusted {
+			mailRoots.AddCert(web.Certificate())
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := service.Send(ctx, plainMail())
+		cancel()
+		if !trusted {
+			var refused *tls.CertificateVerificationError
+			require.ErrorAs(t, err, &refused)
+			continue
+		}
+		require.NoError(t, err)
+		<-server.done
+		assert.Contains(t, string(server.message), "Subject: Monthly report")
+	}
 }

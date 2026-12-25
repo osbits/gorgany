@@ -95,3 +95,32 @@ func TestAccessorsAreTypeSafe(t *testing.T) {
 	assert.Equal(t, []map[string]string{}, params.GetArrayMap("missing"))
 	assert.Equal(t, "text", params.GetString("scalar"))
 }
+
+// TestAnIndexHasMoreThanOneDigit: items[10][name] was taken for a plain parameter of that name, so
+// everything after the tenth element was lost without a word.
+func TestAnIndexHasMoreThanOneDigit(t *testing.T) {
+	params, err := ParseUrlValues(url.Values{"items[0][name]": {"first"}, "items[12][name]": {"last"}, "items": {""}})
+	require.NoError(t, err)
+	items := params.GetArrayMap("items")
+	require.Len(t, items, 13)
+	assert.Equal(t, map[string]string{"name": "last"}, items[12])
+
+	_, err = ParseUrlValues(url.Values{"items[999][name]": {"a"}})
+	require.NoError(t, err)
+}
+
+// TestARequestCannotAskForALongList: a list is as long as its highest index says, and the client
+// writes the index.
+func TestARequestCannotAskForALongList(t *testing.T) {
+	for _, index := range []string{"1000", "4000000000", "99999999999999999999999"} {
+		_, err := ParseUrlValues(url.Values{"items[" + index + "][name]": {"a"}})
+		assert.ErrorContains(t, err, "over 999", index)
+	}
+
+	many := url.Values{}
+	for _, name := range "abcdefghijk" {
+		many[string(name)+"[999][x]"] = []string{"1"}
+	}
+	_, err := ParseUrlValues(many)
+	assert.ErrorContains(t, err, "10000")
+}

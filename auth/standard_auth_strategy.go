@@ -31,7 +31,18 @@ var ErrRevocationPending = fmt.Errorf("a revocation is still owed for the presen
 // CsrfController — hand the session straight to the client and have nothing left that can
 // fail. Login does, so it uses newSessionWithoutUser and writes the cookie itself, last. See
 // there for why the ordering is the whole of SEC-H03.
+//
+// It returns ErrReplacedByLogin, and no session, when the request still carries the cookie of a
+// session that a parallel request has just logged in on.
 func (thiz *StandardAuthStrategy) NewSessionWithoutUser(ctx context.Context) (core.ISession, error) {
+	replaced, err := thiz.replacedByLogin(presentedCookie(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("session creation failed: could not look for a login: %w", err)
+	}
+	if replaced {
+		return nil, ErrReplacedByLogin
+	}
+
 	session, cookie, err := thiz.newSessionWithoutUser(ctx)
 	if err != nil {
 		return nil, err
@@ -271,6 +282,11 @@ func (thiz *StandardAuthStrategy) Login(user core.Authenticable, ctx context.Con
 	}
 
 	existingSession := thiz.CurrentSession(ctx)
+	replaced := []string{presentedCookie(ctx)}
+	if existingSession != nil {
+		replaced = append(replaced, existingSession.GetId())
+	}
+	takeBack := thiz.markLogin(replaced...)
 
 	var session core.ISession
 	var cookie *http.Cookie
@@ -282,11 +298,13 @@ func (thiz *StandardAuthStrategy) Login(user core.Authenticable, ctx context.Con
 		// Nothing to rotate: a brand new identifier is a rotated one by definition.
 		session, cookie, err = thiz.newSessionWithoutUser(ctx)
 		if err != nil {
+			takeBack()
 			return nil, err
 		}
 	} else {
 		session, cookie, err = thiz.rotateSession(ctx, existingSession)
 		if err != nil {
+			takeBack()
 			return nil, fmt.Errorf(
 				"could not rotate the session presented by the client before authenticating "+
 					"user %s: %w", user.GetId(), err)
@@ -302,6 +320,7 @@ func (thiz *StandardAuthStrategy) Login(user core.Authenticable, ctx context.Con
 	// one this needs — so the failure to roll back is reported rather than swallowed, and the
 	// cookie is never written either way.
 	failed := func(err error) (core.ISession, error) {
+		takeBack()
 		if _, revokeErr := thiz.revoke(session.GetId()); revokeErr != nil {
 			err2.HandleError(fmt.Errorf(
 				"login for user %s failed and the session it had already created (%s) could "+

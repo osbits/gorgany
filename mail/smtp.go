@@ -3,6 +3,7 @@ package mail
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	netmail "net/mail"
@@ -14,6 +15,10 @@ import (
 // answerTimeout is how long the mail server may take over one answer when the caller sets no
 // deadline. RFC 5321 (4.5.3.2) asks a client to wait this long for most commands.
 var answerTimeout = 5 * time.Minute
+
+// implicitTlsPort is the port on which a mail server expects TLS from the first byte (RFC 8314). On
+// the others it says hello in plain text and offers STARTTLS.
+var implicitTlsPort = "465"
 
 // envelopeAddress returns the bare address of "App <app@example.com>". The SMTP commands take
 // nothing else, so a sender or a recipient with a display name was refused by the server. One
@@ -61,6 +66,11 @@ func (thiz MailService) deliver(ctx context.Context, from string, to []string, m
 		return err
 	}
 
+	secured := &tls.Config{ServerName: thiz.host, RootCAs: mailRoots}
+	if thiz.port == implicitTlsPort {
+		conn = tls.Client(conn, secured)
+	}
+
 	client, err := smtp.NewClient(conn, thiz.host)
 	if err != nil {
 		return err
@@ -69,8 +79,8 @@ func (thiz MailService) deliver(ctx context.Context, from string, to []string, m
 	if err := client.Hello("localhost"); err != nil {
 		return err
 	}
-	if ok, _ := client.Extension("STARTTLS"); ok {
-		if err := client.StartTLS(&tls.Config{ServerName: thiz.host}); err != nil {
+	if ok, _ := client.Extension("STARTTLS"); ok && thiz.port != implicitTlsPort {
+		if err := client.StartTLS(secured); err != nil {
 			return err
 		}
 	}
@@ -106,6 +116,10 @@ func (thiz MailService) deliver(ctx context.Context, from string, to []string, m
 	_ = client.Quit()
 	return nil
 }
+
+// mailRoots are the authorities a server's certificate is checked against, the system's when nil. A
+// test sets its own.
+var mailRoots *x509.CertPool
 
 // answeringConn gives every read and write answerTimeout to finish.
 type answeringConn struct{ net.Conn }

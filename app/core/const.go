@@ -103,6 +103,7 @@ var (
 	// MethodNotAllowedHttpStatus is what the router answers a method mismatch with.
 	// chi's default was a bare 405 with no body (C2).
 	MethodNotAllowedHttpStatus = HttpStatus{Status: 405, Code: "METHOD_NOT_ALLOWED"}
+	ConflictHttpStatus         = HttpStatus{Status: 409, Code: "CONFLICT"}
 	ValidationHttpStatus       = HttpStatus{Status: 422, Code: "VALIDATION"}
 	InternalErrorHttpStatus    = HttpStatus{Status: 500, Code: "INTERNAL_ERROR"}
 )

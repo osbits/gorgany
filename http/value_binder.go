@@ -239,22 +239,24 @@ func (b valueBinder) setStruct(field reflect.Value, key string, value any) error
 }
 
 // setNullable binds a single value to one of the sql.Null types, or a field.NullField around one:
-// to the value it holds, which makes it valid. An object still names its fields one by one.
+// to the value it holds, which makes it valid. An object names the fields of a sql.Null type one
+// by one. For a NullField it is the value, as a NullField is written; {"v": …, "valid": …}, which
+// was the only way before, is still read.
 //
 // Empty text is no value in a form, where it is what an empty input sends, and never a date.
 func (b valueBinder) setNullable(field reflect.Value, key string, value any) (bool, error) {
-	holder := field
+	holder, isNullField := field, false
 	if t := field.Type(); t.PkgPath() == nullFieldPackage && strings.HasPrefix(t.Name(), "NullField[") {
-		holder = field.Field(0)
+		holder, isNullField = field.Field(0), true
 	}
 	if t := holder.Type(); t.PkgPath() != "database/sql" || t.NumField() != 2 || t.Field(1).Name != "Valid" {
 		return false, nil
 	}
-	if _, isObject := asObject(value); isObject {
+	held, valid := holder.Field(0), holder.Field(1)
+	if object, isObject := asObject(value); isObject && (!isNullField || b.namesNullFields(object, held.Type())) {
 		return false, nil
 	}
 
-	held, valid := holder.Field(0), holder.Field(1)
 	field.Set(reflect.Zero(field.Type()))
 	isDate, _, _ := isTimeLikeType(held.Type(), b.tag)
 	if value == nil || value == "" && (b.form || isDate) {
@@ -268,6 +270,23 @@ func (b valueBinder) setNullable(field reflect.Value, key string, value any) (bo
 	}
 	valid.SetBool(true)
 	return true, nil
+}
+
+// namesNullFields reports whether object is {"v": …, "valid": …} for a NullField that holds a
+// value of type held, and not a value with members of these names.
+func (b valueBinder) namesNullFields(object map[string]any, held reflect.Type) bool {
+	_, hasValue := object["v"]
+	_, hasValid := object["valid"]
+	if !hasValue || !hasValid || len(object) != 2 {
+		return false
+	}
+	if util.IndirectType(held).Kind() != reflect.Struct {
+		return true
+	}
+	fields := getTypeInfo(held, b.tag).fields
+	_, ownValue := fields["v"]
+	_, ownValid := fields["valid"]
+	return !ownValue && !ownValid
 }
 
 func (b valueBinder) setPrimitive(field reflect.Value, key string, value any) error {

@@ -8,6 +8,7 @@ import (
 	netmail "net/mail"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/stretchr/testify/assert"
@@ -370,4 +371,30 @@ func TestBuildBodyWithoutBodyOrAttachments(t *testing.T) {
 
 	_, err = netmail.ReadMessage(bytes.NewReader(body))
 	assert.NoError(t, err)
+}
+
+// TestAMessageHasADateAndAnIdentifier: neither was sent, and a receiving server counts that as a
+// sign of spam.
+func TestAMessageHasADateAndAnIdentifier(t *testing.T) {
+	for sender, domain := range map[string]string{
+		"app@example.com": "example.com", "The App <app@mail.example.com>": "mail.example.com",
+		`"a@evil.com> X"@example.com`: "example.com", "app@bücher.example": "localhost", "app": "localhost",
+	} {
+		service := testService()
+		service.sender = sender
+		ids := map[string]bool{}
+		for range 2 {
+			body, err := service.buildBody(context.Background(), plainMail())
+			assert.NoError(t, err)
+			message, err := netmail.ReadMessage(bytes.NewReader(body))
+			assert.NoError(t, err)
+			date, err := message.Header.Date()
+			assert.NoError(t, err)
+			assert.WithinDuration(t, time.Now(), date, time.Minute)
+			id := message.Header.Get("Message-ID")
+			assert.Regexp(t, `^<[0-9a-f]{32}@`+domain+`>$`, id)
+			ids[id] = true
+		}
+		assert.Len(t, ids, 2, sender)
+	}
 }

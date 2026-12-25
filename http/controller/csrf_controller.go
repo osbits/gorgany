@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"errors"
+
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/osbits/gorgany/v2/auth"
 	grghttp "github.com/osbits/gorgany/v2/http"
@@ -150,6 +152,16 @@ func (thiz CsrfController) Token(message core.HttpMessage) {
 		// (session_middleware.go:84), including the Set-Cookie that binds it. The endpoint
 		// now works wherever it is mounted, which is what "registered by default" has to mean.
 		created, err := strategy.NewSessionWithoutUser(message.Context())
+		if errors.Is(err, auth.ErrReplacedByLogin) {
+			// The token of a session before the login would be refused. The next request carries
+			// the cookie of the login and is given the right one.
+			message.Response().SetHeader("Retry-After", "1")
+			message.Response().JSON(
+				dto.ReturnObject(nil, core.ConflictHttpStatus,
+					"The session was just replaced by a login; ask for the token again"),
+				core.ConflictHttpStatus.Status)
+			return
+		}
 		if err != nil {
 			message.Response().JSON(
 				dto.ReturnObject(nil, core.InternalErrorHttpStatus, "Could not start a session"),

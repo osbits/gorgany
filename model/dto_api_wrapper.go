@@ -252,14 +252,10 @@ func (thiz *ApiReturnObject) buildBodyElementWithin(element reflect.Value, inher
 		}
 
 		// An embed with a list of its own is inlined under that list. A named field of such a
-		// type is an ordinary field, built further down; it used to be dropped here.
-		//
-		// So is an embed with a name in its json tag, as encoding/json has it. The ones whose
-		// list this function always found were inlined in spite of the tag, and clients read
-		// them that way, so those stay.
+		// type is an ordinary field, built further down; it used to be dropped here. So is an
+		// embed with a name in its json tag, as encoding/json has it.
 		embedType := util.IndirectType(rtField.Type)
-		if rtField.Anonymous && embedType.Kind() == reflect.Struct && isLimited(embedType) &&
-			(!tag.HasName || rtField.Type.Implements(limitedFieldsType)) {
+		if rtField.Anonymous && embedType.Kind() == reflect.Struct && isLimited(embedType) && !tag.HasName {
 			embed := util.IndirectValue(rvField)
 			if !embed.IsValid() {
 				continue // a nil pointer contributes nothing
@@ -310,7 +306,7 @@ func (thiz *ApiReturnObject) buildBodyElementWithin(element reflect.Value, inher
 			}
 		}
 
-		if !allows(rtField.Name) {
+		if !allows(rtField.Name) && !inheritsListOf(rtField, rvField, allowedFields) {
 			continue
 		}
 

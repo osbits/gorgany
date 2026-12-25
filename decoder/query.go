@@ -7,87 +7,80 @@ import (
 	"strconv"
 )
 
+// maxIndex and maxElements bound the lists a request can ask for. The index is the client's, and
+// a list is as long as its highest index says.
+const (
+	maxIndex    = 999
+	maxElements = 10_000
+)
+
+// indexedKey is items[0][name], one member of one element of a collection.
+var indexedKey = regexp.MustCompile(`(.+)\[(\d+)\]\[(.+)\]`)
+
+// ParseUrlValues turns the values of a query string or a form into text, lists of text, and
+// collections: items[0][name]=a&items[1][name]=b is a list of two maps. An index goes up to 999.
 func ParseUrlValues(params url.Values) (QueryParams, error) {
 	processedParams := QueryParams{}
 
-	regExp := regexp.MustCompile("(.+)\\[(\\d)\\]\\[(.+)\\]")
-
-	elementsCount := make(map[string]int)
-	for key := range params {
-		if !regExp.MatchString(key) {
+	type member struct {
+		index int
+		name  string
+		value []string
+	}
+	collections := make(map[string][]member)
+	lengths := make(map[string]int)
+	elements := 0
+	for key, values := range params {
+		parsed := indexedKey.FindStringSubmatch(key)
+		if parsed == nil {
 			continue
 		}
-
-		parsed := regExp.FindStringSubmatch(key)
-		if len(parsed) != 4 {
-			continue
-		}
-
-		elementName := parsed[1]
+		collection := parsed[1]
 		index, err := strconv.Atoi(parsed[2])
-		if err != nil {
-			return nil, err
+		if err != nil || index > maxIndex {
+			return nil, fmt.Errorf("query: the index of parameter %q is over %d", key, maxIndex)
 		}
-		if elementsCount[elementName] < index+1 {
-			elementsCount[elementName] = index + 1
+		if length := index + 1; length > lengths[collection] {
+			if elements += length - lengths[collection]; elements > maxElements {
+				return nil, fmt.Errorf("query: collections with more than %d elements in all", maxElements)
+			}
+			lengths[collection] = length
+		}
+		collections[collection] = append(collections[collection], member{index, parsed[3], values})
+	}
+
+	for key, values := range params {
+		if indexedKey.MatchString(key) {
+			continue
+		}
+		if len(values) == 1 && values[0] == "" {
+			continue
+		}
+		if _, ok := collections[key]; ok {
+			return nil, fmt.Errorf("query: parameter %q is given as a value, so it cannot also be an indexed collection", key)
+		}
+		if len(values) == 1 {
+			processedParams[key] = values[0]
+		} else {
+			processedParams[key] = values
 		}
 	}
 
-	for key, param := range params {
-		var value any
-		if len(param) == 1 {
-			value = param[0]
-		} else {
-			value = param
-		}
-
-		if !regExp.MatchString(key) {
-			if str, ok := value.(string); ok && str == "" {
-				continue
+	for collection, members := range collections {
+		list := make([]map[string]string, lengths[collection])
+		for _, member := range members {
+			if len(member.value) != 1 {
+				return nil, fmt.Errorf("query: parameter %q[%d].%s must be a string, got %T",
+					collection, member.index, member.name, member.value)
 			}
-			processedParams[key] = value
-			continue
+			if list[member.index] == nil {
+				list[member.index] = make(map[string]string)
+			}
+			if member.value[0] != "" {
+				list[member.index][member.name] = member.value[0]
+			}
 		}
-
-		parsed := regExp.FindStringSubmatch(key)
-		if len(parsed) != 4 {
-			continue
-		}
-
-		elementName := parsed[1]
-		index, err := strconv.Atoi(parsed[2])
-		if err != nil {
-			return nil, err
-		}
-
-		key := parsed[3]
-		if processedParams[elementName] == nil {
-			processedParams[elementName] = make([]map[string]string, elementsCount[elementName])
-		}
-
-		// These three assertions were unchecked and are reached straight from the
-		// query string, so a request could pick the shape that panicked. The
-		// `// todo: Test it` on the value assertion had been there since it was
-		// written.
-		elements, ok := processedParams[elementName].([]map[string]string)
-		if !ok {
-			return nil, fmt.Errorf(
-				"query: parameter %q was already decoded as %T, so it cannot also be an indexed collection",
-				elementName, processedParams[elementName])
-		}
-		if elements[index] == nil {
-			elements[index] = make(map[string]string)
-		}
-
-		stringValue, ok := value.(string)
-		if !ok {
-			return nil, fmt.Errorf(
-				"query: parameter %q[%d].%s must be a string, got %T",
-				elementName, index, key, value)
-		}
-		if stringValue != "" {
-			elements[index][key] = stringValue
-		}
+		processedParams[collection] = list
 	}
 
 	return processedParams, nil

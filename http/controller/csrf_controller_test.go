@@ -551,3 +551,29 @@ func withStorageConfigured(t *testing.T) {
 	viper.Set("auth.session.storage", "database")
 	t.Cleanup(func() { viper.Set("auth.session.storage", previous) })
 }
+
+type loggedInElsewhere struct{ core.IAuthStrategy }
+
+func (loggedInElsewhere) CurrentSession(context.Context) core.ISession { return nil }
+func (loggedInElsewhere) NewSessionWithoutUser(context.Context) (core.ISession, error) {
+	return nil, auth.ErrReplacedByLogin
+}
+
+type fixedStrategy struct {
+	core.IAuthContext
+	strategy core.IAuthStrategy
+}
+
+func (c fixedStrategy) ResolveAuthStrategyByContext(context.Context) core.IAuthStrategy {
+	return c.strategy
+}
+
+// TestATokenAskedForDuringALogin: the client is told to ask again, not that the server failed.
+func TestATokenAskedForDuringALogin(t *testing.T) {
+	controller := controllerWith(nil)
+	controller.AuthContext = fixedStrategy{strategy: loggedInElsewhere{}}
+	message := newStubMessage()
+	controller.Token(message)
+	assert.Equal(t, http.StatusConflict, message.rec.status)
+	assert.Equal(t, "1", message.res.Header().Get("Retry-After"))
+}

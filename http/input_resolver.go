@@ -24,7 +24,6 @@ func (thiz *InputResolver) Resolve() ([]reflect.Value, error) {
 	indexOfPrimitiveArguemnt := 0
 	for i := 0; i < thiz.ReflectedHandler.Type().NumIn(); i++ {
 		in := thiz.ReflectedHandler.Type().In(i)
-		argTypeName := in.String()
 
 		if in.Implements(reflect.TypeOf((*core.HttpMessage)(nil)).Elem()) {
 			args = append(args, reflect.ValueOf(thiz.Message))
@@ -34,14 +33,14 @@ func (thiz *InputResolver) Resolve() ([]reflect.Value, error) {
 		reflectedInValue := reflect.New(in)
 		arg := reflectedInValue.Interface()
 
-		switch argTypeName {
-		case "string", "bool", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "float32", "float64":
-			if len(pathParams) < indexOfPrimitiveArguemnt {
-				continue
+		switch {
+		case isPrimitiveParameter(in):
+			if len(pathParams) <= indexOfPrimitiveArguemnt {
+				return nil, fmt.Errorf("handler %s takes parameter %d of type %s from the path, which has %d parameters",
+					thiz.ReflectedHandler.Type(), i, in, len(pathParams))
 			}
 			param := pathParams[indexOfPrimitiveArguemnt]
-			var err error
-			arg, err = util.ResolvePrimitive(in.Kind(), param)
+			resolved, err := util.ResolvePrimitive(in.Kind(), param)
 			if err != nil {
 				parseError := &error2.InputParamParseError{}
 				if errors.As(err, &parseError) {
@@ -50,6 +49,9 @@ func (thiz *InputResolver) Resolve() ([]reflect.Value, error) {
 				return nil, err
 			}
 			indexOfPrimitiveArguemnt++
+			// The type may be one of the application's own, such as type UserID string.
+			args = append(args, reflect.ValueOf(resolved).Convert(in))
+			continue
 		default:
 			// Both of the checks below used to log a warning and carry on, and both
 			// then panicked a line or two later.

@@ -294,3 +294,28 @@ func TestAnOwnerRuleIsDecidedForEachItem(t *testing.T) {
 		"one list for every row cannot name a field that depends on the row")
 	assert.Equal(t, []string{"id"}, rbac.GetInheritedFieldPermissions(ctx, "read"))
 }
+
+// TestASortIsCheckedAgainstTheModel: NewSortParam takes any name, and PostgreSQL reads the name of
+// the table as the whole row.
+func TestASortIsCheckedAgainstTheModel(t *testing.T) {
+	config := NewAccessControlConfig()
+	config.AllowGuestAccess = true
+	config.AddDomainOperation("sort", OperationConfig{Allowed: true})
+	config.AddFieldAccess("Score", map[string]OperationConfig{"sort": {Deny: true}})
+	rbac := NewRoleBasedAccessControl(config, nil)
+
+	for name, column := range map[string]string{"TenantID": "tenant_id", "tenant_id": "tenant_id", "Name": "name"} {
+		sort, err := NewSortParamWithAccess(name, "desc", &filteredRow{}, rbac, context.Background())
+		require.NoError(t, err, name)
+		assert.Equal(t, SortParam{Field: column, Order: "desc"}, sort)
+	}
+	for _, name := range []string{"", "filtered_rows", "nope", "company.name", "Score", "score"} {
+		_, err := NewSortParamWithAccess(name, "asc", &filteredRow{}, rbac, context.Background())
+		assert.Error(t, err, name)
+	}
+	_, err := NewSortParamWithAccess("name", "asc", 5, nil, context.Background())
+	assert.Error(t, err, "not a model")
+
+	_, err = NewFilter("score", ">", "NaN", &filteredRow{})
+	assert.Error(t, err)
+}

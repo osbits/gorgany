@@ -115,3 +115,29 @@ func TestAUserWhoKeepsWorkingKeepsTheCookie(t *testing.T) {
 		session.lastActivity = now
 	}
 }
+
+type loggedInElsewhere struct{ *fakeAuthStrategy }
+
+func (loggedInElsewhere) NewSessionWithoutUser(context.Context) (core.ISession, error) {
+	return nil, auth.ErrReplacedByLogin
+}
+
+type fixedAuthContext struct {
+	core.IAuthContext
+	strategy core.IAuthStrategy
+}
+
+func (c fixedAuthContext) ResolveAuthStrategyByContext(context.Context) core.IAuthStrategy {
+	return c.strategy
+}
+
+// TestARequestDuringALoginIsServed: it has no session, and gets none.
+func TestARequestDuringALoginIsServed(t *testing.T) {
+	middleware, strategy := sessionMiddlewareWith(nil)
+	middleware.AuthContext = fixedAuthContext{strategy: loggedInElsewhere{strategy}}
+	message := newMessage(http.MethodGet, "/", nil)
+	served := false
+	middleware.Handle(func(core.HttpMessage) { served = true })(message)
+	assert.True(t, served)
+	assert.Empty(t, message.recorded.Headers.Get(core.CSRFTokenHeader))
+}

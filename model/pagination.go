@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -299,7 +300,7 @@ func parseFilterValue(f *schema.Field, field string, raw any) (any, error) {
 		return v, nil
 	case schema.Float:
 		v, err := strconv.ParseFloat(value, 64)
-		if err != nil {
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 			return nil, fmt.Errorf("Filter: Field(%s) is float, but value(%s) is not float", field, value)
 		}
 		return v, nil
@@ -433,6 +434,32 @@ func (thiz SortParam) GetOrder() string {
 	return thiz.Order
 }
 
+// NewSortParamWithAccess creates a sort on a field of the model domain, named by its Go name or its
+// column, that accessControl lets the caller of ctx sort by. It is to a sort what
+// NewFilterWithAccess is to a filter: NewSortParam knows no model, and takes any name. PostgreSQL
+// reads the name of a table as the whole row.
+func NewSortParamWithAccess(field string, order string, domain any, accessControl AccessControl, ctx context.Context) (SortParam, error) {
+	sc := cache.GetDomainSchemeCache().ParseDomain(domain)
+	if sc == nil {
+		return SortParam{}, fmt.Errorf("SortParam: Field %s cannot be checked, %T is not a model", field, domain)
+	}
+	f := sc.LookUpField(field)
+	if f == nil || f.DBName == "" {
+		return SortParam{}, fmt.Errorf("SortParam: Field %s does not exist", field)
+	}
+	if accessControl != nil {
+		for _, name := range filterRuleNames(field, domain, accessControl) {
+			if err := accessControl.ValidateSortAccess(ctx, name); err != nil {
+				return SortParam{}, fmt.Errorf("SortParam: %w", err)
+			}
+		}
+	}
+	return NewSortParam(f.DBName, order)
+}
+
+// NewSortParam creates a sort on a field, whose name is not checked against a model: see
+// NewSortParamWithAccess.
+//
 // Query should look like this sort[0][field]=Email&sort[0][order]=desc&sort[1][field]=Id&sort[1][order]=asc
 func NewSortParam(field string, order string) (SortParam, error) {
 	if field == "" {
@@ -467,8 +494,8 @@ func NewPaginationParams(page int, pageSize int, sortParams []SortParam, filters
 // It is not given the model, so it cannot tell a column from another name. A qualified name
 // that no field rule mentions is therefore refused: PostgreSQL reads users.quote_literal as a
 // function of the whole row, which no rule on a column covers. Name a joined column in a field
-// rule to allow it, and build filters with NewFilterWithAccess or DomainFilters to have the
-// field checked against the model.
+// rule to allow it, and build filters with NewFilterWithAccess or DomainFilters, and sorts with
+// NewSortParamWithAccess, to have the field checked against the model.
 func NewPaginationParamsWithAccess(page int, pageSize int, sort []SortParam, filters []Filter, accessControl AccessControl, ctx context.Context) (*PaginationParams, error) {
 	// Validate access control for all filters
 	if accessControl != nil {

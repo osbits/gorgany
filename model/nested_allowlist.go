@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"unsafe"
@@ -195,7 +196,8 @@ func zeroFieldsNotIn(v reflect.Value, allowed []string) error {
 
 	for i := 0; i < v.NumField(); i++ {
 		field := v.Type().Field(i)
-		if !isMarshalled(field) || containsFold(allowed, field.Name) {
+		if !isMarshalled(field) || containsFold(allowed, field.Name) ||
+			parseJSONTag(field).HasName && inheritsListOf(field, v.Field(i), allowed) {
 			continue
 		}
 		value := settable(v.Field(i))
@@ -275,6 +277,21 @@ func allowedFieldsOf(v reflect.Value) (allowed []string) {
 	}()
 
 	return v.Addr().Interface().(core.LimitedFieldsMarshaller).AllowedFields()
+}
+
+// inheritsListOf reports whether allowed, the list of a struct, is the one of its embedded field. A
+// struct without a list of its own has its embed's, as it has its other methods. That list names
+// the embed's fields and not the embed, which would be left out of the response altogether.
+func inheritsListOf(field reflect.StructField, embed reflect.Value, allowed []string) bool {
+	if !field.Anonymous {
+		return false
+	}
+	embed = settable(embed)
+	if embed.Kind() == reflect.Pointer {
+		embed = embed.Elem()
+	}
+	return embed.Kind() == reflect.Struct && isLimited(embed.Type()) &&
+		slices.Equal(allowedFieldsOf(addressable(embed)), allowed)
 }
 
 // isLimited reports whether the struct type t declares an AllowedFields list, on the value or

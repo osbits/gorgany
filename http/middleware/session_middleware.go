@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -115,6 +116,12 @@ func (thiz SessionMiddleware) Handle(next func(core.HttpMessage)) func(core.Http
 
 		// Create a new session
 		newSess, err := strat.NewSessionWithoutUser(ctx)
+		if errors.Is(err, auth.ErrReplacedByLogin) {
+			// Nothing is wrong: the browser logged in while this request was on its way. It is
+			// answered as an anonymous one, without a cookie.
+			next(message)
+			return
+		}
 		if err != nil {
 			err2.HandleError(err)
 			next(message)

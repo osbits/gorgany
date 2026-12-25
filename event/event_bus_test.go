@@ -248,25 +248,58 @@ func TestASubscriberMaySubscribeFromInsideHandle(t *testing.T) {
 
 // ------------------------------------------------------- the documented limit
 
-// TestOneSubscriberPerEventName pins the contract, because "bus" invites the opposite
-// assumption. Subscribing twice to one name replaces the first silently — this is a dispatch
-// table, not fan-out. Pinned so the limitation is visible in the suite rather than
-// discovered when the second subscriber never fires.
-func TestOneSubscriberPerEventName(t *testing.T) {
-	bus := NewEventBus()
-
-	first := &countingSubscriber{}
-	second := &countingSubscriber{}
-
-	require.NoError(t, bus.Subscribe("e", first))
-	require.NoError(t, bus.Subscribe("e", second))
-	require.NoError(t, bus.Publish(context.Background(), "e"))
-
-	assert.Equal(t, int64(0), first.calls.Load(), "the first subscriber is replaced")
-	assert.Equal(t, int64(1), second.calls.Load())
+// hearingSubscriber notes what it is told, after wait when there is one.
+type hearingSubscriber struct {
+	name  string
+	heard chan string
+	wait  chan struct{}
 }
 
-// TestResubscribingCanChangeTheDeliveryMode, a consequence of the same replacement rule.
+func (s *hearingSubscriber) Handle(ctx context.Context) {
+	if s.wait != nil {
+		<-s.wait
+	}
+	s.heard <- fmt.Sprintf("%s%v%v", s.name, core.EventArgs(ctx), ctx.Err())
+}
+
+// TestEverySubscriberHearsAnEvent: a second subscriber took the place of the first without a word,
+// and nobody received the arguments of Publish.
+func TestEverySubscriberHearsAnEvent(t *testing.T) {
+	bus := NewEventBus()
+	heard := make(chan string, 3)
+	first, second := &hearingSubscriber{name: "first", heard: heard}, &hearingSubscriber{name: "second", heard: heard}
+	require.NoError(t, bus.Subscribe("e", first))
+	require.NoError(t, bus.Subscribe("e", second))
+
+	require.NoError(t, bus.Publish(context.Background(), "e", map[string]any{"id": 7}, map[string]any{"by": "ann"}))
+	assert.Equal(t, "first[map[id:7] map[by:ann]]<nil>", <-heard)
+	assert.Equal(t, "second[map[id:7] map[by:ann]]<nil>", <-heard)
+
+	require.NoError(t, bus.Publish(core.WithEventArgs(context.Background(), []map[string]any{{"of": "another event"}}), "e"))
+	assert.Equal(t, "first[]<nil>", <-heard, "an event has its own arguments")
+	<-heard
+
+	bus.Unsubscribe("e")
+	assert.Error(t, bus.Publish(context.Background(), "e"))
+	assert.Empty(t, heard)
+}
+
+// TestAnAsyncSubscriberOutlivesTheRequest: it was handed the context of the request, which is
+// cancelled as soon as the response is written.
+func TestAnAsyncSubscriberOutlivesTheRequest(t *testing.T) {
+	bus := NewEventBus()
+	subscriber := &hearingSubscriber{name: "late", heard: make(chan string, 1), wait: make(chan struct{})}
+	require.NoError(t, bus.SubscribeAsync("e", subscriber))
+
+	request, respond := context.WithCancel(context.WithValue(context.Background(), core.MessageContextKey, "kept"))
+	require.NoError(t, bus.Publish(request, "e", map[string]any{"id": 7}))
+	respond()
+	close(subscriber.wait)
+	assert.Equal(t, "late[map[id:7]]<nil>", <-subscriber.heard)
+	bus.WaitAsync()
+}
+
+// TestResubscribingCanChangeTheDeliveryMode: the same subscriber is not added a second time.
 func TestResubscribingCanChangeTheDeliveryMode(t *testing.T) {
 	bus := NewEventBus()
 	subscriber := &countingSubscriber{}

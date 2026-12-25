@@ -2,6 +2,7 @@ package auth
 
 import (
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -58,6 +59,12 @@ func (thiz *Session) GetItem(key string) string {
 		return value
 	}
 	return ""
+}
+
+func (thiz *Session) attributesCopy() AttributesMap {
+	thiz.mu.Lock()
+	defer thiz.mu.Unlock()
+	return maps.Clone(thiz.attributes)
 }
 
 func (thiz *Session) GetUserId() string {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sync"
 
 	"github.com/osbits/gorgany/v2/app/core"
@@ -19,23 +20,20 @@ type SubscriptionConfig struct {
 func NewEventBus() core.IEventBus {
 	return &EventBus{
 		waitGroup:   new(sync.WaitGroup),
-		subscribers: make(map[string]SubscriptionConfig),
+		subscribers: make(map[string][]SubscriptionConfig),
 	}
 }
 
-// EventBus is a registry of subscribers keyed by event name.
-//
-// Note the shape of the contract, because "bus" invites a different assumption: there is
-// **one subscriber per event name**. Subscribing twice to the same name replaces the first
-// silently — it is a dispatch table, not fan-out. That is what core.IEventBus's signature
-// allows, and it is pinned by a test so the limitation is visible rather than discovered.
+// EventBus is a registry of subscribers keyed by event name. An event goes to every subscriber
+// of its name.
 type EventBus struct {
 	// mutex guards subscribers. It is an RWMutex because Publish only reads, and Publish
 	// is the hot path — every published event took the write lock before, when it took a
 	// lock at all.
-	mutex       sync.RWMutex
-	waitGroup   *sync.WaitGroup
-	subscribers map[string]SubscriptionConfig
+	mutex     sync.RWMutex
+	waitGroup *sync.WaitGroup
+	// The slices are never changed in place: Publish goes through one without the lock.
+	subscribers map[string][]SubscriptionConfig
 }
 
 func (thiz *EventBus) Subscribe(event string, subscriber core.ISubscriber) error {
@@ -59,6 +57,8 @@ func (thiz *EventBus) SubscribeAsync(event string, subscriber core.ISubscriber) 
 // One non-pointer subscriber and every later Subscribe, SubscribeAsync and Unsubscribe
 // blocked forever. Validating first means the locked section cannot return early at all,
 // which is the same reason Container.storeBinding exists.
+//
+// A subscriber that is subscribed again stays one, and gets the new delivery.
 func (thiz *EventBus) subscribe(event string, subscriber core.ISubscriber, async bool) error {
 	if err := validateSubscriber(subscriber); err != nil {
 		return err
@@ -67,10 +67,16 @@ func (thiz *EventBus) subscribe(event string, subscriber core.ISubscriber, async
 	thiz.mutex.Lock()
 	defer thiz.mutex.Unlock()
 
-	thiz.subscribers[event] = SubscriptionConfig{
-		subscriber: subscriber,
-		async:      async,
+	config := SubscriptionConfig{subscriber: subscriber, async: async}
+	subscribed := slices.Clone(thiz.subscribers[event])
+	for i := range subscribed {
+		if subscribed[i].subscriber == subscriber {
+			subscribed[i] = config
+			thiz.subscribers[event] = subscribed
+			return nil
+		}
 	}
+	thiz.subscribers[event] = append(subscribed, config)
 
 	return nil
 }
@@ -92,7 +98,12 @@ func validateSubscriber(subscriber core.ISubscriber) error {
 	return nil
 }
 
-// Publish dispatches an event to its subscriber.
+// Publish dispatches an event to its subscribers, in the order they subscribed. They read args with
+// core.EventArgs.
+//
+// An asynchronous subscriber outlives the call, and so its context is not cancelled with ctx. The
+// context of a request is, as soon as the response is written, and the subscriber's queries
+// failed then.
 //
 // The map read used to happen with no lock held at all, while every write held one — a data
 // race the race detector reports at event_bus.go:40 against :67. On a Go map that can
@@ -103,30 +114,31 @@ func validateSubscriber(subscriber core.ISubscriber) error {
 // every publish behind the slowest handler, and a handler that subscribes or unsubscribes
 // would deadlock — the mistake this file already made once, and the one Container.bind made.
 func (thiz *EventBus) Publish(ctx context.Context, event string, args ...map[string]any) error {
-	subscriptionConfig, ok := thiz.lookup(event)
-	if !ok {
+	subscribed := thiz.lookup(event)
+	if len(subscribed) == 0 {
 		return fmt.Errorf("event_bus: subscription `%s` not found", event)
 	}
 
-	// subscriber is typed core.ISubscriber on the way in and validated at subscribe time,
-	// so there is nothing left to assert here. The previous
-	// `subscriberRaw.(core.ISubscriber)` was a no-op on a value that already had that type.
-	if subscriptionConfig.async {
-		thiz.doPublishAsync(ctx, subscriptionConfig.subscriber)
-		return nil
+	if ctx == nil { // it was passed on as it is before
+		ctx = context.Background()
 	}
-
-	thiz.doPublish(ctx, subscriptionConfig.subscriber)
+	ctx = core.WithEventArgs(ctx, args)
+	for _, config := range subscribed {
+		if config.async {
+			thiz.doPublishAsync(context.WithoutCancel(ctx), config.subscriber)
+		} else {
+			config.subscriber.Handle(ctx)
+		}
+	}
 	return nil
 }
 
-// lookup reads one subscription under the read lock.
-func (thiz *EventBus) lookup(event string) (SubscriptionConfig, bool) {
+// lookup reads the subscriptions of one event under the read lock.
+func (thiz *EventBus) lookup(event string) []SubscriptionConfig {
 	thiz.mutex.RLock()
 	defer thiz.mutex.RUnlock()
 
-	config, ok := thiz.subscribers[event]
-	return config, ok
+	return thiz.subscribers[event]
 }
 
 func (thiz *EventBus) Unsubscribe(key string) {
@@ -138,10 +150,6 @@ func (thiz *EventBus) Unsubscribe(key string) {
 
 func (thiz *EventBus) WaitAsync() {
 	thiz.waitGroup.Wait()
-}
-
-func (thiz *EventBus) doPublish(ctx context.Context, subscriber core.ISubscriber) {
-	subscriber.Handle(ctx)
 }
 
 func (thiz *EventBus) doPublishAsync(ctx context.Context, subscriber core.ISubscriber) {

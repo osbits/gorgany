@@ -80,6 +80,64 @@ func TestAnEmbedWithAJSONNameIsAField(t *testing.T) {
 	assert.NotContains(t, bodyWritten(t, anyField{hidden}), "a1", "the list does not name the author")
 }
 
+type ListedAuthor struct{ ID, Name, Secret string }
+
+func (ListedAuthor) AllowedFields() []string          { return []string{"ID", "Name"} }
+func (ListedAuthor) AllowedProtectedFields() []string { return nil }
+
+type postOfListedAuthor struct {
+	ListedAuthor `json:"author"`
+	ID           string `json:"id"`
+}
+
+func (postOfListedAuthor) AllowedFields() []string          { return []string{"*"} }
+func (postOfListedAuthor) AllowedProtectedFields() []string { return nil }
+
+type postHidingItsAuthor struct {
+	ListedAuthor `json:"author"`
+	ID           string `json:"id"`
+}
+
+func (postHidingItsAuthor) AllowedFields() []string          { return []string{"ID"} }
+func (postHidingItsAuthor) AllowedProtectedFields() []string { return nil }
+
+// listingNothing has no list of its own, and so the one of its author.
+type listingNothing struct {
+	ListedAuthor `json:"author"`
+	Note         string `json:"note"`
+}
+
+type listingNothingByPointer struct {
+	*EmbeddedAuthor `json:"author"`
+	Note            string `json:"note"`
+}
+
+// TestAListOnTheValueMakesNoDifference: an embed whose AllowedFields is declared on the value was
+// inlined although its tag names it, and overwrote the id of the DTO around it.
+func TestAListOnTheValueMakesNoDifference(t *testing.T) {
+	author := ListedAuthor{"a1", "Ann", "SECRET"}
+	for _, wrap := range []func(any) (any, string){
+		func(dto any) (any, string) { return dto, "%s" },
+		func(dto any) (any, string) { return anyField{[]any{dto}}, `{"items":[%s]}` },
+	} {
+		for want, dto := range map[string]any{
+			`{"id":"p1","author":{"ID":"a1","Name":"Ann"}}`: postOfListedAuthor{author, "p1"},
+			`{"id":"p1"}`:                                     postHidingItsAuthor{author, "p1"},
+			`{"author":{"ID":"a1","Name":"Ann"}}`:             listingNothing{author, "private"},
+			`{"author":{"id":"a1","name":"Ann","secret":""}}`: listingNothingByPointer{&EmbeddedAuthor{"a1", "Ann", "SECRET"}, "private"},
+			`{}`: listingNothingByPointer{nil, "private"},
+		} {
+			body, format := wrap(dto)
+			written := bodyWritten(t, body)
+			assert.NotContains(t, written, "SECRET")
+			assert.NotContains(t, written, "private")
+			if format == "%s" {
+				assert.JSONEq(t, want, written)
+			}
+		}
+	}
+}
+
 // strictStatus is an enum that refuses to write a value it does not know, "" included.
 type strictStatus string
 

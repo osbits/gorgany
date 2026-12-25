@@ -1,6 +1,7 @@
 package util
 
 import (
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -175,7 +176,9 @@ type FloatResolver struct {
 func (thiz FloatResolver) Resolve(kind reflect.Kind, value string) (any, error) {
 	var arg any
 	val, err := strconv.ParseFloat(value, kindBits(kind))
-	if err != nil {
+	// ParseFloat reads "NaN" and "Inf" too. Neither compares or adds up like a number, and
+	// encoding/json cannot write them.
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
 		return nil, err2.NewInputParamParseError(value, kind.String())
 	}
 	reflectedValue := reflect.ValueOf(val)
