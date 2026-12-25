@@ -9,6 +9,66 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.9.1] - 2026-12-25
+
+A bug fix release, with some hardening. A logged value can no longer pass for a log entry of its own,
+the rules of embedded structs next to each other are all checked, and `Save` stores an entity that was
+given a new key. Command flags may be of every basic type. No API is removed, and no configuration or
+database migration is needed, but some requests that passed by mistake are answered with a 422, and a
+log entry of several lines looks different. Read the
+[2.9.1 migration guide](MIGRATION_v2.md#57-upgrading-to-v291) before deploying.
+
+### Security
+
+- A value from a request can no longer pass for a log entry of its own. In the default logger a line
+  break continues the entry on an indented line, and other control characters, among them those that
+  change the direction of text, are written as escape sequences. Codes that colour text still work, and
+  end with their entry. Entries written at the same moment keep their own level and place in the code.
+  **Upgrade note:** a stack trace in the log is indented by a tab.
+- Where two embedded structs have a field of the same Go name, the `validate` rules of both apply if a
+  request can fill both, by the json names or by the scheme names, whichever the DTO is read by. Those of
+  the second were skipped. **Upgrade note:** such a request can get a 422 now.
+- `ValidateStruct` returns an error that names the field for a value that contains itself. It ended the
+  process with a stack overflow.
+- A server that is started without `MODE` says in the log that it runs in development mode, in which
+  the answer to a failed request holds the error and a stack trace.
+- The image that publishes a release accepts only the host keys GitHub publishes, and the workflows run
+  actions and tools of a fixed version. [SECURITY.md](SECURITY.md) says how to report a vulnerability.
+
+### Fixed
+
+**ORM**
+
+- `Save` inserts an entity that was given another key since it was read, if no row has that key. It
+  sent an `UPDATE` that matched nothing, and reported success. A model that soft-deletes still gets
+  `ErrRowGone`.
+- A model with no column but a generated key can be created on Postgres. The `INSERT` was not valid
+  SQL; it is `INSERT INTO ... DEFAULT VALUES` now.
+- `orm.Transaction` recognises its session behind an executor of yours that embeds
+  `core.IQueryExecutor`, to log the statements for example. After a rollback, the next save of the same
+  entities stored nothing, and reported success.
+- A related row that no `UPDATE` can address, because a part of its composite key is zero, is refused
+  before anything is written, and not after the row of its owner was.
+
+**Commands**
+
+- Flags may be of any integer or float type, or one of your own based on it, a `time.Duration`, or an
+  `encoding.TextUnmarshaler`. A default may contain `=`, and a description `name=`.
+- A flag whose value breaks its `validate` rule is named in the error. A flag that cannot be read, or has
+  a default that does not fit, is named in the panic at the start.
+
+**Logging**
+
+- `Panic` and `Panicf` write their entry, with level and place, before they panic.
+- The framework no longer writes colour codes into the log.
+
+**Testing**
+
+- Under `testsupport.IsolateByRollback`, `Database.Session()` is the test's transaction. It was a
+  connection of its own, whose rows stayed, and which did not see those of the test. **Upgrade note:**
+  on SQL Server a statement that fails ends the whole transaction of the test: see
+  [TESTING.md](docs/TESTING.md).
+
 ## [2.9.0] - 2026-12-25
 
 The ORM stores what the struct says. Relations are saved once, with their keys, and only where

@@ -1,8 +1,10 @@
 # Migrating an app to gorgany v2
 
-> **Already on v2?** Read [§56: Upgrading to v2.9.0](#56-upgrading-to-v290) for soft deletes, the
-> clauses of an `UPDATE` or `DELETE` that count now, and how relations are saved. Coming from an
-> earlier v2 release, read [§55: Upgrading to v2.8.2](#55-upgrading-to-v282) for the event
+> **Already on v2?** Read [§57: Upgrading to v2.9.1](#57-upgrading-to-v291) for the validation of
+> embedded structs and what the log looks like. Coming from an earlier v2 release, read
+> [§56: Upgrading to v2.9.0](#56-upgrading-to-v290) for soft deletes, the clauses of an `UPDATE` or
+> `DELETE` that count now, and how relations are saved,
+> [§55: Upgrading to v2.8.2](#55-upgrading-to-v282) for the event
 > subscribers and jobs that start to run, the timeouts that are read as seconds, and the requests
 > that are answered differently,
 > [§54: Upgrading to v2.8.1](#54-upgrading-to-v281) for the security release's stricter
@@ -5123,6 +5125,81 @@ go test ./...
 
 Then, on a copy of your data, save an entity with each kind of relation you use and compare the rows,
 delete an entity of a soft-deleting model, and run your clean-up jobs.
+
+## 57. Upgrading to v2.9.1
+
+v2.9.1 contains fixes only. It removes no API and needs no configuration and no database/schema
+migration; coming from a release before v2.9.0, read §56 as well. Most applications only have to
+update. The parts below matter if you use what they name.
+
+### Build and deployment requirements
+
+The toolchain and the dependencies are those of v2.9.0.
+
+```bash
+go get github.com/osbits/gorgany/v2@v2.9.1
+go mod tidy
+```
+
+Commit `go.mod` and `go.sum`, then rebuild and redeploy the server, CLI and worker
+binaries/images.
+
+### Set `MODE` in production
+
+Without the environment variable `MODE` a server runs in development mode, as before, and answers a
+failed request with the error and a stack trace. It logs a warning at the start now. If you see it in
+production, set `MODE=prod`.
+
+### Validation of embedded structs (behaviour)
+
+Where two embedded structs have a field of the same Go name under different json or scheme names, a
+request can fill both, and the `validate` rules of both apply. Those of the second were skipped:
+
+```go
+type Transfer struct {
+	Sender           // Name string `json:"sender_name" validate:"required"`
+	Receiver         // Name string `json:"receiver_name" validate:"required"`
+}
+```
+
+A request without `receiver_name` is a 422 now. Look for such DTOs, and check that your clients send
+what the rules ask for. Only the names count that the DTO is read by: the json names if its
+`ContentType` is `core.ApplicationJson`, the scheme names for a form or a query string. If the two fields
+share that name, no request can fill the second, and its rules are left out as before. So is a field that
+an outer struct declares again.
+
+### Saving an entity under another key (behaviour)
+
+`Save` of an entity that you read and then gave another key inserts it if no row has that key, as a
+related entity has been since v2.9.0. It wrote nothing before, and returned no error. The row the entity
+was read from stays, but the related rows it holds belong to the new one, as before. `Update` still never
+inserts, and a model that soft-deletes still gets `ErrRowGone`.
+
+### Log output
+
+If you parse the log, or alert on it: a stack trace, and any other text of several lines, is one entry
+whose further lines start with a tab. A control character in a message is written as an escape sequence,
+such as `\r`. Only the codes that colour text still work, and end with their entry. The framework's own
+are gone from `Server is running on port :8080`, `Successfully validated` and `Error in ...`.
+
+### Tests under rollback isolation
+
+This only concerns test suites that use `testsupport.IsolateByRollback`. `db.Session()` is the test's
+transaction there, as documented:
+
+- Rows a test wrote through it are gone afterwards. A test that relied on those of an earlier one has to
+  write them itself.
+- On SQL Server a statement that fails, such as a duplicate key, ends the transaction, and so does a
+  statement cut off by its context on every engine. Use `IsolateByTruncation` for a test that goes on
+  after one.
+
+### Upgrade checks
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+```
 
 ---
 
