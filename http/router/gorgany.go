@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"reflect"
 	"regexp"
 	"sort"
@@ -402,12 +403,7 @@ func (r *ChiRouterAdapter) registerPreflight(pattern string, method string) {
 func (r *ChiRouterAdapter) adaptFilter(cfg core.IMiddlewareConfig) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			path := req.URL.Path
-
-			isAnyExcludeSuitable := util.ContainsByClosure(cfg.GetExcludePatterns(), func(exclude string) bool {
-				return matches(exclude, path)
-			})
-			if matches(cfg.GetPattern(), path) && !isAnyExcludeSuitable {
+			if filterApplies(cfg, req.URL.Path) {
 				msgRaw := req.Context().Value(core.FullMessageInstanceContextKey)
 
 				var msg core.HttpMessage
@@ -479,6 +475,42 @@ func matchesPattern(pattern, routePattern string) bool {
 	}
 
 	return pattern == normalized
+}
+
+// filterApplies reports whether a filter runs for a request path.
+//
+// A path has more than one spelling. chi routes the one that was sent, and PublicController and
+// SpaController serve the file it cleans up to, so a filter that looked only at the path as
+// sent could be walked around: /public//invoices/7.txt and /public/x/../invoices/7.txt are the
+// invoice that a filter on /public/invoices/** guards. So the filter runs when any spelling
+// matches its pattern, and is skipped only when every spelling is excluded.
+func filterApplies(cfg core.IMiddlewareConfig, requestPath string) bool {
+	canonical := path.Clean(requestPath)
+	bare := canonical
+	if strings.HasSuffix(requestPath, "/") && !strings.HasSuffix(canonical, "/") {
+		canonical += "/"
+	}
+
+	pattern := cfg.GetPattern()
+	if !matchesSubtree(pattern, requestPath) && !matchesSubtree(pattern, canonical) && !matchesSubtree(pattern, bare) {
+		return false
+	}
+
+	excluded := func(spelling string) bool {
+		return util.ContainsByClosure(cfg.GetExcludePatterns(), func(exclude string) bool {
+			return matches(exclude, spelling)
+		})
+	}
+	return !excluded(requestPath) || !excluded(canonical)
+}
+
+// matchesSubtree is matches with the root of a "/admin/**" subtree included, as matchesPattern
+// includes it for middleware that is not a filter. A filter on /admin/** left /admin open.
+//
+// Excludes keep to matches: "/admin/login/**" never excluded /admin/login itself, and starting
+// to would switch a filter off where it runs today.
+func matchesSubtree(pattern, path string) bool {
+	return matches(pattern, path) || strings.HasSuffix(pattern, "/**") && path == strings.TrimSuffix(pattern, "/**")
 }
 
 func matches(pattern, path string) bool {
