@@ -1,8 +1,11 @@
 # Migrating an app to gorgany v2
 
-> **Already on v2?** Read [§54: Upgrading to v2.8.1](#54-upgrading-to-v281) for the security
-> release's stricter allowlists, filters and access rules. Coming from an earlier v2 release,
-> read [§53: Upgrading to v2.8.0](#53-upgrading-to-v280) for the reverse-proxy setting and
+> **Already on v2?** Read [§55: Upgrading to v2.8.2](#55-upgrading-to-v282) for the event
+> subscribers and jobs that start to run, the timeouts that are read as seconds, and the requests
+> that are answered differently. Coming from an earlier v2 release, read
+> [§54: Upgrading to v2.8.1](#54-upgrading-to-v281) for the security release's stricter
+> allowlists, filters and access rules,
+> [§53: Upgrading to v2.8.0](#53-upgrading-to-v280) for the reverse-proxy setting and
 > driver changes, [§52: Upgrading to v2.7.0](#52-upgrading-to-v270) for the four
 > defaults that release changes (ORM timestamps, the wait for a database at boot, HTTP
 > server timeouts, `${VAR:-default}`),

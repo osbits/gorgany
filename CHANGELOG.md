@@ -9,6 +9,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.8.2] - 2026-12-25
+
+A bug fix release. Features that did not work as documented now do: several event subscribers and
+jobs, sessions that outlast their renewal, the API login controller, large numbers, dates and
+nullable fields in requests, handlers for wrapped errors, and mail through a relay without a
+sign-in. It also closes a few smaller security gaps in logouts, logins and filters. No API is
+removed, and no configuration or database migration is needed, but a server may start subscribers
+that never ran, and plain numbers in some timeouts now mean seconds. Read the
+[2.8.2 migration guide](MIGRATION_v2.md#55-upgrading-to-v282) before deploying.
+
 ### Security
 
 - A logout that raced the timed renewal of its session left the renewed session signed in. The
