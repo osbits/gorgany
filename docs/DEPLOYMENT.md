@@ -387,20 +387,29 @@ The tag's pipeline builds and tests that image, and offers the manual deploy.
 
 ### Two runs at the same time
 
-From v2.10.0 on, `db:migrate` and `db:seed` take a lock in the database for each migration or
-seeder. A run that finds it taken logs `Waiting for our turn`, waits as long as the other one takes,
-looks again, and skips what the other one has done. So every deploy of several may migrate.
+From v2.10.0 on, `db:migrate` and `db:seed` take turns on a database. A run that finds another one there
+logs `Waiting for our turn`, waits until the other one has finished, and then runs what is still missing. So
+every deploy of several may migrate.
 
-- The database frees the lock when the process that holds it ends, however it ends. If the machine or
-  its network was lost, the database may notice only when the connection times out. To free the lock
-  sooner, end that connection. The log names the lock. On Postgres it is in `pg_locks` with the
-  `locktype` `advisory`, on MySQL `SELECT IS_USED_LOCK('gorgany.migrate.<database>')` returns the
-  connection, and on SQL Server it is in `sys.dm_tran_locks` with the `resource_type` `APPLICATION`.
-- A database that gives no lock, behind a proxy that refuses the function for example, is migrated
-  without one. The log says so in a warning. So is one of an engine of your own (DIALECTS.md),
-  without a warning. Let one deploy run at a time there.
-- `db:migrate down --steps=<n>` picks its migrations before it waits, and rolls back none that another
-  run has already rolled back. Two of them at once do not go back twice as far.
+- The run holds a lock in the database, on a connection of its own. This is one connection more than
+  the pool of the datasource is configured for, while the command runs.
+- The database frees the lock when the connection ends, so also when the process is killed. If the machine
+  or its network was lost, the database may notice only much later. To free the lock sooner, end that
+  connection. The log names the lock:
+  - Postgres: `SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND classid = 1735550841`. There is
+    one lock for each schema, `current_schema()` that is.
+  - MySQL: `SELECT IS_USED_LOCK('gorgany.migrate.<database>')`.
+  - SQL Server: `sys.dm_tran_locks` with the `resource_type` `APPLICATION`.
+- A database that gives no lock, or no second connection, is migrated without one, and a warning says so.
+  A proxy that refuses the function is an example. A database engine of your own (DIALECTS.md) has no lock,
+  and there is no warning. Let one deploy run at a time there. The same goes for a cluster that takes writes
+  on several MySQL servers, or a proxy that sends reads to others: MySQL keeps this lock on one server.
+- The lock does not repair a migration that stopped halfway. MySQL commits with every change of the
+  schema, so what a failed or killed migration has done before stays done, and the next run starts that
+  migration from its beginning.
+- `db:migrate down` rolls back what was applied last when it was started. If that has changed while it
+  waited, it rolls back nothing and exits with 1.
+- A migration must not start `db:migrate` or `db:seed` itself. That run waits for the one it was started by.
 
 ## More than one datasource
 

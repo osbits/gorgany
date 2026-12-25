@@ -5236,10 +5236,15 @@ trace are in the log in any mode.
 
 ### `db:migrate` and `db:seed` take turns
 
-Nothing to do. A run waits while another one changes the same database, and says so in the log. If your
-deploys call `db:migrate` through a proxy that does not let functions like `GET_LOCK` pass, a warning
-says that there is no lock; keep them from running at the same time, as before. The waiting has no limit
-of its own: if your pipeline has none either, give the step one.
+A run waits while another one works on the same database, and says so in the log. For most applications
+there is nothing to do. Look at these:
+
+- **A migration that starts `db:migrate` or `db:seed` itself,** as another process for example, waits for
+  ever. Start that command after `db:migrate` instead.
+- **The number of connections:** the command uses one more than the pool of the datasource is configured
+  for. If the server or a proxy does not allow it, or does not let functions like `GET_LOCK` pass, a warning
+  says that there is no lock. Keep such runs from running at the same time, as before.
+- **A time limit:** the waiting has none of its own. If your pipeline has none either, give the step one.
 
 ### A login is no longer undone by a late answer
 

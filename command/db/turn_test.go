@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"strings"
 	"testing"
@@ -12,29 +13,27 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
+
+	dbCore "github.com/osbits/gorgany/v2/db/sql/core"
 )
 
 // turnEngines are handles on a pool of one connection, over the recording driver.
 var turnEngines = map[string]func(t *testing.T, r *recording) *gorm.DB{
-	"postgres": func(t *testing.T, r *recording) *gorm.DB {
-		handle := recordingGorm(t, r)
-		oneConnection(t, handle)
-		return handle
-	},
+	"postgres": func(t *testing.T, r *recording) *gorm.DB { return onePool(t, recordingGorm(t, r)) },
 	"mysql": func(t *testing.T, r *recording) *gorm.DB {
 		handle, err := gorm.Open(mysql.New(mysql.Config{Conn: sql.OpenDB(r), SkipInitializeWithVersion: true}),
 			&gorm.Config{Logger: logger.Discard})
 		require.NoError(t, err)
-		oneConnection(t, handle)
-		return handle
+		return onePool(t, handle)
 	},
 }
 
-func oneConnection(t *testing.T, handle *gorm.DB) {
+func onePool(t *testing.T, handle *gorm.DB) *gorm.DB {
 	t.Helper()
 	pool, err := handle.DB()
 	require.NoError(t, err)
 	pool.SetMaxOpenConns(1)
+	return handle
 }
 
 func pollFast(t *testing.T) {
@@ -59,88 +58,138 @@ func inTime(t *testing.T, run func()) {
 	}
 }
 
-var widgets = execMigration{name: "m1", sql: "CREATE TABLE widgets (id int)"}
-
-// TestAMigrationWaitsForItsTurnAndLooksAgain: of two runs at the same time, both ran the migration.
-func TestAMigrationWaitsForItsTurnAndLooksAgain(t *testing.T) {
+func eachTurnEngine(t *testing.T, run func(t *testing.T, open func(t *testing.T, r *recording) *gorm.DB)) {
 	pollFast(t)
 	for name, open := range turnEngines {
-		t.Run(name, func(t *testing.T) {
-			t.Run("the other run applies it", func(t *testing.T) {
-				r := &recording{taken: 2, applied: map[string]bool{}}
-				r.whileHeld = func() { r.applied["m1"] = r.taken == 0 }
-				logged := captureCommandLog(t)
-				inTime(t, func() { assert.NoError(t, applyMigration(open(t, r), widgets)) })
-				assert.NotContains(t, strings.Join(r.log, "\n"), "CREATE TABLE widgets")
-				assert.Contains(t, strings.Join(logged.lines(), "\n"), "Waiting for our turn")
-				assert.Contains(t, strings.Join(logged.lines(), "\n"), "Migration m1 was applied by another run")
-			})
-			t.Run("the other run fails", func(t *testing.T) {
-				r := &recording{taken: 20}
-				logged := captureCommandLog(t)
-				inTime(t, func() { assert.NoError(t, applyMigration(open(t, r), widgets)) })
-				assert.Equal(t, 1, strings.Count(strings.Join(r.log, "\n"), "CREATE TABLE widgets"))
-				assert.Contains(t, strings.Join(logged.lines(), "\n"), "Still waiting")
-			})
-			t.Run("a seeder", func(t *testing.T) {
-				r := &recording{taken: 1, applied: map[string]bool{}}
-				r.whileHeld = func() { r.applied["s1"] = true }
-				inTime(t, func() { assert.NoError(t, applySeeder(open(t, r), twoModels("s1"))) })
-				assert.NotContains(t, strings.Join(r.log, "\n"), "INSERT")
-			})
-		})
+		t.Run(name, func(t *testing.T) { run(t, open) })
 	}
 }
 
-// TestADatabaseWithoutALockIsMigratedAsBefore: a proxy or a compatible engine may not know the function.
-func TestADatabaseWithoutALockIsMigratedAsBefore(t *testing.T) {
-	for name, open := range turnEngines {
-		t.Run(name, func(t *testing.T) {
-			r := &recording{failQuery: "_LOCK("}
-			if name == "postgres" {
-				r.failQuery = "pg_try_advisory_xact_lock"
-			}
-			logged := captureCommandLog(t)
-			inTime(t, func() { assert.NoError(t, applyMigration(open(t, r), widgets)) })
-			writes := withoutReads(r.log)
-			require.GreaterOrEqual(t, len(writes), 4)
-			assert.Equal(t, "tx: CREATE TABLE widgets (id int)", writes[len(writes)-3])
-			assert.Equal(t, "COMMIT", writes[len(writes)-1])
-			assert.Contains(t, strings.Join(logged.lines(), "\n"), "The database gives no lock")
+func contextOf(handle *gorm.DB) core.IDBContext {
+	return &fakeDBContext{sources: map[string]dbCore.IDataSource{"default": &fakeDataSource{driver: handle}}}
+}
+
+var widgets = execMigration{name: "m1", sql: "CREATE TABLE widgets (id int)"}
+
+// TestARunWaitsForItsTurnAndThenLooks: of two runs at the same time, both ran the migration.
+func TestARunWaitsForItsTurnAndThenLooks(t *testing.T) {
+	eachTurnEngine(t, func(t *testing.T, open func(t *testing.T, r *recording) *gorm.DB) {
+		r := &recording{taken: 20, applied: map[string]bool{}}
+		r.whileTaken = func() {
+			assert.Empty(t, withoutReads(r.log), "nothing is changed before the turn")
+			r.applied["m1"], r.applied["s1"] = r.taken == 0, r.taken == 0
+		}
+		handle, logged := open(t, r), captureCommandLog(t)
+
+		withArgs(t, "db:migrate", "up")
+		inTime(t, func() {
+			MigrateCommand{dataContext: &stubDataContext{migrations: []core.IMigration{widgets}}, dbContext: contextOf(handle)}.
+				Execute(context.Background())
 		})
-	}
+		assert.NotContains(t, strings.Join(r.log, "\n"), "CREATE TABLE widgets")
+		assert.Contains(t, logged.text(), "Waiting for our turn")
+		assert.Contains(t, logged.text(), "Still waiting for our turn")
+
+		r.log, r.taken = nil, 1
+		withArgs(t, "db:seed")
+		inTime(t, func() {
+			SeedCommand{dataContext: &stubDataContext{seeders: []core.ISeeder{twoModels("s1")}}, dbContext: contextOf(handle)}.
+				Execute(context.Background())
+		})
+		assert.NotContains(t, strings.Join(withoutReads(r.log), "\n"), "INSERT")
+
+		pool, err := handle.DB()
+		require.NoError(t, err)
+		assert.Equal(t, 1, pool.Stats().MaxOpenConnections, "as it was configured")
+	})
+}
+
+// TestTheTurnHasAConnectionOfItsOwn, also when the pool has only one, and gives it back.
+func TestTheTurnHasAConnectionOfItsOwn(t *testing.T) {
+	eachTurnEngine(t, func(t *testing.T, open func(t *testing.T, r *recording) *gorm.DB) {
+		r := &recording{}
+		handle := open(t, r)
+		inTime(t, func() {
+			for range 3 {
+				endTurn, err := takeTurn(handle)
+				require.NoError(t, err)
+				r.log = nil
+				require.NoError(t, applyMigration(handle, widgets))
+				assert.Len(t, r.log, 4, "the migration runs as if there were no lock: %v", r.log)
+				endTurn()
+				last := r.log[len(r.log)-1]
+				assert.True(t, strings.Contains(last, "RELEASE_LOCK") || strings.Contains(last, "ROLLBACK"), last)
+			}
+		})
+	})
+}
+
+// TestADatabaseWithoutALockIsChangedAsBefore: a proxy or a compatible engine may not know the function,
+// and a server may allow one connection only.
+func TestADatabaseWithoutALockIsChangedAsBefore(t *testing.T) {
+	eachTurnEngine(t, func(t *testing.T, open func(t *testing.T, r *recording) *gorm.DB) {
+		for name, r := range map[string]*recording{
+			"no function":          {failLock: true},
+			"no second connection": {allowed: 1},
+		} {
+			t.Run(name, func(t *testing.T) {
+				handle, logged := open(t, r), captureCommandLog(t)
+				inTime(t, func() {
+					endTurn, err := takeTurn(handle)
+					require.NoError(t, err)
+					defer endTurn()
+					assert.NoError(t, applyMigration(handle, widgets))
+				})
+				assert.Contains(t, strings.Join(r.log, "\n"), "tx: CREATE TABLE widgets (id int)")
+				assert.Contains(t, logged.text(), "The database gives no lock")
+			})
+		}
+	})
+}
+
+// TestARunThatKnowsOfAnotherDoesNotGoOnWithoutTheLock: the other one may still be there.
+func TestARunThatKnowsOfAnotherDoesNotGoOnWithoutTheLock(t *testing.T) {
+	eachTurnEngine(t, func(t *testing.T, open func(t *testing.T, r *recording) *gorm.DB) {
+		r := &recording{taken: 2}
+		r.whileTaken = func() { r.failLock = true }
+		inTime(t, func() {
+			_, err := takeTurn(open(t, r))
+			require.ErrorIs(t, err, errInjected)
+			assert.Contains(t, err.Error(), "another db:migrate or db:seed was changing this database")
+		})
+	})
 }
 
 type panickingMigration struct{ execMigration }
 
 func (panickingMigration) Up() core.MigrationClosure { return func(*gorm.DB) error { panic("broken") } }
 
-// TestAMigrationThatPanicsEndsItsTurn: a connection is not given back while a transaction is open on it,
-// so the panic never came out.
 func TestAMigrationThatPanicsEndsItsTurn(t *testing.T) {
-	for name, open := range turnEngines {
-		t.Run(name, func(t *testing.T) {
-			r := &recording{}
-			inTime(t, func() {
-				assert.PanicsWithValue(t, "broken", func() { _ = applyMigration(open(t, r), panickingMigration{widgets}) })
-			})
-			assert.Contains(t, r.log, "ROLLBACK")
-			if name == "mysql" {
-				assert.Contains(t, r.log[len(r.log)-1], "RELEASE_LOCK")
-			}
-		})
-	}
+	eachTurnEngine(t, func(t *testing.T, open func(t *testing.T, r *recording) *gorm.DB) {
+		withArgs(t, "db:migrate", "up")
+		r := &recording{}
+		cmd := MigrateCommand{
+			dataContext: &stubDataContext{migrations: []core.IMigration{panickingMigration{widgets}}},
+			dbContext:   contextOf(open(t, r)),
+		}
+		inTime(t, func() { assert.PanicsWithValue(t, "broken", func() { cmd.Execute(context.Background()) }) })
+		assert.Contains(t, r.log[len(r.log)-1], turnName)
+	})
 }
 
-// TestTheMySQLLockIsHeldPastTheCommit, and on the connection of the transaction: until the row that
-// records the migration is there for the next run to see.
-func TestTheMySQLLockIsHeldPastTheCommit(t *testing.T) {
+func TestAnEngineOfYourOwnHasNoLock(t *testing.T) {
 	r := &recording{}
-	require.NoError(t, applyMigration(turnEngines["mysql"](t, r), widgets))
-	joined := strings.Join(r.log, "\n")
-	assert.Less(t, strings.Index(joined, "GET_LOCK"), strings.Index(joined, "BEGIN"))
-	assert.Less(t, strings.Index(joined, "COMMIT"), strings.Index(joined, "RELEASE_LOCK"))
+	handle := recordingGorm(t, r)
+	handle.Dialector = renamedDialector{handle.Dialector}
+	endTurn, err := takeTurn(handle)
+	require.NoError(t, err)
+	endTurn()
+	assert.Empty(t, r.log)
 }
+
+type renamedDialector struct{ gorm.Dialector }
+
+func (renamedDialector) Name() string { return "sqlite" }
 
 func TestTheMySQLLockIsNamedAfterTheDatabase(t *testing.T) {
 	assert.Equal(t, "gorgany.migrate.shop", mysqlLockName("shop"))

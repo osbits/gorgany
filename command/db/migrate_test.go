@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,14 +32,25 @@ type recording struct {
 	commitErr error
 	failExec  string // an Exec whose SQL contains this fails
 	failQuery string // a Query whose SQL contains this fails
-	taken     int    // how often another run still has the lock when it is asked for
-	whileHeld func() // runs each time the lock is refused
+
+	mu         sync.Mutex
+	taken      int    // how often another run still has the lock when it is asked for
+	whileTaken func() // runs each time the lock is refused
+	failLock   bool   // the database does not know the lock
+	allowed    int    // connections the server takes at the same time, 0 for any number
+	connected  int
 }
 
 var errInjected = errors.New("injected failure")
 
 func (r *recording) Open(string) (driver.Conn, error) { return &recordingConn{r: r}, nil }
 func (r *recording) Connect(context.Context) (driver.Conn, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.allowed > 0 && r.connected >= r.allowed {
+		return nil, errors.New("too many connections")
+	}
+	r.connected++
 	return &recordingConn{r: r}, nil
 }
 func (r *recording) Driver() driver.Driver { return r }
@@ -51,7 +63,12 @@ type recordingConn struct {
 func (c *recordingConn) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("recording driver: Prepare is not supported")
 }
-func (c *recordingConn) Close() error { return nil }
+func (c *recordingConn) Close() error {
+	c.r.mu.Lock()
+	defer c.r.mu.Unlock()
+	c.r.connected--
+	return nil
+}
 func (c *recordingConn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
@@ -102,13 +119,15 @@ func (c *recordingConn) QueryContext(_ context.Context, query string, args []dri
 	switch {
 	case strings.Contains(query, "SELECT DATABASE()"):
 		return &recordingRows{values: [][]driver.Value{{"shop"}}}, nil
-	case strings.Contains(query, "pg_try_advisory_xact_lock"), strings.Contains(query, "GET_LOCK"):
+	case isLockQuery(query) && c.r.failLock:
+		return nil, errInjected
+	case isLockQuery(query):
 		if c.r.taken == 0 {
 			return &recordingRows{values: [][]driver.Value{{int64(1)}}}, nil
 		}
 		c.r.taken--
-		if c.r.whileHeld != nil {
-			c.r.whileHeld()
+		if c.r.whileTaken != nil {
+			c.r.whileTaken()
 		}
 		return &recordingRows{values: [][]driver.Value{{int64(0)}}}, nil
 	}
@@ -150,12 +169,17 @@ func recordingGorm(t *testing.T, r *recording) *gorm.DB {
 	return gormDb
 }
 
-// withoutReads drops the applied-migration lookups from a log, leaving the writes and
+func isLockQuery(query string) bool {
+	return strings.Contains(query, "pg_try_advisory_xact_lock") || strings.Contains(query, "GET_LOCK") ||
+		strings.Contains(query, "sp_getapplock")
+}
+
+// withoutReads drops the applied-migration lookups and the lock from a log, leaving the writes and
 // the transaction boundaries the tests assert on.
 func withoutReads(log []string) []string {
 	var out []string
 	for _, entry := range log {
-		if !strings.Contains(entry, "SELECT") {
+		if !strings.Contains(entry, "SELECT") && !strings.Contains(entry, turnName) {
 			out = append(out, entry)
 		}
 	}
@@ -194,7 +218,7 @@ func TestApplyMigrationRecordsInsideTheTransaction(t *testing.T) {
 	err := applyMigration(recordingGorm(t, r), execMigration{name: "m1", sql: "CREATE TABLE widgets (id int)"})
 
 	require.NoError(t, err)
-	assert.Equal(t, []string{"BEGIN", "tx: CREATE TABLE widgets (id int)", recordSQL, "COMMIT"}, withoutReads(r.log))
+	assert.Equal(t, []string{"BEGIN", "tx: CREATE TABLE widgets (id int)", recordSQL, "COMMIT"}, r.log)
 }
 
 // TestApplyMigrationReportsAFailedCommit: the commit's error used to be discarded, so a
@@ -206,7 +230,7 @@ func TestApplyMigrationReportsAFailedCommit(t *testing.T) {
 
 	require.ErrorIs(t, err, errInjected)
 	assert.Contains(t, err.Error(), "cannot commit migration m1")
-	assert.Equal(t, []string{"BEGIN", "tx: CREATE TABLE widgets (id int)", recordSQL, "COMMIT"}, withoutReads(r.log),
+	assert.Equal(t, []string{"BEGIN", "tx: CREATE TABLE widgets (id int)", recordSQL, "COMMIT"}, r.log,
 		"the row must have been part of the transaction that failed to commit")
 }
 
@@ -219,7 +243,7 @@ func TestApplyMigrationRollsBackWhenTheRowCannotBeWritten(t *testing.T) {
 
 	require.ErrorIs(t, err, errInjected)
 	assert.Contains(t, err.Error(), "migration m1 ran but could not be recorded")
-	assert.Equal(t, []string{"BEGIN", "tx: CREATE TABLE widgets (id int)", recordSQL, "ROLLBACK"}, withoutReads(r.log))
+	assert.Equal(t, []string{"BEGIN", "tx: CREATE TABLE widgets (id int)", recordSQL, "ROLLBACK"}, r.log)
 }
 
 func TestApplyMigrationRollsBackAFailedUp(t *testing.T) {
@@ -229,7 +253,7 @@ func TestApplyMigrationRollsBackAFailedUp(t *testing.T) {
 
 	require.ErrorIs(t, err, errInjected)
 	assert.Contains(t, err.Error(), "migration m1 failed")
-	assert.Equal(t, []string{"BEGIN", "ROLLBACK"}, withoutReads(r.log), "nothing may be recorded")
+	assert.Equal(t, []string{"BEGIN", "ROLLBACK"}, r.log, "nothing may be recorded")
 }
 
 func TestApplyMigrationReportsAFailedBegin(t *testing.T) {
