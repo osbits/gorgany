@@ -9,6 +9,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-25
+
+A security release: a new policy for the client address behind a proxy, rate limits that
+cannot be evaded by changing the path or a header, field rules and DTO allowlists that hold
+where they were skipped, and a Go toolchain and drivers with published fixes. No API is
+removed and no database migration is needed, but an application behind a reverse proxy has to
+list it, and requests that used to pass may be refused. Read the
+[2.8.0 migration guide](MIGRATION_v2.md#53-upgrading-to-v280) before deploying.
+
 ### Security
 
 - Build with Go 1.26.12 to address GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051 and
@@ -47,14 +56,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   Requests that match no route share one bucket per client. **Upgrade note:** every value of a
   path parameter now shares one budget, so raise a limit that relied on one per value, or set
   `KeyFunc`.
-- `github.com/jackc/pgx/v5` moves to 5.13.0 (GHSA-j38q-h3ph-jjpq, SQL injection in
-  simple-protocol batches; GHSA-95fj-3fxw-g62g, `require_auth` bypass; GHSA-w9rp-vfrh-q8vv, a
-  panic on malformed rows), `github.com/go-sql-driver/mysql` to 1.11.0 (GHSA-9qjq-77h9-895w, a
+- `github.com/jackc/pgx/v5` moves to 5.14.0 (GHSA-w722-7wvf-5whx, `sslmode=verify-ca` without
+  a root certificate accepted a publicly trusted certificate for any host; GHSA-j38q-h3ph-jjpq
+  and GHSA-xj8m-whmx-jxhc, SQL injection under the simple protocol; GHSA-6h54-xp68-7vc5, row
+  injection through `CopyFrom`; GHSA-95fj-3fxw-g62g, `require_auth` bypass;
+  GHSA-w9rp-vfrh-q8vv, a panic on malformed rows), `github.com/go-sql-driver/mysql` to 1.11.0 (GHSA-9qjq-77h9-895w, a
   crash before TLS starts; GHSA-4v5x-9mc8-gr98) and `github.com/gabriel-vasile/mimetype` to
   1.4.16 (GHSA-jjmc-jx7j-hp68, CPU exhaustion). `govulncheck` reports none of them.
   **Upgrade note:** pgx 5.11 returns `timestamptz` values read under the simple protocol in the
   local time zone, as it always did otherwise, and refuses impossible dates; the MySQL driver
-  supports MySQL 8.0 and MariaDB 10.11 upwards.
+  supports MySQL 8.0 and MariaDB 10.11 upwards. pgx 5.14 checks the host name under
+  `verify-ca` when no root certificate is configured, and supports PostgreSQL 15 upwards.
 - `github.com/go-chi/chi/v5` moves to 5.5.0 for GO-2026-6823 (client IP spoofing in
   `ClientIPFromXFF`) and GO-2026-6824. The framework calls neither function, but an application
   that uses chi's middleware gets the framework's version. The app template moves to it too,

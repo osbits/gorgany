@@ -1,8 +1,10 @@
 # Migrating an app to gorgany v2
 
-> **Already on v2?** Read [§52: Upgrading to v2.7.0](#52-upgrading-to-v270) for the four
+> **Already on v2?** Read [§53: Upgrading to v2.8.0](#53-upgrading-to-v280) for the security
+> release's reverse-proxy setting, stricter access rules and driver changes. Coming from an
+> earlier v2 release, read [§52: Upgrading to v2.7.0](#52-upgrading-to-v270) for the four
 > defaults that release changes (ORM timestamps, the wait for a database at boot, HTTP
-> server timeouts, `${VAR:-default}`). Coming from an earlier v2 release, read
+> server timeouts, `${VAR:-default}`),
 > [§51: Upgrading to v2.6.1](#51-upgrading-to-v261) for the security release's toolchain and
 > behaviour changes, and [§50: Upgrading to v2.6.0](#50-upgrading-to-v260) for its build
 > requirements, ORM cancellation examples and `Init()` changes.
@@ -4531,6 +4533,138 @@ Then create and update a row of a model with `CreatedAt` and `UpdatedAt` and con
 columns hold real times; start the application with its database stopped and confirm it
 warns once per attempt and fails after `connect.retry_for`; and start the database a few
 seconds after the application and confirm the boot succeeds.
+
+---
+
+## 53. Upgrading to v2.8.0
+
+v2.8.0 is a security release. It removes no API and needs no database/schema migration;
+coming from a release before v2.7.0, read §52 as well. **An application behind a reverse
+proxy has to list it**, and several fixes refuse what used to pass, without any compile error.
+Check each one below before deploying.
+
+### Build and deployment requirements
+
+The module declares `toolchain go1.26.12`, which fixes five advisories in `net/http` and
+`mime/multipart` that every server reaches. The `go 1.26.0` floor is unchanged.
+
+```bash
+go get github.com/osbits/gorgany/v2@v2.8.0
+go get toolchain@go1.26.12
+go mod tidy
+go version
+```
+
+Update CI and Docker build images to `golang:1.26.12`, commit `go.mod` and `go.sum`, then
+rebuild and redeploy the server, CLI and worker binaries/images. Updating module files alone
+does not patch a running binary.
+
+### List your reverse proxies (behaviour, security)
+
+The client address came from whatever `X-Forwarded-For` or `X-Real-IP` a request carried, so a
+client chose its own rate-limit key and the address `IP()` returned. Forwarded headers are now
+read only on a connection from a proxy you list:
+
+```yaml
+http:
+  security:
+    trustedProxies: ${TRUSTED_PROXIES}    # "10.0.0.0/8, 192.0.2.10"
+    clientIPHeader: X-Forwarded-For       # or X-Real-IP, or another single-address header
+```
+
+**How to detect whether you are affected.** Every application behind a proxy, load balancer
+or CDN is. Until the proxies are listed, every client shares the proxy's rate-limit bucket,
+and `message.Request().IP()` and `GetIp()` return the proxy's address. List every hop: an
+unlisted one is taken for the client. Then look for the old flags:
+
+```bash
+rg -n 'TrustForwardedFor|TrustRateLimitForwardedFor' --glob '*.go' .
+```
+
+Both are deprecated. Set without a listed proxy they stop the boot, so remove them.
+[DEPLOYMENT.md](docs/DEPLOYMENT.md), "Behind a reverse proxy", has the full rules.
+
+### Rate limits count per route (behaviour, security)
+
+The bucket key held the request's path, so on `/{lang}/login` each value of `lang` had a
+budget of its own. The key now holds the route pattern, and requests that match no route share
+one bucket per client.
+
+**How to detect whether you are affected.** Look at each limited route with a path parameter:
+
+```bash
+rg -n 'NewRateLimitMiddleware|RateLimitMiddleware\{' --glob '*.go' .
+```
+
+If its limit was meant for each value, for example per document, raise it or set `KeyFunc`.
+[RATE_LIMITING.md](docs/RATE_LIMITING.md) describes the key.
+
+### Field rules apply to every spelling (behaviour, security)
+
+A `FieldAccess` rule was missed when its key had upper-case letters, or when the request used
+the column name and the rule the Go name, and the field fell back to domain-level access. A
+rule on `PasswordHash` now also holds for `password_hash` and `users.password_hash`.
+
+**How to detect whether you are affected.** Review every `FieldAccess` map and
+`AddFieldAccess` call: a rule that never took effect does now, so reads, filters and sorts on
+that field may be refused. `NewPaginationParamsWithAccess` does not see `gorm:"column:..."`
+tags; for a field whose column has an unrelated name, write the rule under both names.
+
+### Inherited field permissions need a shared role (behaviour, security)
+
+`GetInheritedFieldPermissions` and `GetAccessibleEntitiesWithFields` listed a field to
+everyone when its required roles and the domain's had none in common.
+
+**How to detect whether you are affected.** Compare the `RequiredRoles` of each field with
+those of its domain operation. If the domain has none, the field's own roles decide. If both
+have roles and none is shared, nobody gets the field any more; give them a role in common.
+
+### Filtered DTOs hold to their allowlists (behaviour, security)
+
+`FieldFilteredDto`, `FieldFilteredCollection` and `FieldFilteredPagination`, given a DTO with
+`AllowedFields`, wrote the wrapper itself, the entity passed to it included. They now write
+the DTO alone, and every DTO nested in it is held to its own `AllowedFields`. A field that is
+not allowed is written as its zero value.
+
+**How to detect whether you are affected.** Find the callers:
+
+```bash
+rg -n 'NewFieldFiltered|NewFieldFilteringMarshaller' --glob '*.go' .
+```
+
+A client that read the DTO under `LimitedFieldsMarshaller` finds its fields at the top level
+now. Fields configured through `AddFieldAccess`, which used to come out empty, are filled in. A
+DTO that contains itself is an error, and so is one that embeds a pointer to an unexported
+DTO type with an allowlist; embed that by value.
+
+### Database drivers (behaviour, security)
+
+pgx moves to 5.14.0 and go-sql-driver/mysql to 1.11.0, for advisories `govulncheck` does not
+report. **How to detect whether you are affected:**
+
+- **`ssl: verify-ca` on Postgres with no root certificate configured** accepted any publicly
+  trusted certificate for any host. The host name is now checked, so a mismatch fails the
+  connection. Point `PGSSLROOTCERT` at your CA, or use `verify-full`.
+- **PostgreSQL 14 and older, MySQL before 8.0 and MariaDB before 10.11** are no longer
+  supported by the drivers.
+- **`prefer_simple_protocol: true`** returns `timestamptz` values in the local time zone.
+- **Impossible dates and malformed UUID strings** are errors instead of being stored as
+  something else.
+- **An application that calls pgx's `LoadTypes`** has to quote mixed-case type names, and gets
+  an error for an unknown one.
+
+### Upgrade checks
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+```
+
+Then, through the real proxy, confirm that `message.Request().IP()` is the client's address,
+and that a made-up `X-Forwarded-For` does not change it. Exceed a login limit and confirm the
+429 stays when a path parameter changes. As a user without the role, filter and sort on a
+protected field by its Go name and its column, and confirm both are refused.
 
 ---
 
