@@ -89,8 +89,10 @@ func (r *ChiRouterAdapter) Init() {
 			if stringWriter, ok := w.(io.StringWriter); ok {
 				wrapper.StringWriter = stringWriter
 			}
-			msg, err := r.webCtx.GetNewMessage()(wrapper, req)
-			if err != nil {
+			msg, msgErr := r.webCtx.GetNewMessage()(wrapper, req)
+			if msgErr != nil {
+				// Every request fails like this when the application has not bound what a message needs.
+				err.HandleError(fmt.Errorf("a request could not be handled, there is no message for it: %w", msgErr))
 				w.WriteHeader(500)
 				return
 			}

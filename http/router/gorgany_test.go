@@ -1,8 +1,10 @@
 package router
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -31,6 +33,27 @@ func newTestRouter(t *testing.T) *ChiRouterAdapter {
 	r := &ChiRouterAdapter{webCtx: wc}
 	r.Init()
 	return r
+}
+
+// TestARequestWithoutAMessageIsLogged: an application that has not bound what a message needs answered
+// every request with an empty 500, and nothing said why.
+func TestARequestWithoutAMessageIsLogged(t *testing.T) {
+	var out bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&out)
+	defer log.SetOutput(previous)
+
+	router := newTestRouter(t)
+	router.webCtx.SetNewMessage(func(http.ResponseWriter, *http.Request) (core.HttpMessage, error) {
+		return nil, errors.New("no binding for the renderer")
+	})
+	router.engine.Get("/page", func(http.ResponseWriter, *http.Request) {})
+	recorder := httptest.NewRecorder()
+	router.engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/page", nil))
+
+	assert.Equal(t, http.StatusInternalServerError, recorder.Code)
+	assert.Empty(t, recorder.Body.String())
+	assert.Contains(t, out.String(), "no binding for the renderer")
 }
 
 // routerTestMessage is the minimum HttpMessage the router and InputResolver need.
