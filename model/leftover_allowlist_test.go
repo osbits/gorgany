@@ -6,10 +6,11 @@ import (
 	"errors"
 	"testing"
 
-	dbfield "github.com/osbits/gorgany/v2/db/field"
-	err2 "github.com/osbits/gorgany/v2/err"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	dbfield "github.com/osbits/gorgany/v2/db/field"
+	err2 "github.com/osbits/gorgany/v2/err"
 )
 
 type nullOrders struct {
@@ -31,6 +32,15 @@ func TestADtoInANullFieldKeepsToItsList(t *testing.T) {
 	assert.JSONEq(t, want, bodyWritten(t, orders))
 	assert.JSONEq(t, `{"items":`+want+`}`, bodyWritten(t, anyField{orders}))
 	assert.JSONEq(t, `{"id":"1","note":""}`, bodyWritten(t, orders.Order), "as the body itself")
+	assert.JSONEq(t, `{"id":"1","note":""}`, bodyWritten(t, &orders.Order), "behind a pointer")
+	assert.JSONEq(t, `{"items":{"id":"1","note":""}}`, bodyWritten(t, anyField{&orders.Order}))
+	assert.JSONEq(t, `{"order":{"id":"1","note":""},"list":[{"id":"1","note":""},null],"none":null}`,
+		bodyWritten(t, struct {
+			Order *dbfield.NullField[orderWithStatus]   `json:"order"`
+			List  []*dbfield.NullField[orderWithStatus] `json:"list"`
+			None  *dbfield.NullField[orderWithStatus]   `json:"none"`
+		}{&orders.Order, []*dbfield.NullField[orderWithStatus]{&orders.Order, {}}, nil}))
+	assert.Equal(t, "private", orders.Order.V.Note)
 	assert.Equal(t, "s", article.Secret, "the application's value is untouched")
 }
 

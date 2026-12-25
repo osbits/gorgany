@@ -161,6 +161,8 @@ func (r *DbSessionRepository) DeleteById(id string) (bool, error) {
 	return deleted, err
 }
 
+func (r *DbSessionRepository) deletesFor() ISessionRepository { return r }
+
 // deleteVersion removes the row only while it is the one that was read. See deleteRow.
 func (r *DbSessionRepository) deleteVersion(id string, version int64) (bool, error) {
 	deleted := false

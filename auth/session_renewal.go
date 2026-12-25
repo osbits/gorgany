@@ -81,7 +81,7 @@ func (thiz *StandardAuthStrategy) renewSession(
 
 	next, cookie, err := thiz.sessionAfter(ctx, identity)
 	if err != nil {
-		return nil, err
+		return goesOn(old, err), nil
 	}
 
 	replaced, err := replacer.replaceSession(old, next, time.Now().Add(sessionRenewalGrace))
@@ -92,7 +92,7 @@ func (thiz *StandardAuthStrategy) renewSession(
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("could not replace session %s: %w", old.GetId(), err)
+		return goesOn(old, err), nil
 	}
 	if !replaced {
 		// A parallel request was first, or the session was revoked or changed. The store
@@ -112,6 +112,14 @@ func (thiz *StandardAuthStrategy) renewSession(
 		return nil, err
 	}
 	return next, nil
+}
+
+// goesOn reports a renewal the store did not carry out, and returns the session as it was. It is
+// still a good one, and is renewed by a later request. Without a session this request would be
+// given an anonymous one, whose cookie logs the user out over one failed write.
+func goesOn(old core.ISession, err error) core.ISession {
+	err2.HandleError(fmt.Errorf("session %s could not be renewed and goes on: %w", old.GetId(), err))
+	return old
 }
 
 func sendCookie(ctx context.Context, cookie *http.Cookie) error {
@@ -249,6 +257,16 @@ func (d *DbSessionStorage) replaceSession(old, next core.ISession, until time.Ti
 // that was read. DbSessionRepository can.
 type versionedSessionDelete interface {
 	deleteVersion(id string, version int64) (bool, error)
+	// deletesFor returns the repository deleteVersion belongs to.
+	deletesFor() ISessionRepository
+}
+
+// versionedDelete returns repository as a versionedSessionDelete, unless it only has the methods
+// because it embeds one. An application's repository has its own DeleteById, which would be
+// passed over, and may keep its rows somewhere else.
+func versionedDelete(repository ISessionRepository) (versionedSessionDelete, bool) {
+	versioned, ok := repository.(versionedSessionDelete)
+	return versioned, ok && versioned.deletesFor() == repository
 }
 
 // deleteRow removes the row of id, and before it the session that took its place, if any. It
@@ -281,7 +299,7 @@ func (m *DbSessionMediator) deleteRow(id string, hop int) (bool, error) {
 		}
 
 		var deleted bool
-		versioned, ok := m.sessionRepo.(versionedSessionDelete)
+		versioned, ok := versionedDelete(m.sessionRepo)
 		if !ok || row == nil {
 			deleted, err = m.sessionRepo.DeleteById(id)
 		} else {

@@ -42,44 +42,84 @@ func GetErrorHandler(errName string) core.ErrorHandler {
 	return processDefaultError
 }
 
+// maxWrappedErrors is how many errors Catch looks at inside one. An error may unwrap to itself.
+const maxWrappedErrors = 100
+
 // Catch answers err with the handler registered for its type.
 //
 // The error may be wrapped: a service that adds context with fmt.Errorf("…: %w", err) turned a
 // validation error into a 500. The outermost error whose type has a handler counts, and it is
 // what the handler is given.
 func Catch(err error, message core.HttpMessage) {
-	if handler, handled := findErrorHandler(err); handler != nil {
+	left := maxWrappedErrors
+	if handler, handled := findErrorHandler(err, true, &left); handler != nil {
 		handler(handled, message)
 		return
 	}
-	GetErrorHandler("Default")(err, message)
+	if handler := customHandlers["Default"]; handler != nil {
+		handler(err, message)
+		return
+	}
+	processDefaultError(err, message)
 }
 
-func findErrorHandler(err error) (handler core.ErrorHandler, handled error) {
-	if err == nil {
+func findErrorHandler(err error, outermost bool, left *int) (handler core.ErrorHandler, handled error) {
+	if err == nil || *left == 0 {
 		return nil, nil
 	}
+	*left--
 
-	if name := util.IndirectType(reflect.TypeOf(err)).Name(); name != "" && name != "Default" {
-		if handler := customHandlers[name]; handler != nil {
-			return handler, err
-		}
-		if handler := defaultHandlers[name]; handler != nil {
-			return handler, err
-		}
+	if handler := handlerOf(err, outermost); handler != nil {
+		return handler, err
 	}
-
-	switch wrapper := err.(type) {
-	case interface{ Unwrap() error }:
-		return findErrorHandler(wrapper.Unwrap())
-	case interface{ Unwrap() []error }:
-		for _, wrapped := range wrapper.Unwrap() {
-			if handler, handled = findErrorHandler(wrapped); handler != nil {
-				return handler, handled
-			}
+	for _, wrapped := range unwrap(err) {
+		if handler, handled = findErrorHandler(wrapped, false, left); handler != nil {
+			return handler, handled
 		}
 	}
 	return nil, nil
+}
+
+// handlerOf returns the handler for the type of err itself.
+//
+// Handlers are registered under the bare name of a type, and other packages use the same names:
+// go-playground's validator has ValidationErrors too. The framework's handlers know only its own
+// types. An application's is asked by name, but for a wrapped error of another package that is
+// called like one of the framework's: that one has always gone to the default handler.
+func handlerOf(err error, outermost bool) core.ErrorHandler {
+	t := util.IndirectType(reflect.TypeOf(err))
+	name := t.Name()
+	if name == "" || name == "Default" {
+		return nil
+	}
+	builtin := defaultHandlers[name]
+	ours := t.PkgPath() == frameworkErrors
+	if handler := customHandlers[name]; handler != nil && (outermost || ours || builtin == nil) {
+		return handler
+	}
+	if ours {
+		return builtin
+	}
+	return nil
+}
+
+var frameworkErrors = reflect.TypeFor[error2.ValidationError]().PkgPath()
+
+// unwrap returns the errors err wraps. An Unwrap that panics, as one on a nil pointer may, wraps
+// nothing: the request still has to be answered.
+func unwrap(err error) (wrapped []error) {
+	defer func() {
+		if recover() != nil {
+			wrapped = nil
+		}
+	}()
+	switch wrapper := err.(type) {
+	case interface{ Unwrap() error }:
+		return []error{wrapper.Unwrap()}
+	case interface{ Unwrap() []error }:
+		return wrapper.Unwrap()
+	}
+	return nil
 }
 
 // processDefaultError is the catch-all 500.

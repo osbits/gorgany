@@ -26,6 +26,7 @@ type writableSession struct {
 	items   map[string]string
 	expiry  time.Time
 	expired bool
+	userId  string
 
 	lastActivity time.Time
 }
@@ -40,6 +41,8 @@ func (s *writableSession) IsExpired() bool             { return s.expired }
 func (s *writableSession) SetExpiry(t time.Time)       { s.expiry = t }
 func (s *writableSession) SetLastActivity(t time.Time) { s.lastActivity = t }
 func (s *writableSession) GetId() string               { return "session-1" }
+func (s *writableSession) GetUserId() string           { return s.userId }
+func (s *writableSession) SetUserId(id string)         { s.userId = id }
 
 type fakeSessionStorage struct {
 	core.ISessionStorage

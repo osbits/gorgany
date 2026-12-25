@@ -7,6 +7,7 @@ import (
 	"net"
 	netmail "net/mail"
 	"net/smtp"
+	"strings"
 	"time"
 )
 
@@ -22,7 +23,15 @@ func envelopeAddress(address string) string {
 	if err != nil {
 		return address
 	}
-	return parsed.Address
+	return bareAddress(parsed)
+}
+
+// bareAddress writes the address without a name, and with the quotes it needs. net/mail takes them
+// off: "a@evil.com> X"@example.com is one valid address, and without its quotes an SMTP command
+// for a@evil.com and something more.
+func bareAddress(parsed *netmail.Address) string {
+	quoted := (&netmail.Address{Address: parsed.Address}).String()
+	return strings.TrimSuffix(strings.TrimPrefix(quoted, "<"), ">")
 }
 
 // deliver hands the message to the mail server, as smtp.SendMail does, but does not wait for the
@@ -33,6 +42,9 @@ func envelopeAddress(address string) string {
 // request that caused it, which is cancelled as soon as that request is answered, and a message
 // lost for that reason would go unnoticed.
 func (thiz MailService) deliver(ctx context.Context, from string, to []string, message []byte) error {
+	if ctx == nil { // it was not used before, so nobody noticed
+		ctx = context.Background()
+	}
 	dialer := net.Dialer{Timeout: answerTimeout}
 	deadline, limited := ctx.Deadline()
 	if limited {
@@ -51,6 +63,10 @@ func (thiz MailService) deliver(ctx context.Context, from string, to []string, m
 
 	client, err := smtp.NewClient(conn, thiz.host)
 	if err != nil {
+		return err
+	}
+	// Extension says hello itself, but keeps the answer to itself when that fails.
+	if err := client.Hello("localhost"); err != nil {
 		return err
 	}
 	if ok, _ := client.Extension("STARTTLS"); ok {

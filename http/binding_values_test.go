@@ -3,7 +3,9 @@ package http
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"math"
 	"mime/multipart"
 	"net/http"
@@ -14,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	dbfield "github.com/osbits/gorgany/v2/db/field"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -72,8 +76,26 @@ type boundValues struct {
 	Colour  colour                 `json:"colour" scheme:"colour"`
 	Options map[string]interface{} `json:"options" scheme:"options"`
 
+	Exact  json.Number                  `json:"exact" scheme:"exact"`
+	Amount written                      `json:"amount" scheme:"amount"`
+	Minute model.DateTimeLocal          `json:"minute" scheme:"minute"`
+	Due    dbfield.NullField[time.Time] `json:"due" scheme:"due"`
+	Count  dbfield.NullField[int]       `json:"count" scheme:"count"`
+	Remark dbfield.NullField[string]    `json:"remark" scheme:"remark"`
+	Item   dbfield.NullField[boundItem] `json:"item" scheme:"item"`
+	Gone   sql.NullTime                 `json:"gone" scheme:"gone"`
+	Given  any                          `json:"given" scheme:"given"`
+
 	bound []string
+	given any
 }
+
+// written is a decimal type: it is given the digits of a number, not the number.
+type written struct{ digits string }
+
+func (w *written) UnmarshalText(text []byte) error { w.digits = string(text); return nil }
+
+func (b *boundValues) BindGiven(value any) error { b.given = value; return nil }
 
 func (b *boundValues) BindBound(values []string) error { b.bound = values; return nil }
 func (b *boundValues) BindColour(value colour) error   { b.Colour = "bound " + value; return nil }
@@ -159,6 +181,23 @@ func TestJSONValuesBindAsWritten(t *testing.T) {
 		`{"":"2026-05-01T10:00:00Z"}`:                       {},
 		`{"event":{"":"2026-05-01T10:00:00Z","title":"a"}}`: {Event: boundEvent{Title: "a"}},
 
+		// A decimal and a json.Number have every digit; a float64 has some sixteen.
+		`{"amount":9007199254740993.25,"exact":9007199254740993.25}`: {
+			Amount: written{"9007199254740993.25"}, Exact: "9007199254740993.25"},
+		`{"amount":0e5}`: {Amount: written{"0e5"}},
+
+		`{"day":"2026-05-01","minute":"2026-05-01"}`: {
+			Day:    model.DateLocal{FormDateLocal: model.FormDateLocal{Time: starts.Truncate(24 * time.Hour)}},
+			Minute: model.DateTimeLocal{FormDateLocal: model.FormDateLocal{Time: starts.Truncate(24 * time.Hour)}}},
+		`{"due":"2026-05-01T10:00:00Z","count":0,"remark":"","gone":"2026-05-01T10:00:00Z"}`: {
+			Due: nullOf(starts), Count: nullOf(0), Remark: nullOf(""), Gone: sql.NullTime{Time: starts, Valid: true}},
+		`{"item":{"v":{"name":"a"},"valid":true}}`:            {Item: nullOf(boundItem{Name: "a"})},
+		`{"due":"","gone":""}`:                                {},
+		`{"due":null,"count":null,"remark":null,"gone":null}`: {},
+
+		`{"given":["a","b"]}`:  {given: "[a b]"},
+		`{"given":{"a":true}}`: {given: map[string]any{"a": true}},
+
 		`{"bound":["a","b"]}`: {bound: []string{"a", "b"}},
 		`{"bound":null}`:      {},
 		`{"colour":"red"}`:    {Colour: "bound red"},
@@ -194,6 +233,11 @@ func TestJSONValuesThatDoNotFitNameTheirField(t *testing.T) {
 		`{"event":"nope"}`:              "event",
 		`{"event":{"startsAt":"x"}}`:    "startsAt",
 		`{"bound":"a"}`:                 "bound",
+		`{"amount":1e30000000}`:         "amount", // a decimal of that many digits takes seconds
+		`{"amount":1e-30000000}`:        "amount",
+		`{"count":"x"}`:                 "count",
+		`{"due":"x"}`:                   "due",
+		`{"day":"x"}`:                   "day",
 		`{"colour":["a"]}`:              "",
 	} {
 		if field == "" {
@@ -223,9 +267,13 @@ func TestQueryAndFormValuesBind(t *testing.T) {
 		"ids=" + anID:                      {IDs: []uuid.UUID{uuid.MustParse(anID)}},
 		"when=2026-05-01":                  {When: model.FormDateLocal{Time: time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)}},
 		"=2026-05-01":                      {},
-		"bound=a":                          {bound: []string{"a"}},
-		"bound=a&bound=b":                  {bound: []string{"a", "b"}},
-		"colour=red":                       {Colour: "bound red"},
+		"day=2026-05-01&due=2026-05-01&count=5&remark=a": {
+			Day: model.DateLocal{FormDateLocal: model.FormDateLocal{Time: time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)}},
+			Due: nullOf(time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)), Count: nullOf(5), Remark: nullOf("a")},
+		"day=&due=&count=&remark=&gone=": {}, // empty inputs
+		"bound=a":                        {bound: []string{"a"}},
+		"bound=a&bound=b":                {bound: []string{"a", "b"}},
+		"colour=red":                     {Colour: "bound red"},
 	} {
 		for name, bind := range map[string]func(*testing.T, string) (boundValues, error){"query": bindQuery, "form": bindForm} {
 			t.Run(name+" "+query, func(t *testing.T) {
@@ -364,4 +412,85 @@ func TestABodyIsOneJSONObject(t *testing.T) {
 	}
 	_, err := bindJSON(t, "{\"int\":1}\n ")
 	require.NoError(t, err)
+}
+
+func nullOf[T any](v T) dbfield.NullField[T] { return dbfield.NewNullField(&v) }
+
+// formDate is a date an application has written, which hides its fields from every binder.
+type formDate struct {
+	Time  time.Time `json:"-" scheme:"-"`
+	Valid bool      `json:"-" scheme:"-"`
+}
+
+// formOnly hides its time from the binder that is not in use.
+type formOnly struct {
+	Time time.Time `json:"-"`
+	Note string
+}
+
+type accountOwner struct {
+	model.Domain[accountOwner] `gorm:"-"`
+	ID                         uint `gorm:"primaryKey"`
+	CreatedAt                  time.Time
+}
+
+func TestWhichStructsAreBoundFromADate(t *testing.T) {
+	day := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	bind := func(binder valueBinder, dest, value any) error {
+		return binder.setFieldValue(reflect.ValueOf(dest).Elem(), "field", value)
+	}
+	for _, binder := range []valueBinder{jsonBinder, formBinder} {
+		var date formDate
+		require.NoError(t, bind(binder, &date, "2026-05-01"), "no other field could be meant")
+		assert.Equal(t, day, date.Time)
+
+		assert.Error(t, bind(binder, &boundEvent{}, "x"))
+	}
+	var date formOnly
+	require.NoError(t, bind(formBinder, &date, "2026-05-01"), "json:\"-\" says nothing about a form")
+	assert.Equal(t, day, date.Time)
+	assert.Error(t, bind(jsonBinder, &formOnly{}, "2026-05-01"))
+}
+
+// TestARecordWithADateIsNamedByItsKey: the date was tried first, so a record with a CreatedAt could
+// not be named at all.
+func TestARecordWithADateIsNamedByItsKey(t *testing.T) {
+	var refused *error2.ValidationErrors
+	err := jsonBinder.setFieldValue(reflect.ValueOf(&accountOwner{}).Elem(), "owner", "2026-05-01")
+	require.ErrorAs(t, err, &refused)
+	assert.Contains(t, (*refused)[0].Err, "must be")
+
+	for _, nothing := range []any{nil, ""} {
+		owner := accountOwner{ID: 5, CreatedAt: time.Now()}
+		require.NoError(t, formBinder.setFieldValue(reflect.ValueOf(&owner).Elem(), "owner", nothing))
+		assert.Equal(t, accountOwner{}, owner, "%v names no record", nothing)
+	}
+}
+
+type refusingItem struct {
+	Name string `json:"name"`
+}
+
+func (i *refusingItem) BindName(name string) error {
+	entry := error2.ValidationError{Field: "name", Err: "is taken"}
+	switch name {
+	case "value":
+		return entry
+	case "wrapped":
+		return fmt.Errorf("item: %w", &entry)
+	}
+	return error2.ValidationErrors{entry}
+}
+
+// TestARefusalInAListSaysWhy: a single ValidationError unwraps to an empty list, and the client was
+// sent that: a 422 without a reason.
+func TestARefusalInAListSaysWhy(t *testing.T) {
+	for _, how := range []string{"value", "wrapped", "list"} {
+		var items []refusingItem
+		err := jsonBinder.setFieldValue(reflect.ValueOf(&items).Elem(), "items", []any{map[string]any{"name": how}})
+		var refused *error2.ValidationErrors
+		require.IsType(t, refused, err, how)
+		require.Len(t, *err.(*error2.ValidationErrors), 1, how)
+		assert.Equal(t, "is taken", (*err.(*error2.ValidationErrors))[0].Err, how)
+	}
 }

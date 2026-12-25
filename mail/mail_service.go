@@ -153,7 +153,7 @@ func formatAddress(address string) string {
 	}
 
 	if parsed.Name == "" {
-		return parsed.Address
+		return bareAddress(parsed)
 	}
 
 	return parsed.String()

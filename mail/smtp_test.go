@@ -14,14 +14,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/osbits/gorgany/v2/app/core"
 )
 
-// smtpServer takes one message. It offers AUTH when told to, and says nothing at all when silent.
+// smtpServer takes one message. It offers AUTH when told to, says nothing at all when silent, and
+// refuses every command when closed.
 type smtpServer struct {
 	auth, silent bool
+	closed       bool
 	commands     []string
 	message      []byte
 	done         chan struct{}
@@ -63,6 +66,10 @@ func (s *smtpServer) serve(conn net.Conn) {
 		}
 		line = strings.TrimSpace(line)
 		s.commands = append(s.commands, line)
+		if s.closed {
+			answer("550 go away")
+			continue
+		}
 		switch strings.ToUpper(strings.Fields(line + " ?")[0]) {
 		case "EHLO":
 			if s.auth {
@@ -128,6 +135,46 @@ func TestSendThroughARelayWithoutAuth(t *testing.T) {
 	}
 	assert.NotContains(t, string(server.message), "eve@", "a blind copy stays blind")
 	assert.Equal(t, [][]byte{m.body, attached}, partsOf(t, server.message))
+}
+
+// TestAnAddressCannotCarryACommand: a quoted name may hold any character, and without its quotes
+// the rest of it was an SMTP command of the sender's making.
+func TestAnAddressCannotCarryACommand(t *testing.T) {
+	server := &smtpServer{}
+	service := server.start(t)
+	m := plainMail()
+	m.recipients = []string{`"a@evil.example> ORCPT=rfc822;x"@example.com`, `Jo <"john doe"@example.com>`}
+	_ = service.Send(context.Background(), m) // the test server counts brackets, and may refuse
+	<-server.done
+	for _, command := range server.commands {
+		if strings.HasPrefix(command, "RCPT") {
+			assert.Regexp(t, `^RCPT TO:<"[^"]*"@example\.com>$`, command)
+		}
+	}
+	for address, want := range map[string]string{
+		`"john doe"@example.com`: `"john doe"@example.com`,
+		`"john.doe"@example.com`: `john.doe@example.com`,
+		`App <app@example.com>`:  `app@example.com`,
+		`not an address`:         `not an address`,
+	} {
+		assert.Equal(t, want, envelopeAddress(address))
+	}
+}
+
+// TestSendNamesWhatWentWrong: a server that refuses the greeting was said not to support AUTH.
+func TestSendNamesWhatWentWrong(t *testing.T) {
+	server := &smtpServer{closed: true}
+	service := server.start(t)
+	service.username, service.password = "app", "secret"
+	assert.ErrorContains(t, service.Send(context.Background(), plainMail()), "go away")
+}
+
+func TestSendWithoutAContext(t *testing.T) {
+	server := &smtpServer{}
+	service := server.start(t)
+	assert.NotPanics(t, func() {
+		require.NoError(t, service.Send(nil, plainMail())) //nolint:staticcheck // it worked before
+	})
 }
 
 func TestSendSignsInWithCredentials(t *testing.T) {

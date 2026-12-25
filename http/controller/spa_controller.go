@@ -192,31 +192,27 @@ func (thiz *SpaController) Serve(message core.HttpMessage) {
 
 // isExcluded reports whether this path must never be answered by the SPA.
 func (thiz *SpaController) isExcluded(requestPath string) bool {
-	return hasAnyPrefix(requestPath, thiz.exclusions())
+	return thiz.isUnderExclusion(requestPath, strings.HasPrefix)
 }
 
 // isExcludedFile reports whether the file a path leads to is under an excluded prefix. The path
 // may be spelled in another way than the prefix: //api/keys.json and /x/../api/keys.json are
 // cleaned up to it, and /API/keys.json is the same file where the file system ignores case.
 func (thiz *SpaController) isExcludedFile(requestPath string) bool {
-	var prefixes []string
-	for _, prefix := range thiz.exclusions() {
-		prefixes = append(prefixes, caseless.Fold(prefix))
-	}
-	return hasAnyPrefix(caseless.Fold(path.Clean("/"+requestPath)), prefixes)
+	return thiz.isUnderExclusion(path.Clean("/"+requestPath), caseless.HasPrefix)
 }
 
-func hasAnyPrefix(requestPath string, prefixes []string) bool {
-	for _, prefix := range prefixes {
+func (thiz *SpaController) isUnderExclusion(requestPath string, hasPrefix func(path, prefix string) bool) bool {
+	for _, prefix := range thiz.exclusions() {
 		if strings.HasSuffix(prefix, "/") {
-			if strings.HasPrefix(requestPath, prefix) {
+			if hasPrefix(requestPath, prefix) {
 				return true
 			}
 			continue
 		}
 		// A prefix without a trailing slash matches the exact path or a path with a
 		// slash after it, so "/api" excludes "/api" and "/api/v1" but not "/apiary".
-		if requestPath == prefix || strings.HasPrefix(requestPath, prefix+"/") {
+		if hasPrefix(requestPath+"/", prefix+"/") {
 			return true
 		}
 	}
@@ -271,12 +267,24 @@ func (thiz *SpaController) writeAsset(message core.HttpMessage, file string, con
 		// fallback: it names the current asset hashes.
 		message.Response().SetHeader("Cache-Control", SpaIndexCacheControl)
 	case thiz.immutablePattern().MatchString(base):
-		message.Response().SetHeader("Cache-Control", SpaImmutableCacheControl)
+		setCacheControl(message, SpaImmutableCacheControl)
 	default:
-		message.Response().SetHeader("Cache-Control", SpaAssetCacheControl)
+		setCacheControl(message, SpaAssetCacheControl)
 	}
 
 	message.Response().Bytes(content, http.StatusOK)
+}
+
+// setCacheControl sets the cache policy of a file. A response that also sets a cookie, such as a
+// renewed session's, is for the one browser that asked: a shared cache that kept it would hand
+// the session to everybody else.
+func setCacheControl(message core.HttpMessage, policy string) {
+	if message.Response().Header().Get("Set-Cookie") != "" {
+		policy = strings.TrimSuffix("private, "+strings.TrimPrefix(policy, "public, "), ", ")
+	}
+	if policy != "" {
+		message.Response().SetHeader("Cache-Control", policy)
+	}
 }
 
 // writeIndex sends the entry document, which is what makes client-side routing work.

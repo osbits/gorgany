@@ -4,10 +4,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osbits/gorgany/v2/app/core"
-	"github.com/osbits/gorgany/v2/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/osbits/gorgany/v2/app/core"
+	"github.com/osbits/gorgany/v2/util"
 )
 
 type user struct {
@@ -40,5 +42,11 @@ func TestMatch(t *testing.T) {
 		// Answered at once before: some hundred nanoseconds against tens of milliseconds.
 		assert.Greater(t, elapsed(who), known/3, name)
 	}
-	assert.False(t, Match(nil, "nobody has this password"))
+	assert.False(t, Match(nil, "nobody"))
+
+	// An application may hash at a higher cost than HashWithSalt.
+	slow, err := bcrypt.GenerateFromPassword([]byte("right"), bcrypt.DefaultCost+2)
+	require.NoError(t, err)
+	assert.Greater(t, elapsed(&user{password: string(slow)}), 2*known)
+	assert.Greater(t, elapsed(nil), 2*known)
 }

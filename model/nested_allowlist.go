@@ -122,7 +122,7 @@ func restrictNested(v reflect.Value, inPlace bool, path *nesting) error {
 		return restrictChildren(v, inPlace, path)
 
 	case reflect.Pointer:
-		if v.IsNil() || marshalsItself(v.Type().Elem(), true) {
+		if v.IsNil() || marshalsItself(v.Type().Elem(), true) && !isNullField(v.Type().Elem()) {
 			return nil
 		}
 		copied := reflect.New(v.Type().Elem())

@@ -181,6 +181,7 @@ func (thiz PublicController) load(message core.HttpMessage) {
 	message.Response().SetHeader("Content-Disposition", attachmentDisposition(filepath.Base(filePath)))
 	message.Response().SetHeader("Content-Type", inlineSafeContentType(mime.TypeByExtension(ext)))
 	message.Response().SetHeader("ETag", etagFor(info))
+	setCacheControl(message, "") // a cache may keep the file on its own account
 
 	// Streamed rather than read into memory. os.ReadFile buffered the whole asset per request,
 	// so a large upload cost its own size in heap on every download and a handful of

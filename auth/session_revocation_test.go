@@ -261,6 +261,8 @@ func (r *fakeSessionRepo) DeleteById(id string) (bool, error) {
 	return existed, nil
 }
 
+func (r *fakeSessionRepo) deletesFor() ISessionRepository { return r }
+
 func (r *fakeSessionRepo) deleteVersion(id string, version int64) (bool, error) {
 	if r.beforeDelete != nil {
 		r.beforeDelete(id)

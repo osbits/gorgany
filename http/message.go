@@ -699,7 +699,9 @@ func (s *HTTPSessionScope) Set(session core.ISession) {
 }
 
 func (s *HTTPSessionScope) ClearExpiredFlash() {
-	session := s.Get()
+	// Only the session this request has used. The response is out by now, and looking one up may
+	// renew it, with a cookie that no longer reaches the browser.
+	session := s.current
 	if session == nil {
 		return
 	}

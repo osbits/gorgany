@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/go-playground/validator/v10"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -104,4 +105,51 @@ func multipartBody(t *testing.T, fields map[string]string, fileSize int) (*bytes
 	require.NoError(t, err)
 	require.NoError(t, writer.Close())
 	return body, writer.FormDataContentType()
+}
+
+type ownWrapper struct{ cause error }
+
+func (w *ownWrapper) Error() string { return "wrapped" }
+func (w *ownWrapper) Unwrap() error { return w.cause } // panics on a nil pointer
+
+type circle struct{}
+
+func (c circle) Error() string   { return "again" }
+func (c circle) Unwrap() []error { return []error{c, c} }
+
+// TestAnErrorOfAnotherPackageIsNotOurs: handlers go by the bare name of a type, and go-playground's
+// ValidationErrors were given to the framework's handler, past the application's default one.
+func TestAnErrorOfAnotherPackageIsNotOurs(t *testing.T) {
+	foreign := validator.New().Struct(struct {
+		Name string `validate:"required"`
+	}{})
+	require.IsType(t, validator.ValidationErrors{}, foreign)
+	ours := &error2.ValidationErrors{{Field: "name", Err: "is required"}}
+	own := func(status int) core.ErrorHandler {
+		return func(_ error, message core.HttpMessage) { message.Response().Text("", status) }
+	}
+	t.Cleanup(func() { SetErrorHandlers(map[string]core.ErrorHandler{}) })
+
+	for name, test := range map[string]struct {
+		handlers map[string]core.ErrorHandler
+		err      error
+		want     int
+	}{
+		"plain":                {map[string]core.ErrorHandler{"Default": own(418)}, foreign, 418},
+		"wrapped":              {map[string]core.ErrorHandler{"Default": own(418)}, fmt.Errorf("x: %w", foreign), 418},
+		"beside ours":          {map[string]core.ErrorHandler{"Default": own(418)}, errors.Join(foreign, ours), 422},
+		"with its handler":     {map[string]core.ErrorHandler{"ValidationErrors": own(400)}, foreign, 400},
+		"ours, own handler":    {map[string]core.ErrorHandler{"ValidationErrors": own(400)}, fmt.Errorf("x: %w", ours), 400},
+		"no default handler":   {map[string]core.ErrorHandler{"Default": nil}, errors.New("x"), 500},
+		"unwraps to itself":    {nil, circle{}, 500},
+		"unwraps with a panic": {nil, (*ownWrapper)(nil), 500},
+		"no error":             {nil, nil, 500},
+	} {
+		SetErrorHandlers(test.handlers)
+		request := httptest.NewRequest(http.MethodPost, "/", nil)
+		request.Header.Set("Accept", "application/json")
+		message, recorder := newTestMessage(t, request)
+		require.NotPanics(t, func() { Catch(test.err, message) }, name)
+		assert.Equal(t, test.want, recorder.Code, name)
+	}
 }

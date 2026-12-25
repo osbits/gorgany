@@ -15,7 +15,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   logout now ends both.
 - Both login controllers take as long for a user who does not exist as for one who does, and the
   web login answers a failed lookup like a wrong password. The difference told a caller which
-  users exist.
+  users exist. Where passwords are hashed at a higher bcrypt cost than `util.HashWithSalt` uses, the
+  times match from the first sign-in after a start.
+- A file `SpaController` or `PublicController` sends together with a cookie, such as that of a
+  session renewed by the request, is `private`. A shared cache could keep the cookie with the file
+  and hand the session to others.
 - A DTO inside a `field.NullField` keeps to its `AllowedFields`. **Upgrade note:** fields the list
   leaves out are sent as their zero value there.
 - A filter middleware (`AsFilter()`) and the `ExcludedPrefixes` of `SpaController` also cover a
@@ -28,7 +32,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 **Events and jobs**
 
 - Each event reaches the subscriber registered for it. All of them went to the one registered
-  last.
+  last. **Upgrade note:** a subscriber that was never used is created now, and one with a missing
+  dependency stops the server from starting.
 - `JobProvider` runs every job it is given. A second one of the same Go type was dropped without an
   error. **Upgrade note:** a job registered twice by mistake now runs twice.
 
@@ -37,12 +42,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Parallel requests no longer log the user out when a session is renewed. The old identifier leads
   to the renewed session for a minute, on every server. This covers the framework's storages; one
   of your own renews as before.
-- The session cookie is sent again as the session goes on, so the browser keeps it as long as the
-  server keeps the session.
+- A renewal the session store fails to write no longer logs the user out. The session goes on, and
+  a later request renews it. One that nobody asked for until the response was sent is left to the
+  next request, which can still pass the new cookie on.
+- The session cookie of a signed-in user is sent again as the session goes on, so the browser keeps
+  it as long as the server keeps the session.
 - The sweep of expired sessions deleted live ones on a MySQL server whose clock runs ahead of UTC.
 - A plain number in `auth.session.rotationInterval`, `auth.session.activityTimeout`,
   `auth.session.lifeTime` or `app.server.timeout.*` means seconds. All but `lifeTime` were read
-  as nanoseconds. **Upgrade note:** such a setting takes effect now. `lifeTime` also accepts `1h`.
+  as nanoseconds, and still are from a billion up. **Upgrade note:** such a setting takes effect now.
+  `lifeTime` also accepts `1h`.
 - The API login controller issues tokens through the strategy `AppProvider` registers as `api`. It
   asked for `jwt`, which nothing registers, and always answered 500. A strategy an application
   registers as `jwt` still comes first.
@@ -56,6 +65,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - An error wrapped with `fmt.Errorf("...: %w", err)` or `errors.Join` reaches the handler
   registered for its type, which is given the inner error. It was answered with 500. So was a
   `ValidationError` passed by value.
+- An error of another package whose type is called like one of the framework's, such as
+  `ValidationErrors` of go-playground's validator, goes to the application's `Default` handler.
 
 **Request binding**
 
@@ -63,7 +74,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   in a text field.
 - A number that does not fit its field is a 422. It was cut to size, so 300 in an `int8` became 44.
 - Path parameters of type `uint16` and `uint32` work instead of ending in a panic.
-- A nested DTO with a `time.Time` among its fields is bound as an object. It was taken for a date.
+- A decimal type or `json.Number` gets every digit of a number, not what a `float64` keeps of it. A
+  number no `float64` can hold is a 422.
+- A nested DTO with a `time.Time` among its fields is bound as an object, and a record with one by its
+  primary key. Both were taken for a date.
+- `model.DateLocal`, `model.DateTimeLocal`, `field.NullField` and the `sql.Null` types are bound from
+  a single value. It was refused or skipped, and a date for a `sql.NullTime` was saved as null.
 - `null` in a list, for a list or for a map, UUIDs and other types with `UnmarshalText`, and `Bind`
   methods that take a list no longer end in a 500.
 - `?tags=a` binds to a `[]string`, and `sort[0][field]=name` to a query DTO.

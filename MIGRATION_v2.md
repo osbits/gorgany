@@ -4843,11 +4843,16 @@ rg -n 'RegisterSubscriber|RegisterAsyncSubscriber|AddJob' --glob '*.go' .
 Check too that a subscriber which starts to run may do so: that its mail server, queue or table is
 there in every environment.
 
+Each subscriber is also created when the server starts, where only the last one was. The server now
+refuses to start if one asks for a dependency that is not bound (`no binding for type ...`), or is
+registered by value (`Subscriber must be a pointer`). Start it once before you deploy.
+
 ### Plain numbers in timeouts are seconds (behaviour)
 
 `auth.session.rotationInterval`, `auth.session.activityTimeout` and `app.server.timeout.*` took a
 number without a unit for nanoseconds, so `activityTimeout: 1800` had no useful effect. It is half an
-hour now. A number of a billion or more is still read as nanoseconds.
+hour now. In these settings a number of a billion or more is still read as nanoseconds.
+`auth.session.lifeTime` has always been in seconds, whatever its size.
 
 **How to detect whether you are affected.** Look for a value without a unit, and check that it is
 the time you want:
@@ -4861,6 +4866,9 @@ rg -n '(rotationInterval|activityTimeout|lifeTime|read|write|idle|shutdown|read_
 - A number that does not fit its field is a 422 naming the field. It was stored cut to size.
 - In a multipart form, text sent for a struct or file field that cannot take it is a 422. Browsers
   send a file input that was left empty as an empty file, which is still accepted.
+- A single value sent for a `model.DateLocal`, a `model.DateTimeLocal`, a `field.NullField` or a
+  `sql.Null` type is stored. A form skipped most of them without an error, so check that a field a
+  user has always been able to fill in may be written.
 - `NewFilter` refuses an unknown operator, such as `<>` or `ilike`, which it read as `=`. Clients
   have to send one of `=`, `!=`, `>`, `>=`, `<`, `<=`, `like`, `not like`, `in` and `not in`.
 - `null` for a list or a map in a JSON body leaves it nil. It was refused before, so code that relied
@@ -4870,7 +4878,8 @@ rg -n '(rotationInterval|activityTimeout|lifeTime|read|write|idle|shutdown|read_
 
 `fmt.Errorf("...: %w", err)` around an error with a handler is answered by that handler, with the
 inner error as its argument. The text added around it is no longer part of what the handler sees.
-Log it where you wrap the error if you need it.
+Log it where you wrap the error if you need it. The framework's own handlers take only its own
+errors, not one of another package whose type has the same name.
 
 **How to detect whether you are affected.** A handler registered under the name `Default` still gets
 every other error as it was thrown, but is no longer called for a wrapped one that has a handler of

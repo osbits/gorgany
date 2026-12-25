@@ -39,9 +39,8 @@ func sanitizeFieldName(name string) string {
 // precisely than this level can: a nested DTO knows its own path, where the caller only
 // knows the key it was iterating.
 func fieldParseError(field string, err error) error {
-	var nested *error2.ValidationErrors
-	if errors.As(err, &nested) && nested != nil && len(*nested) > 0 {
-		return err
+	if nested := validationErrorsIn(err); nested != nil {
+		return nested
 	}
 
 	return newValidationError(sanitizeFieldName(field), "%s", err.Error())
@@ -53,8 +52,8 @@ func fieldParseError(field string, err error) error {
 // Catch goes by the type of the error, so wrapped in another one a client's mistake in a JSON
 // body was answered with a 500.
 func elementError(list string, err error) error {
-	var nested *error2.ValidationErrors
-	if !errors.As(err, &nested) || nested == nil {
+	nested := validationErrorsIn(err)
+	if nested == nil {
 		return fmt.Errorf("failed to process an element: %w", err)
 	}
 	for i := range *nested {
@@ -65,27 +64,63 @@ func elementError(list string, err error) error {
 	return nested
 }
 
-// isTimeLikeType reports whether a single value can stand for t: a time.Time, or a struct
-// around one. The field is not one that a request must not set, unless it is all t has.
-func isTimeLikeType(t reflect.Type) (bool, int, bool) {
-	// returns: ok, fieldIndex, directTime
+// validationErrorsIn returns the validation errors err is or wraps, nil if there are none. A single
+// one may be passed as a value, and unwraps to an empty list, which says nothing to the client.
+func validationErrorsIn(err error) *error2.ValidationErrors {
+	var list *error2.ValidationErrors
+	if errors.As(err, &list) && list != nil && len(*list) > 0 {
+		return list
+	}
+	var value error2.ValidationErrors
+	if errors.As(err, &value) && len(value) > 0 {
+		return &value
+	}
+	var one error2.ValidationError
+	if errors.As(err, &one) {
+		return &error2.ValidationErrors{one}
+	}
+	var pointer *error2.ValidationError
+	if errors.As(err, &pointer) && pointer != nil {
+		return &error2.ValidationErrors{*pointer}
+	}
+	return nil
+}
+
+// isTimeLikeType reports whether a single value can stand for t: a time.Time, or a struct around
+// one, and which field the time is in. tag is the one the request is bound by.
+//
+// A time the tag hides from requests does not count when t has another field a request may set:
+// that is a DTO with a timestamp of its own, not a date with some extras.
+func isTimeLikeType(t reflect.Type, tag string) (ok bool, index []int, direct bool) {
 	if t == timeType {
-		return true, -1, true
+		return true, nil, true
 	}
 	if t.Kind() != reflect.Struct {
-		return false, -1, false
+		return false, nil, false
 	}
+	hidden, others := -1, false
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
-		if f.Type != timeType {
-			continue
-		}
-		hidden := model.ParseStructTag(f, model.JSONTagName).Skip || model.ParseStructTag(f, model.SchemeTagName).Skip
-		if !hidden || t.NumField() == 1 {
-			return true, i, false
+		skipped := model.ParseStructTag(f, tag).Skip
+		switch {
+		case f.Type == timeType && !skipped:
+			return true, []int{i}, false
+		case f.Type == timeType && hidden < 0:
+			hidden = i
+		case f.IsExported() && !skipped:
+			others = true
 		}
 	}
-	return false, -1, false
+	if hidden >= 0 && !others {
+		return true, []int{hidden}, false
+	}
+	// model.DateLocal is a struct around a struct around a time.
+	if t.NumField() == 1 && t.Field(0).Anonymous {
+		if ok, inner, direct := isTimeLikeType(t.Field(0).Type, tag); ok && !direct {
+			return true, append([]int{0}, inner...), false
+		}
+	}
+	return false, nil, false
 }
 
 // parseTimeString tries multiple formats commonly used in the project and RFC standards
@@ -111,13 +146,13 @@ func parseTimeString(s string) (time.Time, error) {
 
 // setTimeLikeFromValue attempts to set a struct field of time-like type from a string value
 // Returns true if the field was recognized as time-like and set (or cleared), false otherwise.
-func setTimeLikeFromValue(field reflect.Value, value any) (bool, error) {
+func setTimeLikeFromValue(field reflect.Value, value any, tag string) (bool, error) {
 	// Only applicable to struct kinds (including time.Time which is also a struct)
 	if field.Kind() != reflect.Struct {
 		return false, nil
 	}
 
-	ok, idx, direct := isTimeLikeType(field.Type())
+	ok, index, direct := isTimeLikeType(field.Type(), tag)
 	if !ok {
 		return false, nil
 	}
@@ -135,7 +170,7 @@ func setTimeLikeFromValue(field reflect.Value, value any) (bool, error) {
 			return true, nil
 		}
 		// wrapper with inner time.Time
-		inner := field.Field(idx)
+		inner := field.FieldByIndex(index)
 		if inner.CanSet() {
 			inner.Set(reflect.Zero(inner.Type()))
 		}
@@ -151,7 +186,7 @@ func setTimeLikeFromValue(field reflect.Value, value any) (bool, error) {
 		if direct {
 			field.Set(reflect.Zero(field.Type()))
 		} else {
-			inner := field.Field(idx)
+			inner := field.FieldByIndex(index)
 			if inner.CanSet() {
 				inner.Set(reflect.Zero(inner.Type()))
 			}
@@ -168,7 +203,7 @@ func setTimeLikeFromValue(field reflect.Value, value any) (bool, error) {
 		field.Set(reflect.ValueOf(t))
 		return true, nil
 	}
-	inner := field.Field(idx)
+	inner := field.FieldByIndex(index)
 	if inner.CanSet() {
 		inner.Set(reflect.ValueOf(t))
 	}

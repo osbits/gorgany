@@ -72,6 +72,12 @@ func (r *spaResponse) RawWriter() http.ResponseWriter {
 func (r *spaResponse) Bytes(b []byte, code int) { r.rec.status, r.rec.body = code, b }
 func (r *spaResponse) Text(s string, code int)  { r.rec.status, r.rec.text = code, s }
 func (r *spaResponse) JSON(v any, code int)     { r.rec.status, r.rec.json = code, v }
+func (r *spaResponse) Header() http.Header {
+	if r.rec.headers == nil {
+		r.rec.headers = http.Header{}
+	}
+	return r.rec.headers
+}
 func (r *spaResponse) SetHeader(key, value string) {
 	if r.rec.headers == nil {
 		r.rec.headers = http.Header{}
@@ -695,5 +701,35 @@ func TestAnExcludedFileIsNotServedUnderAnotherSpelling(t *testing.T) {
 		controller.Serve(message)
 		assert.Equal(t, status, message.rec.status, path)
 		assert.NotContains(t, string(message.rec.body), "secret", path)
+	}
+}
+
+// TestAFileWithACookieIsNotForASharedCache: the session middleware may put a live session's cookie
+// on any response, and an asset was sent with it as public for a year.
+func TestAFileWithACookieIsNotForASharedCache(t *testing.T) {
+	spa := NewSpaController(builtApp(t))
+	for path, want := range map[string]string{
+		"/assets/app.4f3a91c2.js": "private, max-age=31536000, immutable",
+		"/assets/logo.png":        "private, max-age=300",
+		"/settings":               SpaIndexCacheControl,
+	} {
+		message := spaRequestFor(path)
+		message.Response().Header().Set("Set-Cookie", "session=live")
+		spa.Serve(message)
+		assert.Equal(t, want, message.rec.headers.Get("Cache-Control"), path)
+		assert.NotEmpty(t, message.rec.headers.Get("Set-Cookie"), "a renewed session still reaches its browser")
+	}
+
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "a.txt"), []byte("a"), 0o600))
+	for cookie, want := range map[string]string{"": "", "session=live": "private"} {
+		message := spaRequestFor("/public/a.txt")
+		if cookie != "" {
+			message.Response().Header().Set("Set-Cookie", cookie)
+		}
+		NewPublicControllerAt("/public/*", root).load(message)
+		_, body, _ := message.rec.result()
+		assert.Equal(t, "a", string(body))
+		assert.Equal(t, want, message.rec.headers.Get("Cache-Control"))
 	}
 }

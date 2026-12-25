@@ -40,7 +40,7 @@ func writeNested(v reflect.Value, inPlace bool, path *nesting) (json.RawMessage,
 		return writeStruct(v, allowed, inPlace, path)
 
 	case reflect.Pointer:
-		if v.IsNil() || marshalsItself(v.Type().Elem(), true) {
+		if v.IsNil() || marshalsItself(v.Type().Elem(), true) && !isNullField(v.Type().Elem()) {
 			return writeAlone(v, inPlace)
 		}
 		return writeNested(v.Elem(), true, path)

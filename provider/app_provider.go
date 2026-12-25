@@ -31,7 +31,7 @@ func (a AppProvider) Register(container core.IContainer) {
 		}))
 
 		err.HandleErrorWithStacktrace(container.SingletonLazy(func() core.ISessionStorage {
-			return auth.NewDbSessionStorage(setting.Duration("auth.session.lifeTime"))
+			return auth.NewDbSessionStorage(setting.Seconds("auth.session.lifeTime"))
 		}))
 
 		// Register session factory for database storage with mediator
@@ -43,7 +43,7 @@ func (a AppProvider) Register(container core.IContainer) {
 	} else {
 		// Default to memory storage
 		err.HandleErrorWithStacktrace(container.SingletonLazy(func() core.ISessionStorage {
-			return auth.NewMemorySession(setting.Duration("auth.session.lifeTime"))
+			return auth.NewMemorySession(setting.Seconds("auth.session.lifeTime"))
 		}))
 
 		// Register session factory for memory storage

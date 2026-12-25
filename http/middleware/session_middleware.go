@@ -164,9 +164,12 @@ func (thiz SessionMiddleware) Handle(next func(core.HttpMessage)) func(core.Http
 // The browser drops the cookie when its Max-Age is over, which was counted from the response
 // that created the session. The session itself lives on with every request, so a user was logged
 // out one lifetime after the login, in the middle of their work.
+//
+// Only a user's. An anonymous session gives way to another one at the login, and a response that
+// was on its way since before would bring the old cookie back and undo it.
 func (thiz SessionMiddleware) resendCookie(message core.HttpMessage, session core.ISession, now time.Time) {
 	messageContext, ok := message.Context().Value(core.MessageContextKey).(core.IMessageContext)
-	if !ok || messageContext.GetCookieManager() == nil {
+	if !ok || messageContext.GetCookieManager() == nil || session.GetUserId() == "" {
 		return
 	}
 	// Only the cookie the client sent. Another strategy may name its sessions some other way,

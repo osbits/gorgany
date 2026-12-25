@@ -642,6 +642,12 @@ func TestMessage_Close(t *testing.T) {
 
 	// Initialize and close
 	msg.Init()
+	assert.NoError(t, msg.Close())
+	// The response is out: a session nobody asked for is not looked up any more, which might renew
+	// it with a cookie that never arrives.
+	mockAuthStrategy.AssertNotCalled(t, "CurrentSession", mock.Anything)
+
+	msg.Session().Get()
 	err := msg.Close()
 
 	// Verify

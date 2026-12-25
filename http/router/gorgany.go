@@ -516,8 +516,15 @@ func filterApplies(cfg core.IMiddlewareConfig, requestPath string) bool {
 // Excludes keep to matches: "/admin/login/**" never excluded /admin/login itself, and starting
 // to would switch a filter off where it runs today.
 func matchesSubtree(pattern, path string) bool {
-	pattern, path = caseless.Fold(pattern), caseless.Fold(path)
-	return matches(pattern, path) || strings.HasSuffix(pattern, "/**") && path == strings.TrimSuffix(pattern, "/**")
+	if pattern == "" || pattern == "/**" {
+		return pattern != ""
+	}
+	if len(pattern) <= 2 || !strings.HasSuffix(pattern, "**") {
+		return caseless.Equal(path, pattern)
+	}
+	prefix := strings.TrimSuffix(pattern, "**")
+	return caseless.HasPrefix(path, prefix) ||
+		strings.HasSuffix(prefix, "/") && caseless.Equal(path, strings.TrimSuffix(prefix, "/"))
 }
 
 func matches(pattern, path string) bool {

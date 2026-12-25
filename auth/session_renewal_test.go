@@ -271,9 +271,10 @@ func (r *unreadableRepo) FindById(id string) (*DbSessionEntity, error) {
 	return r.fakeSessionRepo.FindById(id)
 }
 
-// TestAFailedRenewalLeavesNoSecondSession: the new session is stored first, so it has to go when
-// the old one cannot be replaced.
-func TestAFailedRenewalLeavesNoSecondSession(t *testing.T) {
+// TestAFailedRenewalKeepsTheOldSessionAndNoOther: the new session is stored first, so it has to go
+// when the old one cannot be replaced. The request goes on with the old one: without a session it
+// would be given an anonymous one, and its cookie would log the user out over one failed write.
+func TestAFailedRenewalKeepsTheOldSessionAndNoOther(t *testing.T) {
 	setup := renewalSetups()[1]
 	id := setup.idleSession(t, "old")
 	setup.repo.beforeSave = func(saved string) {
@@ -284,10 +285,47 @@ func TestAFailedRenewalLeavesNoSecondSession(t *testing.T) {
 	}
 
 	request, cookies := requestCarrying(id)
-	assert.Nil(t, setup.server(0).CurrentSession(contextWith(request)))
+	current := setup.server(0).CurrentSession(contextWith(request))
+	require.NotNil(t, current)
+	assert.Equal(t, id, current.GetId())
+	assert.Equal(t, "u-1", current.GetUserId())
 	assert.Empty(t, cookiesNamed(cookies, SessionCookieName()))
 	assert.Len(t, setup.repo.rows, 1, "only the old session is left")
 	assert.True(t, setup.repo.has(id))
+
+	setup.repo.beforeSave, setup.repo.saveErr = nil, nil
+	request, _ = requestCarrying(id)
+	assert.NotEqual(t, id, setup.server(0).CurrentSession(contextWith(request)).GetId(), "and the next request renews it")
+}
+
+// ownRepository is an application's, which embeds the framework's and keeps its rows elsewhere.
+type ownRepository struct {
+	*DbSessionRepository
+	rows    map[string]*DbSessionEntity
+	deleted []string
+}
+
+func (r *ownRepository) FindById(id string) (*DbSessionEntity, error) { return r.rows[id], nil }
+func (r *ownRepository) DeleteById(id string) (bool, error) {
+	r.deleted = append(r.deleted, id)
+	_, ok := r.rows[id]
+	delete(r.rows, id)
+	return ok, nil
+}
+
+// TestARepositoryThatEmbedsOursIsAskedToDelete: the method that deletes one version of a row is
+// promoted from the embedded repository, and was called instead of the application's DeleteById.
+func TestARepositoryThatEmbedsOursIsAskedToDelete(t *testing.T) {
+	for name, embedded := range map[string]*DbSessionRepository{"wired": {}, "not wired": nil} {
+		repo := &ownRepository{DbSessionRepository: embedded, rows: map[string]*DbSessionEntity{"s": liveRow("s", "u-1")}}
+		storage := NewDbSessionStorageWithRepository(time.Hour, repo)
+		revoked, err := storage.RevokeSession("s")
+		require.NoError(t, err, name)
+		assert.True(t, revoked, name)
+		assert.Equal(t, []string{"s"}, repo.deleted, name)
+	}
+	_, ours := versionedDelete(NewDbSessionRepository())
+	assert.True(t, ours, "our own still deletes only the version it has read")
 }
 
 // TestARenewalDoesNotCarryAUserTheSessionLost: the user id is read before the new session is

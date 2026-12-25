@@ -3,7 +3,6 @@ package http
 import (
 	"encoding"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -15,7 +14,7 @@ import (
 
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/osbits/gorgany/v2/db"
-	error2 "github.com/osbits/gorgany/v2/err"
+	dbfield "github.com/osbits/gorgany/v2/db/field"
 	"github.com/osbits/gorgany/v2/log"
 	"github.com/osbits/gorgany/v2/model"
 	"github.com/osbits/gorgany/v2/service/cache"
@@ -204,19 +203,25 @@ func (b valueBinder) setMap(field reflect.Value, key string, value any) error {
 }
 
 func (b valueBinder) setStruct(field reflect.Value, key string, value any) error {
-	if ok, err := setTimeLikeFromValue(field, value); ok {
-		if err != nil {
-			return newValidationError(key, "Cannot parse time value: %v", err)
-		}
-		return nil
-	}
-
 	if bound, err := bindObject(field, key, value); bound {
 		return err
 	}
 
-	if found, err := b.initDomain(field, key, value); err != nil || found {
-		return err
+	// Before the dates: a domain with a CreatedAt is named by its primary key, not by a date.
+	if field.Type() != timeType {
+		if found, err := b.initDomain(field, key, value); err != nil || found {
+			return err
+		}
+		if bound, err := b.setNullable(field, key, value); bound {
+			return err
+		}
+	}
+
+	if ok, err := setTimeLikeFromValue(field, value, b.tag); ok {
+		if err != nil {
+			return newValidationError(key, "Cannot parse time value: %v", err)
+		}
+		return nil
 	}
 
 	if object, ok := asObject(value); ok {
@@ -233,9 +238,42 @@ func (b valueBinder) setStruct(field reflect.Value, key string, value any) error
 	return nil
 }
 
+// setNullable binds a single value to one of the sql.Null types, or a field.NullField around one:
+// to the value it holds, which makes it valid. An object still names its fields one by one.
+//
+// Empty text is no value in a form, where it is what an empty input sends, and never a date.
+func (b valueBinder) setNullable(field reflect.Value, key string, value any) (bool, error) {
+	holder := field
+	if t := field.Type(); t.PkgPath() == nullFieldPackage && strings.HasPrefix(t.Name(), "NullField[") {
+		holder = field.Field(0)
+	}
+	if t := holder.Type(); t.PkgPath() != "database/sql" || t.NumField() != 2 || t.Field(1).Name != "Valid" {
+		return false, nil
+	}
+	if _, isObject := asObject(value); isObject {
+		return false, nil
+	}
+
+	held, valid := holder.Field(0), holder.Field(1)
+	field.Set(reflect.Zero(field.Type()))
+	isDate, _, _ := isTimeLikeType(held.Type(), b.tag)
+	if value == nil || value == "" && (b.form || isDate) {
+		return true, nil
+	}
+	if err := b.setFieldValue(held, key, value); err != nil {
+		return true, err
+	}
+	valid.SetBool(true)
+	return true, nil
+}
+
 func (b valueBinder) setPrimitive(field reflect.Value, key string, value any) error {
 	if value == nil {
 		field.Set(reflect.Zero(field.Type()))
+		return nil
+	}
+	if number, ok := value.(json.Number); ok && field.Type() == numberType {
+		field.SetString(number.String()) // with every digit, which is what the type is for
 		return nil
 	}
 	if bound, err := bindText(field, key, value); bound {
@@ -286,9 +324,8 @@ func (b valueBinder) callBindMethodIfExists(command any, fieldName string, value
 		outputs = methodValue.Call(nil)
 	case 1:
 		argument := reflect.New(methodType.In(0)).Elem()
-		if _, isObject := asObject(value); argument.Kind() == reflect.Interface && value != nil &&
-			!isObject && reflect.TypeOf(value).Kind() != reflect.Slice {
-			// A parameter of type any has always been given the text of a single value.
+		if _, isObject := asObject(value); argument.Kind() == reflect.Interface && value != nil && !isObject {
+			// A parameter of type any has always been given the text of anything but an object.
 			value = textOf(value)
 		}
 		if methodType.IsVariadic() && value != nil && reflect.TypeOf(value).Kind() != reflect.Slice {
@@ -314,9 +351,8 @@ func (b valueBinder) callBindMethodIfExists(command any, fieldName string, value
 		return false, fmt.Errorf("method %s must return error or nothing", method.Name)
 	}
 
-	var validationErrors *error2.ValidationErrors
-	if errors.As(output, &validationErrors) {
-		return false, output
+	if validationErrors := validationErrorsIn(output); validationErrors != nil {
+		return false, validationErrors
 	}
 	return false, newValidationError(fieldName, "%s", output.Error())
 }
@@ -328,7 +364,7 @@ func (b valueBinder) initDomain(field reflect.Value, fieldName string, value any
 	if !util.IsGenericImplemented(instance, (*core.IDomain[any])(nil)) {
 		return false, nil
 	}
-	if value == nil {
+	if value == nil || value == "" { // an empty select names no record
 		field.Set(reflect.Zero(field.Type()))
 		return true, nil
 	}
@@ -408,11 +444,27 @@ func bindText(field reflect.Value, key string, value any) (bool, error) {
 		return false, nil
 	}
 
-	text := textOf(value)
+	// A number is passed on with every digit, as a decimal wants it. One no float64 can hold is
+	// refused, as encoding/json refuses it for a plain field: a type of any precision would work
+	// on 1e30000000 for seconds.
+	text := fmt.Sprintf("%v", value)
+	if number, ok := value.(json.Number); ok && !isInRange(number) {
+		return true, newValidationError(key, "The number %s is out of range", text)
+	}
 	if err := reader.UnmarshalText([]byte(text)); err != nil {
 		return true, newValidationError(key, "Cannot convert '%s' to type %s: %v", text, field.Type().String(), err)
 	}
 	return true, nil
+}
+
+// isInRange reports whether a float64 can hold number, if not every digit of it.
+func isInRange(number json.Number) bool {
+	float, err := number.Float64()
+	if err != nil {
+		return false
+	}
+	mantissa, _, _ := strings.Cut(strings.ToLower(number.String()), "e")
+	return float != 0 || !strings.ContainsAny(mantissa, "123456789")
 }
 
 // asObject returns value as an object. A form writes one as sort[0][field]=…, whose members are
@@ -483,4 +535,8 @@ func plainValue(value any) (any, error) {
 	return value, nil
 }
 
-var timeType = reflect.TypeOf(time.Time{})
+var (
+	timeType         = reflect.TypeFor[time.Time]()
+	numberType       = reflect.TypeFor[json.Number]()
+	nullFieldPackage = reflect.TypeFor[dbfield.NullField[int]]().PkgPath()
+)

@@ -1,6 +1,7 @@
 package setting
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -34,5 +35,17 @@ t:
 		"none": -time.Second, "typed": time.Minute, "empty": 0, "word": 0, "list": 0, "unset": 0,
 	} {
 		assert.Equal(t, want, Duration("t."+key), key)
+	}
+}
+
+// TestSeconds: a session that should never end is configured with a very large number.
+func TestSeconds(t *testing.T) {
+	t.Cleanup(viper.Reset)
+	for value, want := range map[any]time.Duration{
+		3600: time.Hour, "3600": time.Hour, "1h": time.Hour,
+		3153600000: 876000 * time.Hour, 99999999999999: math.MaxInt64, "": 0,
+	} {
+		viper.Set("t.value", value)
+		assert.Equal(t, want, Seconds("t.value"), "%v", value)
 	}
 }

@@ -60,11 +60,16 @@ func TestTheSessionCookieOutlivesOneLifetime(t *testing.T) {
 		"long after the first lifetime":      {5 * time.Hour, 10 * time.Minute, "session-1", 1},
 		"a session that is not in a cookie":  {20 * time.Minute, 10 * time.Minute, "", 0},
 		"a cookie for another session":       {20 * time.Minute, 10 * time.Minute, "session-0", 0},
+		// A slow response would bring the cookie back after the login that replaced it.
+		"nobody is signed in": {20 * time.Minute, 10 * time.Minute, "session-1", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			now := time.Now()
 			session := &agedSession{writableSession: newWritableSession(), created: now.Add(-test.created)}
 			session.lastActivity = now.Add(-test.active)
+			if name != "nobody is signed in" {
+				session.SetUserId("u-1")
+			}
 			middleware, _ := sessionMiddlewareWith(session)
 
 			cookies := &recordingCookies{sent: map[string]string{}}
@@ -93,6 +98,7 @@ func TestAUserWhoKeepsWorkingKeepsTheCookie(t *testing.T) {
 	start := time.Now()
 	session := &agedSession{writableSession: newWritableSession(), created: start}
 	session.lastActivity = start
+	session.SetUserId("u-1")
 	expires := start.Add(time.Hour)
 
 	for at := 5 * time.Minute; at < 3*time.Hour; at += 5 * time.Minute {
