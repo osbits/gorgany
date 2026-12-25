@@ -36,11 +36,12 @@ var ErrRevocationPending = fmt.Errorf("a revocation is still owed for the presen
 // It returns ErrReplacedByLogin, and no session, when the request still carries the cookie of a
 // session that a parallel request has just logged in on.
 func (thiz *StandardAuthStrategy) NewSessionWithoutUser(ctx context.Context) (core.ISession, error) {
-	replaced, err := thiz.replacedByLogin(presentedCookie(ctx))
+	presented := presentedCookie(ctx)
+	seen, err := loginMarkOf(thiz.sessionManager, presented)
 	if err != nil {
 		return nil, fmt.Errorf("session creation failed: could not look for a login: %w", err)
 	}
-	if replaced {
+	if counts(seen) {
 		return nil, ErrReplacedByLogin
 	}
 
@@ -49,12 +50,9 @@ func (thiz *StandardAuthStrategy) NewSessionWithoutUser(ctx context.Context) (co
 		return nil, err
 	}
 
-	messageContext, ok := ctx.Value(core.MessageContextKey).(core.IMessageContext)
-	if !ok {
-		return nil, fmt.Errorf("Ctx is not core.IMessageContext instance")
+	if err := sendCookieUnless(ctx, cookie, loginsAfter(thiz.sessionManager, presented, seen)); err != nil {
+		return nil, err
 	}
-	messageContext.GetCookieManager().SetCookie(cookie)
-
 	return session, nil
 }
 
@@ -204,17 +202,15 @@ func (thiz *StandardAuthStrategy) ShouldRotateSession(session core.ISession) boo
 func (thiz *StandardAuthStrategy) RotateSession(
 	ctx context.Context, oldSession core.ISession) (core.ISession, error) {
 
+	loggedIn := watchLogins(ctx, thiz.sessionManager)
 	session, cookie, err := thiz.rotateSession(ctx, oldSession)
 	if err != nil {
 		return nil, err
 	}
 
-	messageContext, ok := ctx.Value(core.MessageContextKey).(core.IMessageContext)
-	if !ok {
-		return nil, fmt.Errorf("Ctx is not core.IMessageContext instance")
+	if err := sendCookieUnless(ctx, cookie, loggedIn); err != nil {
+		return nil, err
 	}
-	messageContext.GetCookieManager().SetCookie(cookie)
-
 	return session, nil
 }
 
@@ -535,7 +531,7 @@ func (thiz *StandardAuthStrategy) CurrentSession(ctx context.Context) core.ISess
 	// too: the browser may never see the other response. Another storage may have a reason of
 	// its own to name a session differently from its cookie.
 	if _, ok := thiz.replacer(); ok && session.GetId() != presented {
-		if err := sendCookie(ctx, thiz.cookieFor(session)); err != nil {
+		if err := SendSessionCookie(ctx, thiz.sessionManager, thiz.cookieFor(session)); err != nil {
 			err2.HandleError(err)
 		}
 	}

@@ -1,7 +1,10 @@
 package http
 
 import (
+	"bufio"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -168,3 +171,89 @@ func (p *plainWriter) Header() http.Header {
 }
 func (p *plainWriter) Write(b []byte) (int, error) { return len(b), nil }
 func (p *plainWriter) WriteHeader(int)             {}
+
+// hijackable and flushable writers send the headers in their own ways.
+type everyWayWriter struct {
+	*httptest.ResponseRecorder
+	hijacked http.Header
+}
+
+func (w *everyWayWriter) ReadFrom(r io.Reader) (int64, error) {
+	return io.Copy(writeOnly{w.ResponseRecorder}, r)
+}
+
+func (w *everyWayWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.hijacked = w.Header().Clone()
+	return nil, nil, nil
+}
+
+// TestWhatWaitsForTheHeadersChangesThem: once, and in time, whatever sends them.
+func TestWhatWaitsForTheHeadersChangesThem(t *testing.T) {
+	for name, send := range map[string]func(*ResponseWriterWrapper){
+		"WriteHeader": func(w *ResponseWriterWrapper) { w.WriteHeader(http.StatusNoContent) },
+		"Write":       func(w *ResponseWriterWrapper) { _, _ = w.Write([]byte("a")) },
+		"WriteString": func(w *ResponseWriterWrapper) { _, _ = w.WriteString("a") },
+		"ReadFrom":    func(w *ResponseWriterWrapper) { _, _ = w.ReadFrom(strings.NewReader("a")) },
+		"Flush":       func(w *ResponseWriterWrapper) { w.Flush() },
+		"nothing":     func(w *ResponseWriterWrapper) { w.FinishHeaders(); w.WriteHeader(http.StatusOK) },
+		"Hijack":      func(w *ResponseWriterWrapper) { _, _, _ = w.Hijack() },
+	} {
+		for _, optional := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, optional interfaces %t", name, optional), func(t *testing.T) {
+				writer := &everyWayWriter{ResponseRecorder: httptest.NewRecorder()}
+				wrapper := wrapperOver(writer)
+				if optional {
+					wrapper.Flusher, wrapper.Hijacker, wrapper.ReaderFrom, wrapper.StringWriter = writer, writer, writer, writer
+				} else if name == "Flush" || name == "Hijack" {
+					t.Skip("sends nothing")
+				}
+				cookies, calls := NewCookieManager(wrapper, httptest.NewRequest(http.MethodGet, "/", nil)), 0
+				cookies.SetCookie(&http.Cookie{Name: "a", Value: "1"})
+				cookies.BeforeHeaders(func(header http.Header) {
+					calls++
+					header.Del("Set-Cookie")
+				})
+
+				send(wrapper)
+				sent := writer.hijacked
+				if name != "Hijack" {
+					sent = writer.Result().Header
+				}
+				assert.Empty(t, sent["Set-Cookie"])
+
+				cookies.BeforeHeaders(func(http.Header) { calls++ })
+				_, _ = wrapper.Write([]byte("b"))
+				wrapper.FinishHeaders()
+				assert.Equal(t, 1, calls)
+			})
+		}
+	}
+}
+
+// TestAnInformationalResponseIsNotTheOne whose headers were waited for.
+func TestAnInformationalResponseIsNotTheOne(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		wrapper := wrapperOver(w)
+		wrapper.BeforeHeaders(func(header http.Header) { calls++; header.Set("X-Late", "yes") })
+		wrapper.WriteHeader(http.StatusEarlyHints)
+		assert.Zero(t, calls)
+		wrapper.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	response, err := http.Get(server.URL)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	assert.Equal(t, "yes", response.Header.Get("X-Late"))
+	assert.Equal(t, 1, calls)
+}
+
+// TestACookieManagerOverAnotherWriterSetsCookiesAsBefore.
+func TestACookieManagerOverAnotherWriterSetsCookiesAsBefore(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	cookies := NewCookieManager(recorder, httptest.NewRequest(http.MethodGet, "/", nil))
+	cookies.SetCookie(&http.Cookie{Name: "a", Value: "1"})
+	cookies.BeforeHeaders(func(http.Header) { t.Error("nobody can call it in time") })
+	recorder.WriteHeader(http.StatusOK)
+	assert.Len(t, recorder.Result().Cookies(), 1)
+}

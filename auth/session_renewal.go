@@ -50,7 +50,11 @@ type sessionReplacer interface {
 // RevokeSession, which a renewal has to call. It renews as it did before, and so does every
 // other storage.
 func (thiz *StandardAuthStrategy) replacer() (sessionReplacer, bool) {
-	switch storage := thiz.sessionManager.(type) {
+	return replacerOf(thiz.sessionManager)
+}
+
+func replacerOf(storage core.ISessionStorage) (sessionReplacer, bool) {
+	switch storage := storage.(type) {
 	case *DbSessionStorage:
 		return storage, true
 	case *MemorySession:
@@ -120,7 +124,7 @@ func (thiz *StandardAuthStrategy) renewSession(
 		cookie = thiz.cookieFor(next)
 	}
 
-	if err := sendCookie(ctx, cookie); err != nil {
+	if err := SendSessionCookie(ctx, thiz.sessionManager, cookie); err != nil {
 		return nil, err
 	}
 	return next, nil
@@ -132,15 +136,6 @@ func (thiz *StandardAuthStrategy) renewSession(
 func goesOn(old core.ISession, err error) core.ISession {
 	err2.HandleError(fmt.Errorf("session %s could not be renewed and goes on: %w", old.GetId(), err))
 	return old
-}
-
-func sendCookie(ctx context.Context, cookie *http.Cookie) error {
-	messageContext, ok := ctx.Value(core.MessageContextKey).(core.IMessageContext)
-	if !ok {
-		return fmt.Errorf("ctx is not core.IMessageContext instance")
-	}
-	messageContext.GetCookieManager().SetCookie(cookie)
-	return nil
 }
 
 // sessionIdentity is what crosses from a session onto the one that takes its place.

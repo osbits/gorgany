@@ -106,15 +106,27 @@ func (thiz *StandardAuthStrategy) setLoginMark(id string, until time.Time) error
 
 // replacedByLogin reports whether id gave way to a login a moment ago.
 func (thiz *StandardAuthStrategy) replacedByLogin(id string) (bool, error) {
+	until, err := loginMarkOf(thiz.sessionManager, id)
+	return counts(until), err
+}
+
+// counts reports whether a mark that counts until the given time, in Unix milliseconds, still does.
+func counts(until int64) bool { return time.Now().UnixMilli() < until }
+
+// loginMarkOf returns until when the mark of id counts, in Unix milliseconds, or 0 if it has none.
+func loginMarkOf(storage core.ISessionStorage, id string) (int64, error) {
 	if !validSessionId(id) {
-		return false, nil
+		return 0, nil
 	}
-	mark, err := thiz.sessionManager.GetSessionById(loginMark(id))
+	mark, err := storage.GetSessionById(loginMark(id))
 	if err != nil || mark == nil {
-		return false, err
+		return 0, err
 	}
 	until, isMark := loginMarkUntil(mark)
-	return isMark && time.Now().UnixMilli() < until, nil
+	if !isMark {
+		return 0, nil
+	}
+	return until, nil
 }
 
 // presentedCookie returns the identifier in the session cookie of the request, which is what the

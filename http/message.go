@@ -60,9 +60,38 @@ type ResponseWriterWrapper struct {
 	StatusCode int
 	Body       io.ReadCloser
 	Headers    http.Header
+
+	beforeHeaders []func(header http.Header)
+	headersSent   bool
+}
+
+// BeforeHeaders has f called just before the headers of the response are sent, when it can still
+// change them. It does nothing once they are.
+func (thiz *ResponseWriterWrapper) BeforeHeaders(f func(header http.Header)) {
+	if !thiz.headersSent {
+		thiz.beforeHeaders = append(thiz.beforeHeaders, f)
+	}
+}
+
+// FinishHeaders calls what waits for the headers, unless they are sent already. Every method that sends
+// them does so first. The router calls it when the handler is done, because net/http sends the headers
+// itself if the handler wrote nothing.
+func (thiz *ResponseWriterWrapper) FinishHeaders() {
+	if thiz.headersSent {
+		return
+	}
+	thiz.headersSent = true
+	for _, f := range thiz.beforeHeaders {
+		f(thiz.Header())
+	}
+	thiz.beforeHeaders = nil
 }
 
 func (thiz *ResponseWriterWrapper) WriteHeader(code int) {
+	// An informational response goes ahead of the real one, whose headers are still to come.
+	if code >= 200 || code == http.StatusSwitchingProtocols {
+		thiz.FinishHeaders()
+	}
 	thiz.StatusCode = code
 	thiz.ResponseWriter.WriteHeader(code)
 }
@@ -73,6 +102,7 @@ func (thiz *ResponseWriterWrapper) Header() http.Header {
 }
 
 func (thiz *ResponseWriterWrapper) Write(b []byte) (int, error) {
+	thiz.FinishHeaders()
 	thiz.Body = io.NopCloser(bytes.NewBuffer(b))
 	return thiz.ResponseWriter.Write(b)
 }
@@ -97,6 +127,7 @@ func (o writeOnly) Write(p []byte) (int, error) { return o.w.Write(p) }
 // in the framework reads Body.
 func (thiz *ResponseWriterWrapper) ReadFrom(r io.Reader) (int64, error) {
 	if thiz.ReaderFrom != nil {
+		thiz.FinishHeaders()
 		return thiz.ReaderFrom.ReadFrom(r)
 	}
 	return io.Copy(writeOnly{thiz}, r)
@@ -105,6 +136,7 @@ func (thiz *ResponseWriterWrapper) ReadFrom(r io.Reader) (int64, error) {
 // WriteString writes s, using the underlying writer's own WriteString when it has one.
 func (thiz *ResponseWriterWrapper) WriteString(s string) (int, error) {
 	if thiz.StringWriter != nil {
+		thiz.FinishHeaders()
 		return thiz.StringWriter.WriteString(s)
 	}
 	return thiz.Write([]byte(s))
@@ -115,6 +147,7 @@ func (thiz *ResponseWriterWrapper) WriteString(s string) (int, error) {
 // truthful answer rather than a swallowed failure.
 func (thiz *ResponseWriterWrapper) Flush() {
 	if thiz.Flusher != nil {
+		thiz.FinishHeaders()
 		thiz.Flusher.Flush()
 	}
 }
@@ -125,6 +158,7 @@ func (thiz *ResponseWriterWrapper) Flush() {
 // expects instead of a panic RecoveryMiddleware turns into a 500.
 func (thiz *ResponseWriterWrapper) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if thiz.Hijacker != nil {
+		thiz.FinishHeaders()
 		return thiz.Hijacker.Hijack()
 	}
 	return nil, nil, http.ErrNotSupported

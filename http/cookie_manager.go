@@ -20,6 +20,15 @@ func (thiz *CookieManager) SetCookie(cookie *http.Cookie) {
 	http.SetCookie(thiz.writer, cookie)
 }
 
+// BeforeHeaders has f called just before the headers of the response are sent, which may take cookies
+// back then. A writer that is not the one of the framework's router may not support it, and f is
+// not called.
+func (thiz *CookieManager) BeforeHeaders(f func(header http.Header)) {
+	if writer, ok := thiz.writer.(interface{ BeforeHeaders(func(http.Header)) }); ok {
+		writer.BeforeHeaders(f)
+	}
+}
+
 func (thiz *CookieManager) GetCookie(key string) *http.Cookie {
 	cookie, err := thiz.request.Cookie(key)
 	if err != nil {

@@ -98,6 +98,7 @@ func (r *ChiRouterAdapter) Init() {
 			ctx := context.WithValue(req.Context(), core.FullMessageInstanceContextKey, msg)
 			defer msg.Close()
 			next.ServeHTTP(wrapper, req.WithContext(ctx))
+			wrapper.FinishHeaders()
 		})
 	})
 

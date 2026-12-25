@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -192,6 +193,88 @@ func TestSessionsMoveOnAcrossServers(t *testing.T) {
 			require.NoError(t, logout)
 			requireNoUserSession(t, g, fmt.Sprintf("round %d", round))
 		}
+	})
+}
+
+type liveUser struct{ core.Authenticable }
+
+func (liveUser) GetId() string { return "u-2" }
+
+// TestNoAnswerAfterALoginBringsAnotherCookie: requests of one browser are answered by two servers, some
+// before and some after the login that is sent among them. The browser keeps the last cookie it gets.
+func TestNoAnswerAfterALoginBringsAnotherCookie(t *testing.T) {
+	sessionEngines(t, func(t *testing.T, g *gorm.DB) {
+		servers := []sessionServer{newSessionServer(t), newSessionServer(t)}
+		idle, taken := time.Now().Add(-40*time.Minute), 0
+
+		for round := 0; round < 40; round++ {
+			id := fmt.Sprintf("visitor-%d", round)
+			if round%4 != 0 { // or one the store has forgotten
+				insertSession(t, g, id, idle, time.Now().Add(20*time.Minute))
+				require.NoError(t, g.Exec("UPDATE sessions SET user_id = '' WHERE id = ?", id).Error)
+			}
+
+			var mu sync.Mutex // the browser, which gets one answer at a time
+			var kept, login string
+			send := func(server sessionServer, handle func(context.Context) (string, error), takes time.Duration) {
+				request, recorder := httptest.NewRequest(http.MethodGet, "/", nil), httptest.NewRecorder()
+				request.AddCookie(&http.Cookie{Name: auth.SessionCookieName(), Value: id})
+				writer := &grghttp.ResponseWriterWrapper{ResponseWriter: recorder}
+				signedInAs, err := handle(context.WithValue(context.Background(), core.MessageContextKey,
+					&sessionRequest{cookies: grghttp.NewCookieManager(writer, request)}))
+				if !assert.NoError(t, err) {
+					return
+				}
+				time.Sleep(takes)
+
+				mu.Lock()
+				defer mu.Unlock()
+				set := len(recorder.Header()["Set-Cookie"])
+				writer.WriteHeader(http.StatusOK)
+				cookies := recorder.Result().Cookies()
+				taken += set - len(cookies)
+				if len(cookies) > 0 {
+					kept = cookies[len(cookies)-1].Value
+				}
+				if signedInAs != "" {
+					login = signedInAs
+				}
+			}
+
+			var wg sync.WaitGroup
+			for i := range 6 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					time.Sleep(time.Duration(i*round%7) * time.Millisecond)
+					server := servers[i%2]
+					if i == 5 {
+						send(server, func(ctx context.Context) (string, error) {
+							session, err := server.strategy.Login(liveUser{}, ctx)
+							if err != nil {
+								return "", err
+							}
+							return session.GetId(), nil
+						}, 0)
+						return
+					}
+					send(server, func(ctx context.Context) (string, error) {
+						if server.strategy.CurrentSession(ctx) != nil {
+							return "", nil
+						}
+						_, err := server.strategy.NewSessionWithoutUser(ctx)
+						if errors.Is(err, auth.ErrReplacedByLogin) {
+							err = nil
+						}
+						return "", err
+					}, time.Duration(i*10)*time.Millisecond)
+				}()
+			}
+			wg.Wait()
+			require.NotEmpty(t, login)
+			require.Equal(t, login, kept, "round %d: the browser is signed in", round)
+		}
+		assert.NotZero(t, taken, "some answers came late")
 	})
 }
 
