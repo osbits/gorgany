@@ -127,7 +127,7 @@ func (c *recordingConn) QueryContext(_ context.Context, query string, args []dri
 	rows := &recordingRows{}
 	switch {
 	case strings.Contains(query, "DATABASE()"), strings.Contains(query, "current_schema()"):
-		return &recordingRows{values: [][]driver.Value{{"shop"}}}, nil
+		return &recordingRows{values: [][]driver.Value{{"shop" + c.set}}}, nil
 	case isLockQuery(query) && c.r.failLock:
 		return nil, errInjected
 	case isLockQuery(query):

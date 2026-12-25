@@ -89,7 +89,8 @@ func SelectedSteps() (int, error) {
 // noLock reports whether the command line has --no-lock.
 func noLock() bool {
 	value, ok := lookupFlag(os.Args, NoLockFlag)
-	return ok && value != "false"
+	off, err := strconv.ParseBool(value)
+	return ok && (off || err != nil) // on its own it has no value
 }
 
 // lookupFlag finds `--name=value`, `-name=value`, `--name value` or `-name value`

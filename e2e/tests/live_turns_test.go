@@ -127,6 +127,20 @@ func (m ownWays) Up() core.MigrationClosure {
 }
 func (ownWays) Down() core.MigrationClosure { return nil }
 
+// aloneInDatabase is a migration that SQL Server lets through only while nobody else is connected to the
+// database.
+type aloneInDatabase struct{}
+
+func (aloneInDatabase) Name() string { return "turn_snapshot" }
+func (aloneInDatabase) Up() core.MigrationClosure {
+	return func(g *gorm.DB) error {
+		return g.Exec("COMMIT; ALTER DATABASE CURRENT SET READ_COMMITTED_SNAPSHOT ON; BEGIN TRANSACTION").Error
+	}
+}
+func (aloneInDatabase) Down() core.MigrationClosure { return nil }
+
+const turnsDatabase = "gorgany_turns"
+
 func turnsScenario(command, engine string) string { return command + "/" + engine }
 
 // TestTurnsChildProcess is the child of the tests below. In any other run it returns at once.
@@ -148,6 +162,11 @@ func TestTurnsChildProcess(t *testing.T) {
 		runMigrateDown(t, "default", 1, tables("turn_first", "turn_second"), slowTable{"turn_log"})
 	case "hang":
 		runMigrateUp(t, "default", inCents{takes: time.Minute})
+	case "alone":
+		config := mssqlConfig()
+		config["db"] = turnsDatabase
+		viper.Set("databases", map[string]any{"default": config})
+		runMigrateUp(t, "default", slowTable{"turn_log"}, aloneInDatabase{})
 	case "own-ways":
 		runMigrateUp(t, "default", ownWays{engine})
 	case "seed":
@@ -211,6 +230,32 @@ func TestAMigrationRunsAsIfThereWereNoLock(t *testing.T) {
 		assert.Zero(t, status, output)
 		assert.Equal(t, []int{6}, amounts(t, g))
 	})
+}
+
+// TestAWaitingRunIsNotInTheWay of an ALTER DATABASE that waits until nobody else is connected.
+func TestAWaitingRunIsNotInTheWay(t *testing.T) {
+	g := gormOf(t, mssqlDataSource(t, mssqlConfig()))
+	drop := func() {
+		require.NoError(t, g.Exec("IF DB_ID('"+turnsDatabase+"') IS NOT NULL BEGIN "+
+			"ALTER DATABASE "+turnsDatabase+" SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "+
+			"DROP DATABASE "+turnsDatabase+" END").Error)
+	}
+	drop()
+	t.Cleanup(drop)
+	require.NoError(t, g.Exec("CREATE DATABASE "+turnsDatabase).Error)
+
+	started := time.Now()
+	first := childOf("alone", "sqlserver")
+	output, err := first.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, first.Start())
+	waitUntilMigrating(t, output)
+	status, said := runScenarioInChild(t, "TestTurnsChildProcess", turnsChildEnv, turnsScenario("alone", "sqlserver"))
+	rest, _ := io.ReadAll(output)
+	assert.NoError(t, first.Wait(), string(rest))
+	assert.Zero(t, status, said)
+	assert.Contains(t, said, "Waiting for our turn")
+	assert.Less(t, time.Since(started), time.Minute)
 }
 
 // TestARollbackThatWaitedRollsBackNothingElse: what it was asked for is no longer the last migration.

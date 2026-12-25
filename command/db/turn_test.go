@@ -142,6 +142,69 @@ func TestTheMigrationsKeepTheirConnection(t *testing.T) {
 	})
 }
 
+// TestAllConnectionsOfThePoolAreKept: a migration may use a second one, past its transaction.
+func TestAllConnectionsOfThePoolAreKept(t *testing.T) {
+	eachTurnEngine(t, func(t *testing.T, open func(t *testing.T, r *recording) *gorm.DB) {
+		handle := open(t, &recording{taken: 3})
+		pool, err := handle.DB()
+		require.NoError(t, err)
+		pool.SetMaxOpenConns(2)
+		pool.SetMaxIdleConns(2)
+		connections := func() (first, second *sql.Conn) {
+			first, err := pool.Conn(context.Background())
+			require.NoError(t, err)
+			second, err = pool.Conn(context.Background())
+			require.NoError(t, err)
+			return first, second
+		}
+		first, second := connections()
+		for name, connection := range map[string]*sql.Conn{"a": first, "b": second} {
+			_, err := connection.ExecContext(context.Background(), "SET search_path TO "+name)
+			require.NoError(t, err)
+		}
+		require.NoError(t, second.Close())
+		require.NoError(t, first.Close())
+
+		inTime(t, func() {
+			endTurn, err := takeTurn(handle)
+			require.NoError(t, err)
+			defer endTurn()
+			first, second = connections()
+			for want, connection := range map[string]*sql.Conn{"a": first, "b": second} {
+				place, err := placeOf(connection, turnEngines[handle.Name()])
+				require.NoError(t, err)
+				assert.Equal(t, "shopSET search_path TO "+want, place, "in the same order")
+				require.NoError(t, connection.Close())
+			}
+		})
+	})
+}
+
+// TestARunWhoseConnectionsWereReplacedStops: the new ones do not have the schema of the application.
+func TestARunWhoseConnectionsWereReplacedStops(t *testing.T) {
+	eachTurnEngine(t, func(t *testing.T, open func(t *testing.T, r *recording) *gorm.DB) {
+		handle := open(t, &recording{taken: 20})
+		pool, err := handle.DB()
+		require.NoError(t, err)
+		pool.SetConnMaxLifetime(10 * time.Millisecond)
+		require.NoError(t, handle.Exec("SET search_path TO tenant").Error)
+		inTime(t, func() {
+			_, err := takeTurn(handle)
+			require.ErrorContains(t, err, `lead to "shop" now`)
+		})
+	})
+}
+
+func TestTheNoLockFlagReadsLikeAnyOther(t *testing.T) {
+	for argument, want := range map[string]bool{
+		"--no-lock": true, "-no-lock": true, "--no-lock=true": true, "--no-lock=1": true,
+		"--no-lock=false": false, "--no-lock=0": false, "--no-lock=F": false, "--steps=1": false,
+	} {
+		withArgs(t, "db:migrate", "down", argument)
+		assert.Equal(t, want, noLock(), argument)
+	}
+}
+
 // TestNoLock: a migration may start db:seed itself, which would wait for that migration.
 func TestNoLock(t *testing.T) {
 	eachTurnEngine(t, func(t *testing.T, open func(t *testing.T, r *recording) *gorm.DB) {

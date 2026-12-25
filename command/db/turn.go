@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"sync"
 	"time"
 
@@ -66,6 +67,8 @@ type turnEngine struct {
 	place string
 	// lock returns the lock for that place. It is given the connection that is to hold it.
 	lock func(place string, connection *sql.Conn) *turnLock
+	// waitsAlone says that a run that waits must have no other connection to the database.
+	waitsAlone bool
 }
 
 var turnEngines = map[string]turnEngine{
@@ -106,7 +109,8 @@ var turnEngines = map[string]turnEngine{
 		place: "SELECT DB_NAME()",
 		// Held in tempdb: a connection to the database itself is in the way of an ALTER DATABASE that needs
 		// the database alone. Azure SQL does not let a connection change its database, and has the lock in
-		// that database.
+		// that database. The pool's connections have nothing to lose: the driver resets them each time.
+		waitsAlone: true,
 		lock: func(database string, connection *sql.Conn) *turnLock {
 			where := "in tempdb"
 			ctx, cancel := context.WithTimeout(context.Background(), turnAnswer)
@@ -214,16 +218,21 @@ func takeTurn(gormInstance *gorm.DB) (func(), error) {
 			pool.SetMaxOpenConns(limit)
 		}
 	}
-	place, connection, err := anotherConnection(pool, engine)
+	theirs, connection, err := checkOut(pool)
 	if err != nil {
 		restoreLimit()
 		return withoutLock(err)
 	}
 	giveBack := func() {
-		// Not to the pool, whose connections all have what the application has set on them, or nothing.
-		_ = connection.Raw(func(any) error { return driver.ErrBadConn })
+		theirs.giveBack()
+		_ = connection.Raw(discard) // it has nothing of what the application may have set on the others
 		_ = connection.Close()
 		restoreLimit()
+	}
+	place, err := placeOf(theirs[0], engine)
+	if err != nil {
+		giveBack()
+		return withoutLock(err)
 	}
 
 	lock := engine.lock(place, connection)
@@ -251,15 +260,25 @@ func takeTurn(gormInstance *gorm.DB) (func(), error) {
 			log.Log().Infof("Still waiting for our turn, for %s now: another db:migrate or db:seed holds %s",
 				time.Since(started).Round(time.Second), lock.holder)
 		}
+		if engine.waitsAlone {
+			theirs.end()
+		}
+		theirs.use()
 		time.Sleep(turnPoll)
 	}
+	theirs.giveBack()
 
-	// A pooler in front of the database may have taken both connections, and have only one for them.
-	ctx, cancel := context.WithTimeout(context.Background(), turnAnswer)
-	defer cancel()
-	if err := pool.PingContext(ctx); err != nil {
+	// On a connection of the pool again. A pooler in front of the database may have taken both connections,
+	// and have only one for them. And the pool may have replaced one that has reached its age.
+	now, err := placeOf(pool, engine)
+	if err != nil {
 		giveBack()
 		return withoutLock(fmt.Errorf("the lock needs a connection of its own: %w", err))
+	}
+	if now != place {
+		giveBack()
+		return nil, fmt.Errorf("the connections of the pool led to %q before this run waited for its turn, and "+
+			"lead to %q now: set the schema or the database in the configuration of the datasource", place, now)
 	}
 
 	letGo := keepConnection(connection)
@@ -270,25 +289,66 @@ func takeTurn(gormInstance *gorm.DB) (func(), error) {
 	}, nil
 }
 
-// anotherConnection returns a connection that is not the one the migrations will get, and what that one works
-// on.
-func anotherConnection(pool *sql.DB, engine turnEngine) (place string, another *sql.Conn, err error) {
-	theirs, err := pool.Conn(context.Background()) // which takes as long as it does for a migration
-	if err != nil {
-		return "", nil, err
+// connections are those the migrations will get, the one that is next first. An application may have set a
+// schema or a role on them, and a new one would not have it.
+type connections []*sql.Conn
+
+// checkOut takes all connections out of the pool that wait in it, or a new one if there is none, and one
+// more for the lock.
+func checkOut(pool *sql.DB) (theirs connections, another *sql.Conn, err error) {
+	for range max(pool.Stats().Idle, 1) {
+		connection, err := pool.Conn(context.Background()) // which takes as long as it does for a migration
+		if err != nil {
+			theirs.giveBack()
+			return nil, nil, err
+		}
+		theirs = append(theirs, connection)
 	}
-	defer func() { _ = theirs.Close() }() // back to the pool, for them
 
 	ctx, cancel := context.WithTimeout(context.Background(), turnAnswer)
 	defer cancel()
-	if err := theirs.QueryRowContext(ctx, engine.place+turnComment).Scan(&place); err != nil {
-		return "", nil, err
-	}
 	another, err = pool.Conn(ctx)
 	if err != nil {
-		return "", nil, fmt.Errorf("the lock needs a connection of its own: %w", err)
+		theirs.giveBack()
+		return nil, nil, fmt.Errorf("the lock needs a connection of its own: %w", err)
 	}
-	return place, another, nil
+	return theirs, another, nil
+}
+
+// giveBack returns the connections to the pool, which hands out the last one first. It does nothing for
+// those that are back or have ended.
+func (c connections) giveBack() {
+	for _, connection := range slices.Backward(c) {
+		_ = connection.Close()
+	}
+}
+
+func (c connections) end() {
+	for _, connection := range c {
+		_ = connection.Raw(discard)
+	}
+	c.giveBack()
+}
+
+// use keeps the connections from being closed for being idle. One that has ended is replaced by the pool.
+func (c connections) use() {
+	ctx, cancel := context.WithTimeout(context.Background(), turnAnswer)
+	defer cancel()
+	for _, connection := range c {
+		_ = connection.PingContext(ctx)
+	}
+}
+
+// discard is for sql.Conn.Raw, and ends the connection.
+func discard(any) error { return driver.ErrBadConn }
+
+func placeOf(connection interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}, engine turnEngine) (place string, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), turnAnswer)
+	defer cancel()
+	err = connection.QueryRowContext(ctx, engine.place+turnComment).Scan(&place)
+	return place, err
 }
 
 // keepConnection uses connection from time to time, until the returned function is called.
