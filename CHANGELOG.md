@@ -80,9 +80,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   request had added, and those a preload condition had left out.
 - An entity in a belongs-to or many-to-many relation whose key names a row that is there is linked to
   it, so `&Role{ID: 10}` is role 10. It was inserted. A later save writes only what you change on it
-  after that, and no column you never set.
+  after that, and no column you never set, even if a hook fills it.
 - A related entity that was read from another datasource, such as a replica, is written only if it was
-  changed, and then only the columns that were. If its row is not there, it is inserted.
+  changed, and then only the columns that were. If its row is not there, it is inserted. Giving it to
+  another owner is refused if the row with its key here belongs to a different one than it did there.
 - An entity that a query returned without its key is refused in a relation.
 - A relation to an entity that a save finds without a row, because each waits for the other, is an
   error.

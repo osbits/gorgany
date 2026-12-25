@@ -369,7 +369,7 @@ func TestACopyThatHoldsItsMetaByValueIsLoaded(t *testing.T) {
 // inTransactionOf runs fn as Transaction does, and rolls back.
 func inTransactionOf(session *MockSession, fn func(tx dbCore.ISession)) {
 	open := &transaction{}
-	fn(&transactionSession{ISession: session, own: open, tx: &mockTransaction{MockExecutor: session.executor, session: session}})
+	fn(&transactionSession{ISession: session, open: open, tx: &mockTransaction{MockExecutor: session.executor, session: session}})
 	open.end(false)
 }
 
@@ -476,14 +476,19 @@ func TestAZeroPartOfAKey(t *testing.T) {
 	}
 	mockDS, sent := answering(t, dbCore.DataSourcePolicy{}, nil)
 	db := mockDS.session
+	there := int64(1)
+	db.executor.countRawFunc = func(context.Context, string, ...any) (int64, error) { return there, nil }
 	pages := New[*page](db)
 	held := read(t, db, &page{ID: 1, LineAuthor: 3, Line: read(t, db, &line{AuthorID: 3})})
 	require.NoError(t, pages.Save(held))
 	assert.Len(t, *sent, 1)
 	*sent = nil
-	held.Line = read(t, db, &line{LineNo: 4})
-	assert.ErrorContains(t, pages.Save(held), "read without its key")
-	assert.Empty(t, *sent)
+	there = 0
+	for _, page := range []*page{held, {}} { // a zero that was not read, over a key and over a zero
+		page.Line = read(t, db, &line{LineNo: 4})
+		assert.ErrorContains(t, pages.Save(page), "read without its key")
+		assert.Empty(t, *sent)
+	}
 }
 
 // TestWhatIsLinkedIsLeftAsItIs: the second save of the same thing replaced the relations of a row

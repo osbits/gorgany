@@ -60,6 +60,15 @@ type noteLine struct {
 	Text    string `gorm:"size:50"`
 }
 
+// noteRemark is about one line, by both parts of its key.
+type noteRemark struct {
+	orm.BaseEntity
+	ID         int64
+	LineOrder  int64
+	LineNumber int64
+	Line       *noteLine `gorm:"foreignKey:LineOrder,LineNumber;references:OrderID,LineNo"`
+}
+
 type noteMember struct {
 	orm.BaseEntity
 	ID     int64
@@ -72,7 +81,7 @@ type noteMember struct {
 // onNotes runs test on every engine, with two customers, tags red, blue and green, and order 1 with
 // all three, two items and two lines.
 func onNotes(t *testing.T, test func(t *testing.T, engine ormEngine, g *gorm.DB, s dbCore.ISession)) {
-	models := []any{&noteCustomer{}, &noteTag{}, &noteOrder{}, &noteItem{}, &noteLine{}, &noteMember{}}
+	models := []any{&noteCustomer{}, &noteTag{}, &noteOrder{}, &noteItem{}, &noteLine{}, &noteRemark{}, &noteMember{}}
 	for _, engine := range ormEngines(t) {
 		t.Run(engine.name, func(t *testing.T) {
 			g := gormOf(t, engine.ds)
@@ -356,6 +365,28 @@ func TestWhatAnotherDatasourceReadIsNotWrittenHere(t *testing.T) {
 		require.NoError(t, orm.New[*noteOrder](s).Save(taker), "an item can be given to a new order")
 		assert.Equal(t, taker.ID, scalar[int64](t, g, "SELECT order_id FROM note_items WHERE name = 'added'"))
 
+		local, err := orm.New[*noteOrder](s).Find(taker.ID)
+		require.NoError(t, err)
+		items, err = orm.New[*noteItem](elsewhere(s)).AllByQuery(s.Query().Eq("name", "added"))
+		require.NoError(t, err)
+		local.ID, local.Items = 0, items
+		require.NoError(t, orm.New[*noteOrder](s).Create(local), "and to a copy of one that is of here")
+		assert.Equal(t, local.ID, scalar[int64](t, g, "SELECT order_id FROM note_items WHERE name = 'added'"))
+
+		items, err = orm.New[*noteItem](elsewhere(s)).AllByQuery(s.Query().Eq("name", "added"))
+		require.NoError(t, err)
+		items[0].Name = "taken over"
+		require.NoError(t, g.Exec("UPDATE note_items SET order_id = 1 WHERE name = 'added'").Error)
+		for _, owner := range []*noteOrder{{Items: items}, read()} {
+			owner.Items = items
+			if owner.ID == 1 {
+				require.NoError(t, g.Exec("UPDATE note_items SET order_id = ? WHERE name = 'added'", taker.ID).Error)
+			}
+			assert.ErrorContains(t, orm.New[*noteOrder](s).Save(owner), "belongs to a different one")
+		}
+		assert.Equal(t, taker.ID, scalar[int64](t, g, "SELECT order_id FROM note_items WHERE name = 'added'"),
+			"the row with that key here is of another order")
+
 		copied := read()
 		copied.ID, copied.Tags = 0, nil
 		assert.Error(t, orm.New[*noteOrder](s).Create(copied), "item 1 is there, and may be another one")
@@ -432,6 +463,34 @@ func (j joining) Transaction(_ context.Context, fn func(dbCore.IDBTransaction) e
 	return fn(j.tx)
 }
 
+// savepoint is one that takes back its part of the transaction that is open.
+type savepoint struct{ ownTransaction }
+
+func (p savepoint) Transaction(ctx context.Context, fn func(dbCore.IDBTransaction) error) error {
+	begin, back := "SAVEPOINT part", "ROLLBACK TO SAVEPOINT part"
+	if p.tx.Query().Dialect().Name() == "sqlserver" {
+		begin, back = "SAVE TRANSACTION part", "ROLLBACK TRANSACTION part"
+	}
+	if result := p.tx.ExecRaw(ctx, begin); result.Error != nil {
+		return result.Error
+	}
+	err := fn(p.tx)
+	if err != nil {
+		if result := p.tx.ExecRaw(ctx, back); result.Error != nil {
+			return result.Error
+		}
+	}
+	return err
+}
+
+// silent keeps the error to itself.
+type silent struct{ dbCore.ISession }
+
+func (q silent) Transaction(ctx context.Context, fn func(dbCore.IDBTransaction) error) error {
+	_ = q.ISession.Transaction(ctx, fn)
+	return nil
+}
+
 // retrying runs the callback again after an error.
 type retrying struct{ dbCore.ISession }
 
@@ -489,6 +548,29 @@ func TestATransactionIsRecognised(t *testing.T) {
 		save(s, changed)
 		assert.EqualValues(t, 1, scalar[int64](t, g, "SELECT customer_id FROM note_orders WHERE id = ?", changed.ID),
 			"one that joins a transaction of the application's own has not committed")
+
+		failed := &noteOrder{Note: "joined and failed", Items: []*noteItem{{Name: "i"}}, Customer: &noteCustomer{City: "y"}}
+		require.ErrorIs(t, s.Transaction(context.Background(), func(tx dbCore.IDBTransaction) error {
+			own := joining{ownTransaction{s, tx}}
+			return inTransaction(own, func(tx dbCore.ISession) error { save(tx, failed); return errNo })
+		}), errNo)
+		assert.Zero(t, failed.ID)
+		save(s, failed)
+		assert.EqualValues(t, 1, stored("joined and failed"))
+		assert.NotZero(t, *failed.CustomerID)
+
+		inPart := &noteOrder{Note: "savepoint", Items: []*noteItem{{Name: "i"}}}
+		require.NoError(t, s.Transaction(context.Background(), func(tx dbCore.IDBTransaction) error {
+			own := savepoint{ownTransaction{s, tx}}
+			require.ErrorIs(t, inTransaction(own, func(tx dbCore.ISession) error { save(tx, inPart); return errNo }), errNo)
+			require.NoError(t, inTransaction(own, func(tx dbCore.ISession) error { save(tx, inPart); return nil }))
+			return nil
+		}))
+		assert.EqualValues(t, 1, stored("savepoint"), "saved again in the transaction around it")
+
+		swallowed := &noteOrder{Note: "swallowed"}
+		require.NoError(t, inTransaction(silent{s}, func(tx dbCore.ISession) error { save(tx, swallowed); return errNo }))
+		assert.Zero(t, swallowed.ID, "fn failed, whatever the session says")
 	})
 }
 
@@ -498,6 +580,17 @@ func TestAnEntityReadWithoutItsKeyIsNotLinked(t *testing.T) {
 		require.NoError(t, err)
 		assert.ErrorContains(t, orm.New[*noteOrder](s).Save(&noteOrder{Customer: customer}), `"id"`)
 		assert.EqualValues(t, 1, scalar[int64](t, g, "SELECT COUNT(*) FROM note_orders"))
+
+		remarks := orm.New[*noteRemark](s)
+		line, err := orm.New[*noteLine](s).RawQuery("SELECT order_id, text FROM note_lines WHERE line_no = 1")
+		require.NoError(t, err)
+		assert.ErrorContains(t, remarks.Save(&noteRemark{Line: line}), `"line_no"`, "there is no line 0")
+		require.NoError(t, orm.New[*noteLine](s).Create(&noteLine{OrderID: 1, Text: "zero"}))
+		line, err = orm.New[*noteLine](s).FirstByQuery(s.Query().Eq("line_no", 0))
+		require.NoError(t, err)
+		require.NoError(t, remarks.Save(&noteRemark{Line: line}))
+		require.NoError(t, remarks.Save(&noteRemark{LineOrder: 1, LineNumber: 1, Line: line}))
+		assert.Equal(t, []int64{0, 0}, scalar[[]int64](t, g, "SELECT line_number FROM note_remarks"))
 	})
 }
 

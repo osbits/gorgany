@@ -5019,6 +5019,9 @@ rg -n 'SaveRelations\(|LoadRelation\(|Preload(With|First)?\w*\(' --glob '*.go' .
 - Check for `nil` before you use a has-one or belongs-to relation, where you compared a key with
   zero.
 - A related entity you only meant to touch, for a hook or an `updated_at`, has to be saved itself.
+- Read an entity before you change it where a hook derives one column from another. On one that was
+  only linked by its key, such as `&Page{ID: 1}`, a new `Title` is written, but not the `Slug` that a
+  `BeforeSave` makes of it.
 - To replace a many-to-many relation without loading it, set the slice. To clear it, set an empty
   slice, not `nil`.
 - A struct copy of an entity shares its related entities. Once `Create` has stored the copy, those
@@ -5037,7 +5040,8 @@ err := orm.Transaction(ctx, session, func(session dbCore.ISession) error { // db
 ```
 
 If it is rolled back you can save the same entities again: what the ORM set on them is taken back, such
-as keys and versions. What you or a hook set stays.
+as keys and versions. What you or a hook set stays. A session of your own whose `Transaction` joins one
+that is open has to roll that back when the function it was given returns an error.
 
 With a session of your own around an `IDBTransaction` the ORM cannot know how the transaction ended.
 The next save writes related entities that were saved in it once more, whole. After a rollback, an

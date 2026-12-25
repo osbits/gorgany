@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 
@@ -28,10 +29,12 @@ type visit struct {
 	begun   bool     // it is being saved, or was
 	exists  bool     // its row is there, so another row can refer to it
 	created bool     // the cascade inserted it
-	copied  bool     // it had been read, and was given another key or another database
+	copied  bool     // it was read from another datasource, and is inserted here
 	written bool     // its statement was sent, so what is set on it now is not stored by it
 	partial bool     // only its changed columns are written
 	linked  []string // foreign key columns the cascade set and has not stored
+	// moved is what the foreign key held that a link changed, for an entity of another datasource.
+	moved []dbCore.Condition
 }
 
 // visitedEntity identifies an entity. The type is part of it because a struct and its first field
@@ -148,9 +151,6 @@ func (o *ORM[T]) saveParents(entity EntityWithMeta, s *schema.Schema) error {
 			if !ok {
 				continue
 			}
-			if err := o.refuseKeylessParent(parent, rel, v); err != nil {
-				return err
-			}
 			exists, err := o.saveRelated(parent, true)
 			if err != nil {
 				return err
@@ -202,9 +202,12 @@ func (o *ORM[T]) saveChildren(entity EntityWithMeta, s *schema.Schema) error {
 				if err != nil {
 					return err
 				}
+				seen, foreign := o.saving.visit(child), !metaOf(child).seen.sameSource(o.db)
 				if o.goesWithANewOwner(child, childSchema, rel, entity) {
 					o.ofAnotherRow(child)
-					o.saving.visit(child).copied = true
+					seen.copied = foreign
+				} else if foreign && !seen.begun && standingOf(o.db, child, childSchema) != ofNoRow {
+					seen.moved = heldKey(o.context(), rel, structOf(child), v)
 				}
 				if err := o.link(child, childSchema, rel, v); err != nil {
 					return err
@@ -239,6 +242,20 @@ func (o *ORM[T]) goesWithANewOwner(child EntityWithMeta, s *schema.Schema, rel *
 	}
 	return !metaOf(child).seen.sameSource(o.db) &&
 		(seen.copied || len(unlinked(o.context(), rel, structOf(child), structOf(owner))) == 0)
+}
+
+// heldKey returns the conditions that the foreign key columns of child which a link to parent is to
+// change hold what they do now.
+func heldKey(ctx context.Context, rel *schema.Relationship, child, parent reflect.Value) []dbCore.Condition {
+	var held []dbCore.Condition
+	for _, key := range unlinked(ctx, rel, child, parent) {
+		if values, null := keyValues(ctx, child, []*schema.Field{key.field}); null {
+			held = append(held, &dbCore.IsNullCondition{Field: key.field.DBName})
+		} else {
+			held = append(held, &dbCore.BinaryCondition{Left: key.field.DBName, Operator: "=", Right: values[0]})
+		}
+	}
+	return held
 }
 
 // movedKey returns the column of child's primary key that a link to parent would change, or nil.
@@ -283,6 +300,16 @@ func (o *ORM[T]) saveRelated(related EntityWithMeta, reuse bool) (exists bool, e
 			return false, err
 		}
 	}
+	if stored && len(seen.moved) > 0 {
+		same, err := r.isStored(related, s, seen.moved...)
+		if err != nil {
+			return false, err
+		}
+		if !same {
+			return false, fmt.Errorf("orm: cannot give an entity of %s to another owner: it was read from another "+
+				"datasource, and the row with its key here belongs to a different one", tableNameOf(related))
+		}
+	}
 	switch {
 	case !stored:
 		return true, r.createEntity(related)
@@ -304,23 +331,22 @@ func (o *ORM[T]) saveRelated(related EntityWithMeta, reuse bool) (exists bool, e
 // readWithKey refuses to relate to an entity that a query returned without its key: the zero it holds
 // instead would be stored. One part of a composite key may be zero.
 func readWithKey(ctx context.Context, entity EntityWithMeta, s *schema.Schema) error {
-	if len(s.PrimaryFields) == 0 {
-		return nil // its table has none
-	}
 	for _, field := range s.PrimaryFields {
-		if _, null := keyValues(ctx, structOf(entity), []*schema.Field{field}); !null && !isZeroKey(ctx, field, structOf(entity)) {
+		if !isZeroKey(ctx, field, structOf(entity)) {
 			return nil
 		}
 	}
-	_, err := pkPredicate(ctx, s, structOf(entity))
-	return keylessError(err)
+	return keylessError(ctx, entity, s) // nil for a table without a key
 }
 
-func keylessError(err error) error {
-	if err == nil {
+func keylessError(ctx context.Context, entity EntityWithMeta, s *schema.Schema) error {
+	if len(s.PrimaryFields) == 0 {
 		return nil
 	}
-	return fmt.Errorf("orm: cannot relate to an entity that was read without its key: %w", err)
+	if _, err := pkPredicate(ctx, s, structOf(entity)); err != nil {
+		return fmt.Errorf("orm: cannot relate to an entity that was read without its key: %w", err)
+	}
+	return nil
 }
 
 func isZeroKey(ctx context.Context, field *schema.Field, v reflect.Value) bool {
@@ -328,32 +354,13 @@ func isZeroKey(ctx context.Context, field *schema.Field, v reflect.Value) bool {
 	return null || values[0] == nil || reflect.ValueOf(values[0]).IsZero()
 }
 
-// refuseKeylessParent is readWithKey for the parts of a parent's key that a link would give to child.
-func (o *ORM[T]) refuseKeylessParent(parent EntityWithMeta, rel *schema.Relationship, child reflect.Value) error {
-	return refuseKeylessParent(o.context(), o.db, parent, rel, child)
-}
-
-func refuseKeylessParent(ctx context.Context, db dbCore.ISession, parent EntityWithMeta, rel *schema.Relationship,
-	child reflect.Value) error {
-	if standingOf(db, parent, rel.FieldSchema) == ofNoRow {
-		return nil
-	}
-	for _, key := range unlinked(ctx, rel, child, structOf(parent)) {
-		if key.from != nil && key.from.PrimaryKey && isZeroKey(ctx, key.from, structOf(parent)) {
-			_, err := pkPredicate(ctx, rel.FieldSchema, structOf(parent))
-			return keylessError(err)
-		}
-	}
-	return nil
-}
-
 // isStored reports whether the row entity's key names is there. An entity without a key has none. One
-// part of a composite key may be zero, unless the server chooses it.
-func (o *ORM[T]) isStored(entity EntityWithMeta, s *schema.Schema) (bool, error) {
+// part of a composite key may be zero, unless the server chooses it. The row has to match also as well.
+func (o *ORM[T]) isStored(entity EntityWithMeta, s *schema.Schema, also ...dbCore.Condition) (bool, error) {
 	if len(s.PrimaryFields) == 0 || readWithKey(o.context(), entity, s) != nil {
 		return false, nil
 	}
-	var key []dbCore.Condition
+	key := slices.Clone(also)
 	for _, field := range s.PrimaryFields {
 		values, null := keyValues(o.context(), structOf(entity), []*schema.Field{field})
 		if null || (field.AutoIncrement || field.HasDefaultValue) && isZeroKey(o.context(), field, structOf(entity)) {
@@ -377,7 +384,6 @@ func (o *ORM[T]) isStored(entity EntityWithMeta, s *schema.Schema) (bool, error)
 type foreignKey struct {
 	field *schema.Field
 	value any
-	from  *schema.Field // of the entity it refers to; nil for the type of a polymorphic relation
 }
 
 // unlinked returns the foreign key columns of child that do not refer to parent yet, for a relation
@@ -397,7 +403,7 @@ func unlinked(ctx context.Context, rel *schema.Relationship, child, parent refle
 		held, _ := keyValues(ctx, child, []*schema.Field{ref.ForeignKey})
 		want, known := digest(value)
 		if have, ok := digest(held[0]); !ok || !known || have != want {
-			keys = append(keys, foreignKey{ref.ForeignKey, value, ref.PrimaryKey})
+			keys = append(keys, foreignKey{ref.ForeignKey, value})
 		}
 	}
 	return keys
@@ -698,7 +704,7 @@ func (o *ORM[T]) checkCascade(entity EntityWithMeta, s *schema.Schema, v reflect
 	if state == nil {
 		state = &cascade{schemas: &sync.Map{}, checked: map[visitedEntity]bool{}}
 	}
-	check := cascadeCheck{ctx: o.context(), db: o.db, cascade: state}
+	check := cascadeCheck{ctx: o.context(), db: o.db, cascade: state, isStored: o.forRelated().isStored}
 	if o.db != nil {
 		check.external = dbCore.IsExternalSchema(o.db.DataSource())
 		check.limit = dbCore.BindParameterLimit(o.dialect())
@@ -712,6 +718,7 @@ type cascadeCheck struct {
 	*cascade
 	ctx      context.Context
 	db       dbCore.ISession
+	isStored func(EntityWithMeta, *schema.Schema, ...dbCore.Condition) (bool, error)
 	external bool
 	limit    int
 }
@@ -779,8 +786,8 @@ func (c cascadeCheck) checkKeys(entity EntityWithMeta, s *schema.Schema, rel *sc
 				return err
 			}
 		}
-		if rel.Type == schema.BelongsTo && !repointed(c.ctx, entity, rel) {
-			if err := refuseKeylessParent(c.ctx, c.db, item, rel, v); err != nil {
+		if rel.Type == schema.Many2Many || rel.Type == schema.BelongsTo && !repointed(c.ctx, entity, rel) {
+			if err := c.checkKeyParts(item, schemas[i], rel); err != nil {
 				return err
 			}
 		}
@@ -797,6 +804,24 @@ func (c cascadeCheck) checkKeys(entity EntityWithMeta, s *schema.Schema, rel *sc
 		if field := movedKey(c.ctx, rel, child, parent); field != nil {
 			return keyMoveError(rel, field)
 		}
+	}
+	return nil
+}
+
+// checkKeyParts is readWithKey for the parts of a composite key that a link to item stores. A zero may
+// be what the row has there, or what a query did not read. If no row has it, it is the latter.
+func (c cascadeCheck) checkKeyParts(item EntityWithMeta, s *schema.Schema, rel *schema.Relationship) error {
+	if standingOf(c.db, item, s) != ofARow {
+		return nil // it is looked up, and inserted if it is not there
+	}
+	for _, ref := range rel.References {
+		if ref.OwnPrimaryKey || ref.PrimaryKey == nil || !ref.PrimaryKey.PrimaryKey || !isZeroKey(c.ctx, ref.PrimaryKey, structOf(item)) {
+			continue
+		}
+		if stored, err := c.isStored(item, s); err != nil || stored {
+			return err
+		}
+		return keylessError(c.ctx, item, s)
 	}
 	return nil
 }

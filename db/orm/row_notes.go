@@ -180,7 +180,7 @@ func (o *ORM[T]) setField(field *schema.Field, v reflect.Value, value any) error
 		}
 		return err
 	}
-	if at, ok = fieldAt(v, field); !isOwn(transactionOf(o.db)) || !ok || !at.CanSet() {
+	if at, ok = fieldAt(v, field); openTransactionOf(o.db) == nil || !ok || !at.CanSet() {
 		return nil
 	}
 	after := copyOf(at)

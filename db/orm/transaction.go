@@ -20,44 +20,42 @@ import (
 // After a rollback the same entities can be saved again. What the ORM set on them is taken back: keys
 // and versions the server gave, foreign keys, times. What the caller or a hook set stays.
 //
-// A transaction of the session fn gets is part of this one, and so is one of a session that wraps it.
-// There are no savepoints. If the session of the application runs fn again, after a deadlock say, the
-// first attempt counts as rolled back.
+// A transaction of the session fn gets is part of this one, and so is one of a session that wraps it
+// and has the same Executor. There are no savepoints for these.
+//
+// It relies on the Transaction of session to do the same. One that joins a transaction of the
+// application's has to roll back what fn did when fn fails, and one that runs fn again, after a
+// deadlock say, has to have rolled back the first attempt.
 func Transaction(ctx context.Context, session dbCore.ISession, fn func(session dbCore.ISession) error) error {
-	outer := transactionOf(session)
-	if _, ok := outer.(*transaction); ok {
+	if openTransactionOf(session) != nil {
 		return fn(session)
 	}
+	outer := transactionOf(session)
 	var open *transaction
-	committed := false
+	stored := false
 	defer func() { // runs on a panic too
 		if open != nil {
-			open.end(committed)
+			open.end(stored)
 		}
 	}()
 	err := session.Transaction(ctx, func(tx dbCore.IDBTransaction) error {
-		if open != nil {
+		if stored = false; open != nil {
 			open.end(false)
-			open = nil
 		}
-		within := &transactionSession{ISession: session, tx: tx}
-		if current := transactionOf(within); identical(current, outer) || isOwn(current) {
-			return fn(within) // the session joined one that is open, and that ends elsewhere
-		}
-		open = &transaction{}
-		within.own = open
-		open.begin(tx)
-		return fn(within)
+		open = beginTransaction(tx, outer)
+		err := fn(&transactionSession{ISession: session, tx: tx, open: open})
+		stored = err == nil
+		return err
 	})
-	committed = err == nil
+	stored = stored && err == nil
 	return err
 }
 
 // transactionSession is the session of one transaction.
 type transactionSession struct {
 	dbCore.ISession
-	tx  dbCore.IDBTransaction
-	own *transaction // nil for one that Transaction did not open
+	tx   dbCore.IDBTransaction
+	open *transaction
 }
 
 func (s *transactionSession) Executor() dbCore.IQueryExecutor { return s.tx }
@@ -71,81 +69,118 @@ func (s *transactionSession) Transaction(_ context.Context, fn func(dbCore.IDBTr
 // Close does nothing: the transaction ends with the function it was opened for.
 func (s *transactionSession) Close() error { return nil }
 
-// transaction is one that Transaction opened, and what it takes to forget it.
+// transaction is one run of Transaction, and what it takes to forget it.
 type transaction struct {
-	key        any
+	key        any // in openTransactions
+	joined     any // the transaction it is a part of, as transactionOf returns it; nil if it began one
+	outer      *transaction
 	rolledBack atomic.Bool
 
 	mu   sync.Mutex
 	undo []func()
 }
 
-// openTransactions are those that Transaction opened and that have not ended, by their
-// IDBTransaction. The session of one may be wrapped by the application, and is recognised by this.
+// openTransactions are the runs of Transaction that have not ended, by their IDBTransaction. The
+// session of one may be wrapped by the application, and is recognised by this.
 var openTransactions sync.Map
 
-func (t *transaction) begin(tx dbCore.IDBTransaction) {
-	if reflect.ValueOf(tx).Comparable() {
-		t.key = tx
-		openTransactions.Store(t.key, t)
+// beginTransaction notes that tx is open. It may be outer, which the application began, or that of
+// another run of Transaction, if the session joined it.
+func beginTransaction(tx dbCore.IDBTransaction, outer any) *transaction {
+	t := &transaction{}
+	if identical(tx, outer) {
+		t.joined = outer
 	}
+	if !reflect.ValueOf(tx).Comparable() {
+		return t
+	}
+	if around, ok := openTransactions.Load(tx); ok {
+		t.outer = around.(*transaction)
+		t.joined = t.outer.lasting()
+	}
+	t.key = tx
+	openTransactions.Store(t.key, t)
+	return t
+}
+
+// lasting returns the transaction whose end decides whether what is written in t lasts.
+func (t *transaction) lasting() any {
+	if t.joined != nil {
+		return t.joined
+	}
+	return t
 }
 
 // onRollback has undo run when the transaction is rolled back, the last one first.
-func (t *transaction) onRollback(undo func()) {
+func (t *transaction) onRollback(undo ...func()) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.undo = append(t.undo, undo)
+	t.undo = append(t.undo, undo...)
 }
 
-// end takes back what the transaction noted, unless it was committed, and lets go of what that takes.
-// The entities refer to t from then on.
-func (t *transaction) end(committed bool) {
-	if t.key != nil {
+// end takes back what was noted in t, unless it is stored, and lets go of what that takes. The
+// entities refer to t from then on.
+func (t *transaction) end(stored bool) {
+	switch {
+	case t.key == nil:
+	case t.outer != nil:
+		openTransactions.Store(t.key, t.outer)
+	default:
 		openTransactions.Delete(t.key)
-		t.key = nil
 	}
-	t.rolledBack.Store(!committed)
+	t.key = nil
+	t.rolledBack.Store(!stored)
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	if !committed {
-		for _, undo := range slices.Backward(t.undo) {
-			undo()
+	undo := t.undo
+	t.undo = nil
+	t.mu.Unlock()
+	if stored {
+		if t.outer != nil {
+			t.outer.onRollback(undo...)
+		}
+		return
+	}
+	for _, undo := range slices.Backward(undo) {
+		undo()
+	}
+}
+
+// openTransactionOf returns the run of Transaction that the statements of db are part of, or nil.
+func openTransactionOf(db dbCore.ISession) *transaction {
+	if db == nil {
+		return nil
+	}
+	if session, ok := db.(*transactionSession); ok {
+		return session.open
+	}
+	if tx, ok := db.Executor().(dbCore.IDBTransaction); ok && tx != nil && reflect.ValueOf(tx).Comparable() {
+		if open, ok := openTransactions.Load(tx); ok {
+			return open.(*transaction)
 		}
 	}
-	t.undo = nil
+	return nil
 }
 
-// transactionOf returns the transaction the statements of db run in, or nil: a *transaction, or the
-// IDBTransaction of one the application began, with a session of its own around it.
+// transactionOf returns the transaction whose end decides whether what db writes lasts, or nil: a
+// *transaction, or the IDBTransaction of one the application began, with a session of its own around
+// it.
 func transactionOf(db dbCore.ISession) any {
 	if db == nil {
 		return nil
 	}
-	if session, ok := db.(*transactionSession); ok && session.own != nil {
-		return session.own
+	if open := openTransactionOf(db); open != nil {
+		return open.lasting()
 	}
-	tx, ok := db.Executor().(dbCore.IDBTransaction)
-	if !ok || tx == nil {
-		return nil
+	if tx, ok := db.Executor().(dbCore.IDBTransaction); ok && tx != nil {
+		return tx
 	}
-	if reflect.ValueOf(tx).Comparable() {
-		if own, ok := openTransactions.Load(tx); ok {
-			return own
-		}
-	}
-	return tx
-}
-
-func isOwn(tx any) bool {
-	_, own := tx.(*transaction)
-	return own
+	return nil
 }
 
 // onRollback has undo run if the statements of o run in a Transaction that is rolled back.
 func (o *ORM[T]) onRollback(undo func()) {
-	if tx, ok := transactionOf(o.db).(*transaction); ok {
-		tx.onRollback(undo)
+	if open := openTransactionOf(o.db); open != nil {
+		open.onRollback(undo)
 	}
 }
 
@@ -179,7 +214,8 @@ func (n noted) holdsFor(db dbCore.ISession) bool {
 // ofUnknownEnd reports whether the statements of db run in a transaction the application ends itself.
 func ofUnknownEnd(db dbCore.ISession) bool {
 	tx := transactionOf(db)
-	return tx != nil && !isOwn(tx)
+	_, own := tx.(*transaction)
+	return tx != nil && !own
 }
 
 func (n noted) sameSource(db dbCore.ISession) bool {

@@ -177,8 +177,8 @@ func (o *ORM[T]) createEntity(entity T) error {
 	state := o.saving.visit(entity)
 	state.begun = true
 	if meta.IsLoaded {
+		state.copied = !meta.seen.sameSource(o.db)
 		meta = o.ofAnotherRow(entity)
-		state.copied = true
 	}
 
 	entitySchema, err := o.saving.schemaOf(entity)
