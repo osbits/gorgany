@@ -117,7 +117,7 @@ func (thiz *StandardAuthStrategy) renewSession(
 func sendCookie(ctx context.Context, cookie *http.Cookie) error {
 	messageContext, ok := ctx.Value(core.MessageContextKey).(core.IMessageContext)
 	if !ok {
-		return fmt.Errorf("Ctx is not core.IMessageContext instance")
+		return fmt.Errorf("ctx is not core.IMessageContext instance")
 	}
 	messageContext.GetCookieManager().SetCookie(cookie)
 	return nil

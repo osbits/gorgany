@@ -48,24 +48,24 @@ func GetErrorHandler(errName string) core.ErrorHandler {
 // validation error into a 500. The outermost error whose type has a handler counts, and it is
 // what the handler is given.
 func Catch(err error, message core.HttpMessage) {
-	if handled, handler := findErrorHandler(err); handler != nil {
+	if handler, handled := findErrorHandler(err); handler != nil {
 		handler(handled, message)
 		return
 	}
 	GetErrorHandler("Default")(err, message)
 }
 
-func findErrorHandler(err error) (error, core.ErrorHandler) {
+func findErrorHandler(err error) (handler core.ErrorHandler, handled error) {
 	if err == nil {
 		return nil, nil
 	}
 
 	if name := util.IndirectType(reflect.TypeOf(err)).Name(); name != "" && name != "Default" {
 		if handler := customHandlers[name]; handler != nil {
-			return err, handler
+			return handler, err
 		}
 		if handler := defaultHandlers[name]; handler != nil {
-			return err, handler
+			return handler, err
 		}
 	}
 
@@ -74,8 +74,8 @@ func findErrorHandler(err error) (error, core.ErrorHandler) {
 		return findErrorHandler(wrapper.Unwrap())
 	case interface{ Unwrap() []error }:
 		for _, wrapped := range wrapper.Unwrap() {
-			if handled, handler := findErrorHandler(wrapped); handler != nil {
-				return handled, handler
+			if handler, handled = findErrorHandler(wrapped); handler != nil {
+				return handler, handled
 			}
 		}
 	}

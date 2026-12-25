@@ -42,7 +42,7 @@ func (thiz MailService) deliver(ctx context.Context, from string, to []string, m
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	if !limited {
 		conn = answeringConn{conn}
 	} else if err := conn.SetDeadline(deadline); err != nil {

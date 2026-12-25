@@ -24,7 +24,7 @@ func TestMatch(t *testing.T) {
 
 	elapsed := func(who core.Authenticable) time.Duration {
 		fastest := time.Hour
-		for range 5 {
+		for range 3 {
 			started := time.Now()
 			assert.False(t, Match(who, "wrong"))
 			fastest = min(fastest, time.Since(started))

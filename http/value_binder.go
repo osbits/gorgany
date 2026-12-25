@@ -64,7 +64,7 @@ func (b valueBinder) initStruct(dest any, inputMap map[string]any) error {
 // empty, which it is for an element of a list or a map.
 func (b valueBinder) processValue(dest any, value any, key string) error {
 	rvDest := reflect.ValueOf(dest)
-	if rvDest.Kind() != reflect.Ptr || rvDest.IsNil() {
+	if rvDest.Kind() != reflect.Pointer || rvDest.IsNil() {
 		return fmt.Errorf("destination must be a valid pointer")
 	}
 	rvDest = rvDest.Elem()
@@ -101,7 +101,7 @@ func (b valueBinder) setFieldValue(field reflect.Value, key string, value any) e
 	}
 
 	switch field.Kind() {
-	case reflect.Ptr:
+	case reflect.Pointer:
 		return b.setPointer(field, key, value)
 	case reflect.Slice:
 		return b.setSlice(field, key, value)
@@ -303,7 +303,7 @@ func (b valueBinder) callBindMethodIfExists(command any, fieldName string, value
 			outputs = methodValue.Call([]reflect.Value{argument})
 		}
 	default:
-		return false, fmt.Errorf("Bind method %s must take one parameter", method.Name)
+		return false, fmt.Errorf("method %s must take one parameter", method.Name)
 	}
 
 	if len(outputs) == 0 || outputs[0].IsZero() {
@@ -311,7 +311,7 @@ func (b valueBinder) callBindMethodIfExists(command any, fieldName string, value
 	}
 	output, ok := outputs[0].Interface().(error)
 	if !ok {
-		return false, fmt.Errorf("Bind method %s must return error or nothing", method.Name)
+		return false, fmt.Errorf("method %s must return error or nothing", method.Name)
 	}
 
 	var validationErrors *error2.ValidationErrors

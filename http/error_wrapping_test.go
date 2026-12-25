@@ -88,7 +88,7 @@ func TestAMultipartFormIsReadAsAForm(t *testing.T) {
 	if assert.NotNil(t, form, "the handler still gets the upload") {
 		assert.Equal(t, int64(3<<20), form.File["file"][0].Size)
 	}
-	message.Close()
+	assert.NoError(t, message.Close())
 }
 
 func multipartBody(t *testing.T, fields map[string]string, fileSize int) (*bytes.Buffer, string) {

@@ -41,7 +41,7 @@ func (s *smtpServer) start(t *testing.T) MailService {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		if s.silent {
 			<-stop
 			return
