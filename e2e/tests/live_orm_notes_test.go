@@ -382,10 +382,26 @@ func TestWhatAnotherDatasourceReadIsNotWrittenHere(t *testing.T) {
 			if owner.ID == 1 {
 				require.NoError(t, g.Exec("UPDATE note_items SET order_id = ? WHERE name = 'added'", taker.ID).Error)
 			}
-			assert.ErrorContains(t, orm.New[*noteOrder](s).Save(owner), "belongs to a different one")
+			for range 3 {
+				assert.ErrorContains(t, orm.New[*noteOrder](s).Save(owner), "belongs to a different one")
+			}
 		}
+		items, err = orm.New[*noteItem](elsewhere(s)).AllByQuery(s.Query().Eq("name", "added"))
+		require.NoError(t, err)
+		byHand := read()
+		items[0].OrderID, byHand.Items = byHand.ID, items
+		require.NoError(t, g.Exec("UPDATE note_items SET order_id = ? WHERE name = 'added'", local.ID).Error)
+		assert.ErrorContains(t, orm.New[*noteOrder](s).Save(byHand), "belongs to a different one")
+		require.NoError(t, g.Exec("UPDATE note_items SET order_id = ? WHERE name = 'added'", taker.ID).Error)
 		assert.Equal(t, taker.ID, scalar[int64](t, g, "SELECT order_id FROM note_items WHERE name = 'added'"),
 			"the row with that key here is of another order")
+
+		items, err = orm.New[*noteItem](elsewhere(s)).AllByQuery(s.Query().Eq("name", "added"))
+		require.NoError(t, err)
+		items[0].OrderID = 0
+		receiver := &noteOrder{Items: items}
+		require.NoError(t, orm.New[*noteOrder](s).Save(receiver), "it still has the owner that was read")
+		assert.Equal(t, receiver.ID, scalar[int64](t, g, "SELECT order_id FROM note_items WHERE name = 'added'"))
 
 		copied := read()
 		copied.ID, copied.Tags = 0, nil
@@ -483,6 +499,18 @@ func (p savepoint) Transaction(ctx context.Context, fn func(dbCore.IDBTransactio
 	return err
 }
 
+// auditing fails after the callback has returned, and before the commit.
+type auditing struct{ dbCore.ISession }
+
+func (a auditing) Transaction(ctx context.Context, fn func(dbCore.IDBTransaction) error) error {
+	return a.ISession.Transaction(ctx, func(tx dbCore.IDBTransaction) error {
+		if err := fn(tx); err != nil {
+			return err
+		}
+		panic("no audit")
+	})
+}
+
 // silent keeps the error to itself.
 type silent struct{ dbCore.ISession }
 
@@ -568,6 +596,13 @@ func TestATransactionIsRecognised(t *testing.T) {
 		}))
 		assert.EqualValues(t, 1, stored("savepoint"), "saved again in the transaction around it")
 
+		audited := &noteOrder{Note: "audited", Items: []*noteItem{{Name: "i"}}}
+		assert.Panics(t, func() {
+			_ = inTransaction(auditing{s}, func(tx dbCore.ISession) error { save(tx, audited); return nil })
+		})
+		save(s, audited)
+		assert.EqualValues(t, 1, stored("audited"), "nothing was committed")
+
 		swallowed := &noteOrder{Note: "swallowed"}
 		require.NoError(t, inTransaction(silent{s}, func(tx dbCore.ISession) error { save(tx, swallowed); return errNo }))
 		assert.Zero(t, swallowed.ID, "fn failed, whatever the session says")
@@ -585,6 +620,11 @@ func TestAnEntityReadWithoutItsKeyIsNotLinked(t *testing.T) {
 		line, err := orm.New[*noteLine](s).RawQuery("SELECT order_id, text FROM note_lines WHERE line_no = 1")
 		require.NoError(t, err)
 		assert.ErrorContains(t, remarks.Save(&noteRemark{Line: line}), `"line_no"`, "there is no line 0")
+		assert.ErrorContains(t, orm.New[*noteOrder](s).Save(&noteOrder{Lines: []*noteLine{line}}), `"line_no"`)
+		line, err = orm.New[*noteLine](elsewhere(s)).RawQuery("SELECT order_id, text FROM note_lines WHERE line_no = 1")
+		require.NoError(t, err)
+		assert.ErrorContains(t, remarks.Save(&noteRemark{Line: line}), `"line_no"`)
+		assert.EqualValues(t, 2, scalar[int64](t, g, "SELECT COUNT(*) FROM note_lines"))
 		require.NoError(t, orm.New[*noteLine](s).Create(&noteLine{OrderID: 1, Text: "zero"}))
 		line, err = orm.New[*noteLine](s).FirstByQuery(s.Query().Eq("line_no", 0))
 		require.NoError(t, err)

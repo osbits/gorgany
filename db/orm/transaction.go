@@ -32,22 +32,22 @@ func Transaction(ctx context.Context, session dbCore.ISession, fn func(session d
 	}
 	outer := transactionOf(session)
 	var open *transaction
-	stored := false
-	defer func() { // runs on a panic too
+	stored, failed := false, false
+	defer func() { // runs on a panic too, of fn or of what the session does after it
 		if open != nil {
 			open.end(stored)
 		}
 	}()
 	err := session.Transaction(ctx, func(tx dbCore.IDBTransaction) error {
-		if stored = false; open != nil {
+		if open != nil {
 			open.end(false)
 		}
 		open = beginTransaction(tx, outer)
 		err := fn(&transactionSession{ISession: session, tx: tx, open: open})
-		stored = err == nil
+		failed = err != nil
 		return err
 	})
-	stored = stored && err == nil
+	stored = err == nil && !failed
 	return err
 }
 
