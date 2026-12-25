@@ -7,8 +7,8 @@ import (
 	error2 "github.com/osbits/gorgany/v2/err"
 	"github.com/osbits/gorgany/v2/http/middleware"
 	"github.com/osbits/gorgany/v2/http/router"
+	"github.com/osbits/gorgany/v2/internal/credential"
 	"github.com/osbits/gorgany/v2/service/dto"
-	"github.com/osbits/gorgany/v2/util"
 )
 
 func NewLoginController() *LoginController {
@@ -34,8 +34,11 @@ type LoginPayload struct {
 	Password string
 }
 
-// jwtStrategyName is the strategy this endpoint issues tokens through.
-const jwtStrategyName = "jwt"
+// tokenStrategies are the names of the strategy this endpoint issues tokens through, in the
+// order they are looked for. AppProvider registers the framework's own as "api". Only "jwt" was
+// asked for here, so an application had to register that name itself for a login to work, and
+// one that did keeps its strategy.
+var tokenStrategies = []string{"jwt", "api"}
 
 func (thiz LoginController) Login(message core.HttpMessage) {
 	// The read error used to be discarded (`body, _ :=`), so an unreadable body produced an
@@ -62,21 +65,25 @@ func (thiz LoginController) Login(message core.HttpMessage) {
 
 	user, err := thiz.userService.GetByUsername(loginPayload.Username)
 	if err != nil {
+		error2.HandleError(err)
+		user = nil
+	}
+	if !credential.Match(user, loginPayload.Password) {
 		thiz.unauthorized(message)
 		return
 	}
 
-	if user == nil || !util.CompareSaltedHash(user.GetPassword(), loginPayload.Password) {
-		thiz.unauthorized(message)
-		return
+	var strategy core.IAuthStrategy
+	for _, name := range tokenStrategies {
+		if strategy = thiz.authContext.Strategy(name); strategy != nil {
+			break
+		}
 	}
-
-	strategy := thiz.authContext.Strategy(jwtStrategyName)
 	if strategy == nil {
-		// Reaching this means no "jwt" strategy is registered. Saying so beats
+		// Reaching this means neither strategy is registered. Saying so beats
 		// nil-dereferencing on the next line, which is the defect T3.3 fixed in
 		// JwtMiddleware.
-		thiz.internalError(message, "No `jwt` authentication strategy is registered")
+		thiz.internalError(message, "No `api` or `jwt` authentication strategy is registered")
 		return
 	}
 
@@ -85,6 +92,7 @@ func (thiz LoginController) Login(message core.HttpMessage) {
 		// err was assigned and never read. Login reports failure as (nil, err), so the
 		// next line's session.GetId() dereferenced nil — a panic on the login path
 		// whenever the strategy failed.
+		error2.HandleError(err)
 		thiz.internalError(message, "The session could not be created")
 		return
 	}

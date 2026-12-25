@@ -2,13 +2,15 @@ package http
 
 import (
 	"fmt"
+	gohttp "net/http"
+	"reflect"
+
 	"github.com/osbits/gorgany/v2"
 	"github.com/osbits/gorgany/v2/app"
 	"github.com/osbits/gorgany/v2/app/core"
 	error2 "github.com/osbits/gorgany/v2/err"
 	"github.com/osbits/gorgany/v2/service/dto"
-	gohttp "net/http"
-	"reflect"
+	"github.com/osbits/gorgany/v2/util"
 )
 
 var defaultHandlers = map[string]core.ErrorHandler{
@@ -40,20 +42,44 @@ func GetErrorHandler(errName string) core.ErrorHandler {
 	return processDefaultError
 }
 
+// Catch answers err with the handler registered for its type.
+//
+// The error may be wrapped: a service that adds context with fmt.Errorf("…: %w", err) turned a
+// validation error into a 500. The outermost error whose type has a handler counts, and it is
+// what the handler is given.
 func Catch(err error, message core.HttpMessage) {
-	reflectedErr := reflect.TypeOf(err)
-	if reflectedErr.Kind() == reflect.Ptr {
-		reflectedErr = reflectedErr.Elem()
-	}
-
-	errName := reflectedErr.Name()
-	errorHandler := GetErrorHandler(errName)
-	if errorHandler == nil {
-		processDefaultError(err, message)
+	if handled, handler := findErrorHandler(err); handler != nil {
+		handler(handled, message)
 		return
 	}
+	GetErrorHandler("Default")(err, message)
+}
 
-	errorHandler(err, message)
+func findErrorHandler(err error) (error, core.ErrorHandler) {
+	if err == nil {
+		return nil, nil
+	}
+
+	if name := util.IndirectType(reflect.TypeOf(err)).Name(); name != "" && name != "Default" {
+		if handler := customHandlers[name]; handler != nil {
+			return err, handler
+		}
+		if handler := defaultHandlers[name]; handler != nil {
+			return err, handler
+		}
+	}
+
+	switch wrapper := err.(type) {
+	case interface{ Unwrap() error }:
+		return findErrorHandler(wrapper.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, wrapped := range wrapper.Unwrap() {
+			if handled, handler := findErrorHandler(wrapped); handler != nil {
+				return handled, handler
+			}
+		}
+	}
+	return nil, nil
 }
 
 // processDefaultError is the catch-all 500.
@@ -100,7 +126,10 @@ func processDefaultError(err error, message core.HttpMessage) {
 // go back to in that case, so the errors are returned instead.
 func processValidationErrors(err error, message core.HttpMessage) {
 	validationErrors, ok := err.(*error2.ValidationErrors)
-	if !ok {
+	if value, isValue := err.(error2.ValidationErrors); isValue {
+		validationErrors, ok = &value, true
+	}
+	if !ok || validationErrors == nil {
 		// Catch dispatches on the error's bare type name, so any type named
 		// ValidationErrors from any package reaches this handler. The unchecked
 		// assertion this replaces panicked on one.
@@ -125,7 +154,10 @@ func processValidationErrors(err error, message core.HttpMessage) {
 
 func processValidationError(err error, message core.HttpMessage) {
 	validationError, ok := err.(*error2.ValidationError)
-	if !ok {
+	if value, isValue := err.(error2.ValidationError); isValue {
+		validationError, ok = &value, true
+	}
+	if !ok || validationError == nil {
 		processDefaultError(err, message)
 		return
 	}

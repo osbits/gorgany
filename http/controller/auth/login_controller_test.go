@@ -2,13 +2,15 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 
-	"github.com/osbits/gorgany/v2/app/core"
-	"github.com/osbits/gorgany/v2/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/osbits/gorgany/v2/app/core"
+	"github.com/osbits/gorgany/v2/util"
 )
 
 // The doubles embed the interface they stand in for, so a handler reaching for
@@ -27,6 +29,8 @@ type stubStrategy struct {
 }
 
 func (s *stubStrategy) IsLoggedIn(context.Context) bool { return s.loggedIn }
+
+func (s *stubStrategy) Logout(context.Context) error { return nil }
 
 func (s *stubStrategy) Login(user core.Authenticable, _ context.Context) (core.ISession, error) {
 	s.loginCalls++
@@ -101,6 +105,7 @@ func (s *stubUserService) GetByUsername(string) (core.Authenticable, error) {
 }
 
 type recorded struct {
+	codes     []int
 	redirects []string
 	rendered  []string
 	flashes   []map[string]any
@@ -111,7 +116,8 @@ type stubResponse struct {
 	rec *recorded
 }
 
-func (r *stubResponse) Redirect(url string, _ int) {
+func (r *stubResponse) Redirect(url string, code int) {
+	r.rec.codes = append(r.rec.codes, code)
 	r.rec.redirects = append(r.rec.redirects, url)
 }
 
@@ -144,7 +150,8 @@ type stubMessage struct {
 
 // RedirectWithFlash records both halves, because a failed login is only useful if the caller
 // is told why.
-func (m *stubMessage) RedirectWithFlash(url string, _ int, data map[string]any) {
+func (m *stubMessage) RedirectWithFlash(url string, code int, data map[string]any) {
+	m.rec.codes = append(m.rec.codes, code)
 	m.rec.redirects = append(m.rec.redirects, url)
 	m.rec.flashes = append(m.rec.flashes, data)
 }
@@ -225,7 +232,7 @@ func TestLoginWithABadPasswordLeavesTheLiveSessionAlone(t *testing.T) {
 // TestShowLoginDoesNotRenderForAnAlreadyAuthenticatedRequest.
 //
 // The GET keeps its redirect — an authenticated visitor asking for the login form belongs on
-// the home page — and must not render into a response that already carries the 301.
+// the home page — and must not render into a response that already carries the redirect.
 func TestShowLoginDoesNotRenderForAnAlreadyAuthenticatedRequest(t *testing.T) {
 	strategy := &stubStrategy{loggedIn: true}
 	controller := controllerFor(strategy, nil)
@@ -277,4 +284,53 @@ func TestLoginPublishesTheSessionItAuthenticated(t *testing.T) {
 		"the handler must install the session it authenticated onto the request")
 	assert.Same(t, rotated, message.ses.current,
 		"and it must be the session the strategy returned, not the one that came in")
+}
+
+// TestEveryRedirectIsA303: a browser keeps a 301, so /login answered with the home page after the
+// user had logged out, and it repeats the POST for a 307, so a logout ended in a failed login.
+func TestEveryRedirectIsA303(t *testing.T) {
+	password, err := util.HashWithSalt("correct-horse")
+	require.NoError(t, err)
+	message := newStubMessage("username=a&password=correct-horse")
+	strategy := &stubStrategy{loggedIn: true}
+	controller := controllerFor(strategy, &stubUser{id: "1", password: password})
+
+	controller.ShowLogin(message)
+	controller.Login(message)
+	controller.Logout(message)
+	message.req.body = []byte("username=a&password=wrong")
+	controller.Login(message)
+
+	assert.Equal(t, []int{303, 303, 303, 303}, message.rec.codes)
+}
+
+// TestAnUnknownUserReadsLikeAWrongPassword, however the application's user service says it does
+// not know one.
+func TestAnUnknownUserReadsLikeAWrongPassword(t *testing.T) {
+	password, err := util.HashWithSalt("correct-horse")
+	require.NoError(t, err)
+
+	var flashes []map[string]any
+	for _, service := range []core.IUserService{
+		&stubUserService{user: &stubUser{id: "1", password: password}},
+		&stubUserService{},
+		&stubUserService{user: (*stubUser)(nil)},
+		&failingUserService{},
+	} {
+		controller := controllerFor(&stubStrategy{}, nil)
+		controller.userService = service
+		message := newStubMessage("username=someone&password=wrong")
+		require.NotPanics(t, func() { controller.Login(message) })
+		require.Len(t, message.rec.flashes, 1)
+		flashes = append(flashes, message.rec.flashes[0])
+	}
+	for _, flash := range flashes {
+		assert.Equal(t, flashes[0], flash)
+	}
+}
+
+type failingUserService struct{ core.IUserService }
+
+func (failingUserService) GetByUsername(name string) (core.Authenticable, error) {
+	return nil, errors.New("no user " + name)
 }

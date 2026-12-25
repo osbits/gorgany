@@ -139,14 +139,6 @@ func (thiz *CSRFMiddleware) getTokenFromRequest(message core.HttpMessage) string
 		return token
 	}
 
-	// Check the multipart form before anything else: for a multipart request ParseForm
-	// consumes the body without populating PostForm.
-	if req.MultipartForm != nil {
-		if values, ok := req.MultipartForm.Value[thiz.TokenFormName]; ok && len(values) > 0 {
-			return values[0]
-		}
-	}
-
 	// Through the shared seam, not req.ParseForm.
 	//
 	// ParseForm reads the body and does not put it back, so looking for the token here used to

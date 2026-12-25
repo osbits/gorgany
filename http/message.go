@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"regexp"
 
 	"github.com/google/uuid"
+
 	err2 "github.com/osbits/gorgany/v2/err"
 	"github.com/osbits/gorgany/v2/util"
 
@@ -290,8 +292,13 @@ func (s *HTTPRequestScope) rearmBody() {
 // r.Body, ParseForm consumes the re-armed copy, and re-arming again leaves it there for the
 // next reader.
 func (s *HTTPRequestScope) PostForm() (url.Values, error) {
-	// Multipart first. ParseForm on a multipart body consumes it without populating PostForm,
-	// which is the same ordering CSRFMiddleware already gets right for its own lookup.
+	// Multipart first. ParseForm does nothing with a multipart body, and reading it through Body
+	// refuses an upload over the limit of a JSON body.
+	if mediaType, _, _ := mime.ParseMediaType(s.R.Header.Get("Content-Type")); mediaType == "multipart/form-data" {
+		if err := s.parseMultipart(); err != nil {
+			return nil, err
+		}
+	}
 	if s.R.MultipartForm != nil {
 		return url.Values(s.R.MultipartForm.Value), nil
 	}

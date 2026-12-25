@@ -1,14 +1,14 @@
 package auth
 
 import (
-	"fmt"
+	"net/http"
+
 	"github.com/osbits/gorgany/v2/app/core"
 	err2 "github.com/osbits/gorgany/v2/err"
 	grghttp "github.com/osbits/gorgany/v2/http"
 	"github.com/osbits/gorgany/v2/http/middleware"
 	"github.com/osbits/gorgany/v2/http/router"
-	"github.com/osbits/gorgany/v2/util"
-	"net/http"
+	"github.com/osbits/gorgany/v2/internal/credential"
 )
 
 func NewLoginController() *LoginController {
@@ -29,11 +29,16 @@ type LoginController struct {
 // belongs on the home page. The return matters as much as the redirect — this used to render the
 // form into a response that already carried the 301, so the login page was served as the body of
 // a redirect away from it.
+//
+// It is a 303, as every redirect of this controller is. A browser keeps a 301 for good, so after
+// one visit to /login while signed in it answered /login with the home page by itself, and the
+// user could not sign in again. And it repeats a POST for a 307, which sent the logout on to
+// the login as an attempt without credentials.
 func (thiz LoginController) ShowLogin(message core.HttpMessage) {
 	homeUrl := thiz.webContext.GetHomeUrl()
 
 	if thiz.authContext.ResolveAuthStrategyByContext(message.Context()).IsLoggedIn(message.Context()) {
-		message.Response().Redirect(homeUrl, 301)
+		message.Response().Redirect(homeUrl, http.StatusSeeOther)
 		return
 	}
 
@@ -78,7 +83,7 @@ func (thiz LoginController) Login(message core.HttpMessage) {
 	values, err := grghttp.PostFormValues(message)
 	if err != nil {
 		err2.HandleError(err)
-		message.RedirectWithFlash(thiz.router.UrlByNameSequence("cp.login.show"), 301,
+		message.RedirectWithFlash(thiz.router.UrlByNameSequence("cp.login.show"), http.StatusSeeOther,
 			map[string]any{"error": "Your sign-in request could not be read. Please try again."})
 		return
 	}
@@ -87,20 +92,21 @@ func (thiz LoginController) Login(message core.HttpMessage) {
 	password := values.Get("password")
 	user, err := thiz.userService.GetByUsername(username)
 	if err != nil {
+		// Answered as a wrong password is. A user service may report a user it does not know as
+		// an error, and another message would tell the caller so.
 		err2.HandleError(err)
-		message.RedirectWithFlash(thiz.router.UrlByNameSequence("cp.login.show"), 301, map[string]any{"error": fmt.Sprintf("Unexpected error during find user %s in our storage", username)})
-		return
+		user = nil
 	}
-
-	if user == nil || !util.CompareSaltedHash(user.GetPassword(), password) {
-		message.RedirectWithFlash(thiz.router.UrlByNameSequence("cp.login.show"), 301, map[string]any{"error": "We were unable to find a user with the specified email address and password"})
+	if !credential.Match(user, password) {
+		message.RedirectWithFlash(thiz.router.UrlByNameSequence("cp.login.show"), http.StatusSeeOther, map[string]any{"error": "We were unable to find a user with the specified email address and password"})
 		return
 	}
 
 	session, err := thiz.authContext.ResolveAuthStrategyByContext(message.Context()).Login(user, message.Context())
 	if err != nil {
 		err2.HandleError(err)
-		message.RedirectWithFlash(thiz.router.UrlByNameSequence("cp.login.show"), 301, map[string]any{"error": fmt.Sprintf("Unexpected error during find user %s in our storage", username)})
+		message.RedirectWithFlash(thiz.router.UrlByNameSequence("cp.login.show"), http.StatusSeeOther,
+			map[string]any{"error": "We could not sign you in. Please try again."})
 		return
 	}
 
@@ -110,7 +116,7 @@ func (thiz LoginController) Login(message core.HttpMessage) {
 	// session is current, or a login that succeeded looks like one that failed.
 	grghttp.PublishSession(message, session)
 
-	message.Response().Redirect(homeUrl, 301)
+	message.Response().Redirect(homeUrl, http.StatusSeeOther)
 }
 
 // Logout sends the user back to the login form, unless the session could not be revoked.
@@ -126,13 +132,13 @@ func (thiz LoginController) Logout(message core.HttpMessage) {
 	if err := thiz.authContext.ResolveAuthStrategyByContext(message.Context()).
 		Logout(message.Context()); err != nil {
 		err2.HandleError(err)
-		message.RedirectWithFlash(loginUrl, http.StatusTemporaryRedirect,
+		message.RedirectWithFlash(loginUrl, http.StatusSeeOther,
 			map[string]any{"error": "We could not end your session. You are still signed in; " +
 				"please try again."})
 		return
 	}
 
-	message.Response().Redirect(loginUrl, http.StatusTemporaryRedirect)
+	message.Response().Redirect(loginUrl, http.StatusSeeOther)
 }
 
 func (thiz LoginController) GetRoutes() []core.IRouteConfig {

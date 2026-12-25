@@ -1,13 +1,18 @@
 package middleware
 
 import (
+	"bytes"
 	"context"
+	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
-	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/osbits/gorgany/v2/app/core"
+	grghttp "github.com/osbits/gorgany/v2/http"
 )
 
 // ------------------------------------------------------------------ auth doubles
@@ -312,4 +317,39 @@ func TestLowercaseMethodIsStillMatched(t *testing.T) {
 	handler(message)
 
 	assert.True(t, reached, "a lowercase safe method must still be exempt")
+}
+
+type multipartMessage struct {
+	*fakeMessage
+	scope *grghttp.HTTPRequestScope
+}
+
+func (m *multipartMessage) Request() core.IRequestScope { return m.scope }
+
+// TestTheTokenOfAMultipartFormIsRead: a form with a file has to be multipart, and a page without
+// JavaScript cannot send the header, so its hidden field was the only way and never worked.
+func TestTheTokenOfAMultipartFormIsRead(t *testing.T) {
+	send := func(token string) bool {
+		body := &bytes.Buffer{}
+		writer := multipart.NewWriter(body)
+		require.NoError(t, writer.WriteField(core.CSRFFormFieldName, token))
+		part, err := writer.CreateFormFile("file", "a.txt")
+		require.NoError(t, err)
+		_, _ = part.Write([]byte("hello"))
+		require.NoError(t, writer.Close())
+		request := httptest.NewRequest(http.MethodPost, "/upload", body)
+		request.Header.Set("Content-Type", writer.FormDataContentType())
+
+		csrf := NewCSRFMiddleware()
+		csrf.AuthContext = &fakeAuthContext{strategy: &fakeAuthStrategy{
+			session: &fakeSession{items: map[string]string{core.CSRFSessionKey: "right"}}}}
+		passed := false
+		csrf.Handle(func(message core.HttpMessage) {
+			passed = true
+			assert.Len(t, message.Request().GetMultipartFormValues().File["file"], 1)
+		})(&multipartMessage{newMessage(http.MethodPost, "/upload", nil), &grghttp.HTTPRequestScope{R: request}})
+		return passed
+	}
+	assert.True(t, send("right"))
+	assert.False(t, send("wrong"))
 }

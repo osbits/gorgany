@@ -147,7 +147,7 @@ func controllerWith(user core.Authenticable, strategy core.IAuthStrategy) LoginC
 	return LoginController{
 		userService: &stubUserService{user: user},
 		authContext: &stubAuthContext{strategies: map[string]core.IAuthStrategy{
-			jwtStrategyName: strategy,
+			"api": strategy, // as AppProvider registers it
 		}},
 	}
 }
@@ -243,7 +243,7 @@ func TestAMissingJwtStrategyIsAnErrorNotAPanic(t *testing.T) {
 
 	require.NotPanics(t, func() { controller.Login(message) })
 	assert.Equal(t, http.StatusInternalServerError, message.rec.status)
-	assert.Contains(t, envelope(t, message.rec.body)["errors"], "No `jwt` authentication strategy is registered")
+	assert.Contains(t, envelope(t, message.rec.body)["errors"], "No `api` or `jwt` authentication strategy is registered")
 }
 
 // TestAFailingLoginIsAnErrorNotANilDereference. Login reports failure as (nil, err); err was
