@@ -1,0 +1,22 @@
+# Development happens on `develop` in the private upstream, and a release force-pushes it here (see
+# docs/RELEASING.md). So these pull requests are not merged: they say what to change there.
+version: 2
+updates:
+  # The versions a library requires are the least its applications can use, so they move for a
+  # security fix and not for every release. A limit of 0 leaves only the security updates.
+  - package-ecosystem: gomod
+    directories: ['/', '/docs/app-template']
+    schedule: {interval: weekly}
+    open-pull-requests-limit: 0
+
+  - package-ecosystem: github-actions
+    directory: '/'
+    schedule: {interval: monthly}
+    groups:
+      actions: {patterns: ['*']}
+
+  # The image that publishes a release. The Go images are left out: they move with the toolchain in
+  # go.mod, which toolchain_test.go compares them with.
+  - package-ecosystem: docker
+    directory: '/.github'
+    schedule: {interval: monthly}

@@ -27,8 +27,8 @@ checklist to follow when you run the release yourself.
    every user-visible change, including every changed golden file. If the toolchain moved,
    every pin moved with it (`toolchain_test.go` and the template's `test/arch` check them).
 3. **Checks.** Run the block in RELEASING.md §1. The e2e harness runs in the background, as
-   the only harness, on a quiet machine. A lone `concurrent_overlapping_batches` failure
-   under load is the known flake: compare with the previous tag before blaming the release.
+   the only harness, on a quiet machine. If a SQL Server case fails under load, compare with
+   the previous tag before blaming the release.
 4. **Release commit:**
    - `FrameworkVersion` in `constants.go`;
    - the dated `## [X.Y.Z] - YYYY-MM-DD` heading with an intro paragraph, and a fresh empty

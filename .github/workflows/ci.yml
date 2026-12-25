@@ -14,13 +14,17 @@ on:
 permissions:
   contents: read
 
+# Actions are pinned to a commit, since a tag can be moved to other code: workflow_test.go refuses
+# anything else. Dependabot proposes the newer ones.
 jobs:
   build-test:
     name: build, vet, test, race
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           # Read from go.mod so the toolchain directive is the single source of truth, and so
           # TestTheE2eImageAndGoModPinTheSameToolchain keeps the e2e image in step with it.
@@ -38,6 +42,37 @@ jobs:
       # Separate step, not -race on the run above: a race failure and a logic failure are
       # different problems and the log should say which one happened.
       - run: go test -race ./...
+
+  # docs/app-template is a module of its own, so `./...` above does not reach it. It is tested as a
+  # reader copies it, on the framework release it names, and on this tree, which finds a change here
+  # that breaks an application built that way.
+  app-template:
+    name: app template on ${{ matrix.framework }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        framework: [its release, this tree]
+    defaults:
+      run:
+        working-directory: docs/app-template
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: docs/app-template/go.mod
+          check-latest: true
+          cache-dependency-path: docs/app-template/go.sum
+
+      - name: build on this tree
+        if: matrix.framework == 'this tree'
+        run: |
+          go mod edit -replace github.com/osbits/gorgany/v2="$GITHUB_WORKSPACE"
+          go mod tidy
+      - run: make verify
+      - run: make test
 
   live-db:
     name: live PostgreSQL, MySQL and SQL Server
@@ -90,8 +125,10 @@ jobs:
           --health-interval 5s --health-timeout 10s --health-retries 30 --health-start-period 60s
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
           check-latest: true
@@ -213,7 +250,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: live-db-log
@@ -232,5 +269,7 @@ jobs:
     name: dockerised e2e harness
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: sh e2e/run.sh

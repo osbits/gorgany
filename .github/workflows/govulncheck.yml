@@ -5,7 +5,7 @@ name: govulncheck
 
 on:
   push:
-    branches: [main, 'release/**', 'security-review*']
+    branches: [main, develop, 'release/**', 'security-review*']
     tags: ['v*']
   pull_request:
   schedule:
@@ -17,16 +17,30 @@ permissions:
 
 jobs:
   scan:
+    name: scan ${{ matrix.module }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The template is a module of its own, which people copy.
+        include:
+          - {module: framework, directory: .}
+          - {module: app-template, directory: docs/app-template}
+    defaults:
+      run:
+        working-directory: ${{ matrix.directory }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          go-version-file: go.mod
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: ${{ matrix.directory }}/go.mod
           check-latest: true
-          cache: true
+          cache-dependency-path: ${{ matrix.directory }}/go.sum
 
-      - run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      # The version is pinned; the advisories are not, and come from vuln.go.dev on every run.
+      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
       # No exception file exists, deliberately: the tree currently reports zero reachable
       # vulnerabilities, so there is nothing to except. Add one only for a verified false
@@ -40,8 +54,8 @@ jobs:
           set -o pipefail
           govulncheck ./... 2>&1 | tee govulncheck.log
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: govulncheck-log
-          path: govulncheck.log
+          name: govulncheck-log-${{ matrix.module }}
+          path: ${{ matrix.directory }}/govulncheck.log

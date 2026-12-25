@@ -20,17 +20,10 @@ else
   EFFECTIVE_KEY_PATH="$SRC_KEY_PATH"
 fi
 
-mkdir -p /root/.ssh
-
-# Prepare known_hosts to avoid prompts
-if ! ssh-keygen -F github.com >/dev/null 2>&1; then
-  ssh-keyscan -H github.com >> /root/.ssh/known_hosts 2>/dev/null || true
-fi
-
 # Export GIT_SSH_COMMAND if not already set (Dockerfile sets a sane default)
-: "${GIT_SSH_COMMAND:=ssh -i $EFFECTIVE_KEY_PATH -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new}"
+: "${GIT_SSH_COMMAND:=ssh -i $EFFECTIVE_KEY_PATH -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes}"
 # Ensure it always points to the effective key path
-GIT_SSH_COMMAND="ssh -i $EFFECTIVE_KEY_PATH -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+GIT_SSH_COMMAND="ssh -i $EFFECTIVE_KEY_PATH -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
 export GIT_SSH_COMMAND
 
 echo "Using GIT_SSH_COMMAND: $GIT_SSH_COMMAND"
@@ -39,7 +32,7 @@ cd /workspace
 
 # Optional: verify access (won't fail the whole run to avoid blocking CI if GitHub blocks probing)
 if [ "${VERIFY_SSH:-1}" = "1" ]; then
-  if ! ssh -o BatchMode=yes -i "$EFFECTIVE_KEY_PATH" -T git@github.com 2>&1 | grep -qi "successfully authenticated\|Hi "; then
+  if ! ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -i "$EFFECTIVE_KEY_PATH" -T git@github.com 2>&1 | grep -qi "successfully authenticated\|Hi "; then
     echo "Warning: Could not confirm GitHub auth non-interactively. Continuing..." >&2
   else
     echo "GitHub SSH authentication looks OK."

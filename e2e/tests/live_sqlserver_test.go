@@ -743,7 +743,8 @@ func TestSQLServerQueriesRoundTripThroughTheDialect(t *testing.T) {
 	// that exist as well as the missing ones, so batches that share keys can deadlock (Msg
 	// 1205); what the translation must never do is fail a batch with a duplicate key, or lose
 	// or double a key. A deadlock victim was rolled back whole and carries the hint that says
-	// so, and a retry of it lands.
+	// so, and a retry of it lands. After a few it runs alone, where nothing can deadlock with
+	// it: on a slow server the retries used to go on losing to each other.
 	t.Run("concurrent overlapping batches", func(t *testing.T) {
 		resetMSSQLTables(t, g, []string{"upsert_tags"},
 			"CREATE TABLE upsert_tags ([Id] int IDENTITY PRIMARY KEY, [Name] nvarchar(40) NOT NULL UNIQUE)")
@@ -756,9 +757,12 @@ func TestSQLServerQueriesRoundTripThroughTheDialect(t *testing.T) {
 		var (
 			mu        sync.Mutex
 			deadlocks int
+			alones    int
 			failures  []error
 			wg        sync.WaitGroup
+			alone     sync.RWMutex
 		)
+		const together = 3 // attempts a batch makes beside the others
 		start := make(chan struct{})
 		for worker := range workers {
 			wg.Add(1)
@@ -779,12 +783,23 @@ func TestSQLServerQueriesRoundTripThroughTheDialect(t *testing.T) {
 						insert = insert.Values(fmt.Sprintf("tag-%02d", key))
 					}
 					for attempt := 0; ; attempt++ {
+						lock, unlock := alone.RLock, alone.RUnlock
+						if attempt >= together {
+							lock, unlock = alone.Lock, alone.Unlock
+						}
+						lock()
 						err := ex.Exec(ctx, insert.OnConflict("Name").DoNothing()).Error
-						if err == nil {
+						unlock()
+						if err == nil && attempt < together {
 							break
 						}
 						mu.Lock()
-						if sqlServerErrorNumber(err) == 1205 && attempt < 200 {
+						if err == nil {
+							alones++
+							mu.Unlock()
+							break
+						}
+						if sqlServerErrorNumber(err) == 1205 && attempt < together {
 							deadlocks++
 							if !strings.Contains(err.Error(), "safe to run again") {
 								failures = append(failures, fmt.Errorf("the deadlock carries no hint: %w", err))
@@ -793,7 +808,7 @@ func TestSQLServerQueriesRoundTripThroughTheDialect(t *testing.T) {
 							// Retrying at once, in step with the batch it lost to, deadlocks again
 							// on a slow server (an emulated one under Compose most of all), so each
 							// worker backs off by a different, growing amount before it retries.
-							time.Sleep(time.Duration((worker+1)*(attempt%8+1)) * 2 * time.Millisecond)
+							time.Sleep(time.Duration((worker+1)*(attempt+1)) * 2 * time.Millisecond)
 							continue
 						}
 						failures = append(failures, err)
@@ -807,7 +822,7 @@ func TestSQLServerQueriesRoundTripThroughTheDialect(t *testing.T) {
 		wg.Wait()
 
 		require.Empty(t, failures, "only deadlocks, which retry clean; never a duplicate key (2627)")
-		t.Logf("%d deadlocks retried", deadlocks)
+		t.Logf("%d deadlocks retried, %d batches in the end alone", deadlocks, alones)
 		var names []string
 		require.NoError(t, g.Raw("SELECT [Name] FROM upsert_tags ORDER BY [Name]").Scan(&names).Error)
 		assert.Len(t, names, pool, "every key of the pool once")

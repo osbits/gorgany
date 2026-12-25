@@ -59,10 +59,14 @@ E2E_REQUIRE_LIVE=1 E2E_REQUIRE_SQLSERVER=1 sh e2e/run.sh
 ```
 
 Run the e2e harness on a quiet machine, and as the only harness running. SQL Server runs
-emulated on Apple Silicon. Under heavy host load, the subtest
-`TestSQLServerQueriesRoundTripThroughTheDialect/concurrent_overlapping_batches` uses up its
-deadlock retries (Msg 1205) and fails. If that subtest fails, check `uptime`, then run the
-same harness on the previous tag (in a `git worktree`) before blaming the release.
+emulated on Apple Silicon and is slow there. If a SQL Server case fails, check `uptime`, then run
+the same harness on the previous tag (in a `git worktree`) before blaming the release.
+
+What does not come from `go.mod` is pinned too: the actions in `.github/workflows` to a commit
+(`workflow_test.go`), `govulncheck` to a version, and the release image in `.github/Dockerfile` to a
+digest, with the host keys of GitHub in `.github/known_hosts`. Dependabot opens a pull request on
+GitHub for a newer action or image, and for a dependency with a security fix. Do not merge it there,
+since the next release force-pushes `develop`: make the change on `develop` here, and close it.
 
 ## 2. The release commit
 
