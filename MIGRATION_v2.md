@@ -1,7 +1,9 @@
 # Migrating an app to gorgany v2
 
-> **Already on v2?** Read [§57: Upgrading to v2.9.1](#57-upgrading-to-v291) for the validation of
-> embedded structs and what the log looks like. Coming from an earlier v2 release, read
+> **Already on v2?** Read [§58: Upgrading to v2.10.0](#58-upgrading-to-v2100) for the new default of
+> `MODE` and migrations that take turns. Coming from an earlier v2 release, read
+> [§57: Upgrading to v2.9.1](#57-upgrading-to-v291) for the validation of embedded structs and what the
+> log looks like,
 > [§56: Upgrading to v2.9.0](#56-upgrading-to-v290) for soft deletes, the clauses of an `UPDATE` or
 > `DELETE` that count now, and how relations are saved,
 > [§55: Upgrading to v2.8.2](#55-upgrading-to-v282) for the event

@@ -9,6 +9,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.10.0] - 2026-12-25
+
+Several deploys may migrate the same database at the same time: `db:migrate` and `db:seed` take turns. A
+login is no longer undone by a late answer to an earlier request, and a server without `MODE` runs in
+production mode. No API is removed, and no database migration is needed, but set `MODE=dev` where you
+develop, and look at migrations that start `db:migrate` or `db:seed` themselves. Read the
+[2.10.0 migration guide](MIGRATION_v2.md#58-upgrading-to-v2100) before deploying.
+
 ### Changed
 
 - A server that is started without `MODE` runs in production mode. It ran in development mode, and answered
@@ -75,6 +83,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - golangci-lint runs in CI, and reports nothing. `.golangci.yml` says which rules are off, and why.
 - `golang.org/x/exp` is no longer a dependency.
+- CI runs the current releases of the actions it uses, still pinned to a commit.
 
 ## [2.9.1] - 2026-12-25
 
