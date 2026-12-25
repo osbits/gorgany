@@ -15,6 +15,9 @@ type FieldFilteredDto struct {
 	accessControl AccessControl
 	ctx           context.Context
 	entity        core.Authenticable
+
+	// item is what the access control decides about instead of entity, for a DTO in a list.
+	item any
 }
 
 // NewFieldFilteredDto creates a new field-filtered DTO wrapper
@@ -25,6 +28,30 @@ func NewFieldFilteredDto(dto interface{}, accessControl AccessControl, ctx conte
 		ctx:           ctx,
 		entity:        entity,
 	}
+}
+
+// newFieldFilteredItem wraps one DTO of a list.
+//
+// The entity given with a list is a single one, normally the signed-in user, and a rule for the
+// owner asked whether that user owns itself: every row then showed the fields only its owner
+// may read. So a list asks about each item. An item that does not say who owns it has no owner.
+func newFieldFilteredItem(dto interface{}, accessControl AccessControl, ctx context.Context, entity core.Authenticable) *FieldFilteredDto {
+	filtered := NewFieldFilteredDto(dto, accessControl, ctx, entity)
+
+	value := reflect.ValueOf(dto)
+	if !value.IsValid() || value.Kind() == reflect.Pointer && value.IsNil() {
+		return filtered // it is written as null
+	}
+	filtered.item = dto
+	if value.Kind() == reflect.Struct {
+		filtered.item = addressable(value).Addr().Interface() // for methods on the pointer
+	}
+	_, decides := filtered.item.(core.AccessibleEntity)
+	_, owned := filtered.item.(core.OwnerProvider)
+	if _, ok := entity.(core.AccessibleEntity); ok && !decides && !owned {
+		filtered.item = nil // the entity has rules of its own for the fields
+	}
+	return filtered
 }
 
 // MarshalJSON implements json.Marshaler interface with field filtering.
@@ -38,14 +65,35 @@ func NewFieldFilteredDto(dto interface{}, accessControl AccessControl, ctx conte
 // have nowhere to cache them that the next row could see.
 func (ffd *FieldFilteredDto) MarshalJSON() ([]byte, error) {
 	// A DTO with an allowlist of its own is held to that as well as to the access control.
-	if marshaller, ok := ffd.dto.(core.LimitedFieldsMarshaller); ok {
-		return json.Marshal(NewFieldFilteringMarshaller(marshaller, ffd.accessControl, ffd.ctx, ffd.entity))
+	if marshaller, ok := asLimited(ffd.dto); ok {
+		filtering := NewFieldFilteringMarshaller(marshaller, ffd.accessControl, ffd.ctx, ffd.entity)
+		filtering.item = ffd.item
+		return json.Marshal(filtering)
 	}
 
 	// Get readable fields for the current user
-	readableFields := ffd.accessControl.GetReadableFields(ffd.ctx, ffd.entity)
+	readableFields := readableFieldsOf(ffd.accessControl, ffd.ctx, ffd.item, ffd.entity)
 
 	return marshalReadableFields(ffd.dto, readableFields)
+}
+
+func readableFieldsOf(accessControl AccessControl, ctx context.Context, item any, entity core.Authenticable) []string {
+	if item != nil {
+		return accessControl.GetReadableFields(ctx, item)
+	}
+	return accessControl.GetReadableFields(ctx, entity)
+}
+
+// asLimited returns dto as a LimitedFieldsMarshaller, also when it was passed by value and
+// declares its list on the pointer.
+func asLimited(dto interface{}) (core.LimitedFieldsMarshaller, bool) {
+	if marshaller, ok := dto.(core.LimitedFieldsMarshaller); ok {
+		return marshaller, true
+	}
+	if value := reflect.ValueOf(dto); value.Kind() == reflect.Struct && isLimited(value.Type()) {
+		return addressable(value).Addr().Interface().(core.LimitedFieldsMarshaller), true
+	}
+	return nil, false
 }
 
 // marshalReadableFields marshals a copy of dto that holds only the readable fields, so the
@@ -63,7 +111,7 @@ func marshalReadableFields(dto interface{}, readableFields []string) ([]byte, er
 	copyReadableFields(dto, newDto.Interface(), readableFields)
 
 	// The fields of a DTO nested in this one answer to its own AllowedFields.
-	if err := restrictChildren(newDto.Elem(), 0); err != nil {
+	if err := restrictChildren(newDto.Elem(), true, 0); err != nil {
 		return nil, err
 	}
 
@@ -140,7 +188,7 @@ func (ffc *FieldFilteredCollection) MarshalJSON() ([]byte, error) {
 
 	for _, item := range ffc.collection {
 		// Create a field-filtered wrapper for each item
-		filteredItem := NewFieldFilteredDto(item, ffc.accessControl, ffc.ctx, ffc.entity)
+		filteredItem := newFieldFilteredItem(item, ffc.accessControl, ffc.ctx, ffc.entity)
 		filteredCollection = append(filteredCollection, filteredItem)
 	}
 
@@ -177,7 +225,7 @@ func (ffp *FieldFilteredPagination) MarshalJSON() ([]byte, error) {
 	// Create field-filtered items
 	var filteredItems []interface{}
 	for _, item := range ffp.items {
-		filteredItem := NewFieldFilteredDto(item, ffp.accessControl, ffp.ctx, ffp.entity)
+		filteredItem := newFieldFilteredItem(item, ffp.accessControl, ffp.ctx, ffp.entity)
 		filteredItems = append(filteredItems, filteredItem)
 	}
 
@@ -199,6 +247,8 @@ type FieldFilteringMarshaller struct {
 	AccessControl           AccessControl
 	Ctx                     context.Context
 	Entity                  core.Authenticable
+
+	item any // see FieldFilteredDto
 }
 
 // NewFieldFilteringMarshaller creates a new field filtering marshaller
@@ -221,7 +271,7 @@ func (ffm FieldFilteringMarshaller) MarshalJSON() ([]byte, error) {
 	if ffm.LimitedFieldsMarshaller == nil {
 		return []byte("null"), nil
 	}
-	if value := reflect.ValueOf(ffm.LimitedFieldsMarshaller); value.Kind() == reflect.Ptr && value.IsNil() {
+	if value := reflect.ValueOf(ffm.LimitedFieldsMarshaller); value.Kind() == reflect.Pointer && value.IsNil() {
 		return []byte("null"), nil
 	}
 
@@ -230,8 +280,8 @@ func (ffm FieldFilteringMarshaller) MarshalJSON() ([]byte, error) {
 	if ffm.AccessControl != nil {
 		fields = intersectFields(ffm.AllowedFields(), own)
 	} else if allowsEveryField(own) {
-		var dto any = ffm.LimitedFieldsMarshaller
-		if err := restrictNested(reflect.ValueOf(&dto).Elem(), 0); err != nil {
+		dto, err := restricted(reflect.ValueOf(ffm.LimitedFieldsMarshaller))
+		if err != nil {
 			return nil, err
 		}
 		return json.Marshal(dto)
@@ -266,7 +316,7 @@ func (ffm *FieldFilteringMarshaller) AllowedFields() []string {
 		return ffm.LimitedFieldsMarshaller.AllowedFields()
 	}
 
-	return ffm.AccessControl.GetReadableFields(ffm.Ctx, ffm.Entity)
+	return readableFieldsOf(ffm.AccessControl, ffm.Ctx, ffm.item, ffm.Entity)
 }
 
 // AllowedProtectedFields returns the protected fields allowed for the current user

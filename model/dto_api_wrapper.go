@@ -34,7 +34,7 @@ func (thiz *ApiReturnObject) MarshalJSON() ([]byte, error) {
 
 	if thiz.Body != nil {
 		rvBody := util.IndirectValue(reflect.ValueOf(thiz.Body))
-		body, e = thiz.callBuilderFunc(rvBody)
+		body, e = thiz.callBuilderFunc(rvBody, 0)
 	}
 
 	if e != nil {
@@ -43,7 +43,17 @@ func (thiz *ApiReturnObject) MarshalJSON() ([]byte, error) {
 
 	tmpStruct.Body = body
 
-	tmpStruct.Errors = thiz.Errors
+	if thiz.Errors != nil {
+		tmpStruct.Errors = make([]any, len(thiz.Errors))
+	}
+	for i, item := range thiz.Errors {
+		if item == nil {
+			continue
+		}
+		if tmpStruct.Errors[i], e = restricted(reflect.ValueOf(item)); e != nil {
+			return nil, e
+		}
+	}
 
 	return json.Marshal(tmpStruct)
 }
@@ -72,7 +82,10 @@ func (thiz *ApiReturnObject) HasErrors() bool {
 	return len(thiz.Errors) > 0
 }
 
-func (thiz *ApiReturnObject) callBuilderFunc(reflectedValue reflect.Value) (any, error) {
+// callBuilderFunc builds the body of a value. depth counts how far it is nested: a value that
+// contains itself is an error, as it is from encoding/json, where it used to overflow the
+// stack and end the process.
+func (thiz *ApiReturnObject) callBuilderFunc(reflectedValue reflect.Value, depth int) (any, error) {
 	var body any
 	var e error
 
@@ -80,21 +93,27 @@ func (thiz *ApiReturnObject) callBuilderFunc(reflectedValue reflect.Value) (any,
 		log.Log().Warnf("The value passed to the ApiReturnObject is invalid")
 		return nil, nil
 	}
+	if depth > maxNestedDepth {
+		return nil, errNestedTooDeep(reflectedValue.Type())
+	}
 
 	if reflectedValue.Kind() == reflect.Slice {
-		body, e = thiz.buildBodySlice(reflectedValue)
+		body, e = thiz.buildBodySlice(reflectedValue, depth)
 	} else if reflectedValue.Kind() == reflect.Struct {
-		body, e = thiz.buildBodyElement(reflectedValue)
+		body, e = thiz.buildBodyElement(reflectedValue, depth)
 	} else if reflectedValue.Kind() == reflect.Map {
-		body, e = thiz.buildBodyMap(reflectedValue)
+		body, e = thiz.buildBodyMap(reflectedValue, depth)
 	} else {
-		body = reflectedValue.Interface()
+		// encoding/json writes the rest: a scalar, and also an interface, an array, or a
+		// pointer in a field. It knows nothing of AllowedFields, so the DTOs in there are
+		// held to their lists first.
+		body, e = restricted(reflectedValue)
 	}
 
 	return body, e
 }
 
-func (thiz *ApiReturnObject) buildBodySlice(reflectSlice reflect.Value) ([]any, error) {
+func (thiz *ApiReturnObject) buildBodySlice(reflectSlice reflect.Value, depth int) ([]any, error) {
 	slice := make([]any, 0)
 	for i := 0; i < reflectSlice.Len(); i++ {
 
@@ -102,7 +121,7 @@ func (thiz *ApiReturnObject) buildBodySlice(reflectSlice reflect.Value) ([]any, 
 		var e error
 
 		rElement := util.IndirectValue(reflectSlice.Index(i))
-		sliceElement, e = thiz.callBuilderFunc(rElement)
+		sliceElement, e = thiz.callBuilderFunc(rElement, depth+1)
 
 		if e != nil {
 			return nil, e
@@ -113,7 +132,7 @@ func (thiz *ApiReturnObject) buildBodySlice(reflectSlice reflect.Value) ([]any, 
 	return slice, nil
 }
 
-func (thiz *ApiReturnObject) buildBodyMap(reflectMap reflect.Value) (map[string]any, error) {
+func (thiz *ApiReturnObject) buildBodyMap(reflectMap reflect.Value, depth int) (map[string]any, error) {
 	finalMap := make(map[string]any)
 	for _, key := range reflectMap.MapKeys() {
 		if key.Kind() != reflect.String {
@@ -123,7 +142,7 @@ func (thiz *ApiReturnObject) buildBodyMap(reflectMap reflect.Value) (map[string]
 		value := reflectMap.MapIndex(key)
 
 		rElement := util.IndirectValue(value)
-		mapElement, e := thiz.callBuilderFunc(rElement)
+		mapElement, e := thiz.callBuilderFunc(rElement, depth+1)
 
 		if e != nil {
 			return nil, e
@@ -134,8 +153,8 @@ func (thiz *ApiReturnObject) buildBodyMap(reflectMap reflect.Value) (map[string]
 	return finalMap, nil
 }
 
-func (thiz *ApiReturnObject) buildBodyElement(element reflect.Value) (any, error) {
-	return thiz.buildBodyElementWithin(element, nil)
+func (thiz *ApiReturnObject) buildBodyElement(element reflect.Value, depth int) (any, error) {
+	return thiz.buildBodyElementWithin(element, nil, depth)
 }
 
 // buildBodyElementWithin builds element's body. inherited is the AllowedFields list of the
@@ -148,10 +167,14 @@ func (thiz *ApiReturnObject) buildBodyElement(element reflect.Value) (any, error
 // user's email, role and password hash, because the promoted fields never reached the
 // allowlist check. An embed that implements LimitedFieldsMarshaller itself still governs
 // its own fields, as it always has.
-func (thiz *ApiReturnObject) buildBodyElementWithin(element reflect.Value, inherited []string) (any, error) {
+func (thiz *ApiReturnObject) buildBodyElementWithin(element reflect.Value, inherited []string, depth int) (any, error) {
 	body := make(map[string]any)
 
-	if marshaller, ok := element.Interface().(json.Marshaler); ok {
+	// MarshalJSON and AllowedFields may be declared on the pointer, and were not found on the
+	// dereferenced value this gets: every field of such a DTO was written.
+	element = addressable(element)
+
+	if marshaller, ok := element.Addr().Interface().(json.Marshaler); ok {
 		fieldContent, e := marshaller.MarshalJSON()
 		if e != nil {
 			return nil, e
@@ -163,8 +186,8 @@ func (thiz *ApiReturnObject) buildBodyElementWithin(element reflect.Value, inher
 	if inherited != nil {
 		allowedFields = inherited
 	}
-	if limitedFields, ok := element.Interface().(core.LimitedFieldsMarshaller); ok {
-		allowedFields = limitedFields.AllowedFields()
+	if isLimited(element.Type()) {
+		allowedFields = allowedFieldsOf(element)
 	}
 
 	if len(allowedFields) == 0 {
@@ -216,29 +239,31 @@ func (thiz *ApiReturnObject) buildBodyElementWithin(element reflect.Value, inher
 			continue
 		}
 
-		if util.IndirectType(rvField.Type()).Kind() == reflect.Struct {
-			if _, ok := rvField.Interface().(core.LimitedFieldsMarshaller); ok {
-				if rtField.Anonymous {
-					nestedElement, e := thiz.buildBodyElement(util.IndirectValue(rvField))
-					if e != nil {
-						return nil, e
-					}
-					// buildBodyElement returns a json.RawMessage instead of a map when
-					// the value marshals itself, so this assertion could fail for an
-					// embedded type that is both a LimitedFieldsMarshaller and a
-					// json.Marshaler. Reached from any response DTO with an embedded
-					// struct, which makes it a panic on a response path.
-					nestedFields, ok := nestedElement.(map[string]any)
-					if !ok {
-						return nil, fmt.Errorf(
-							"dto: embedded field %s of %s marshals itself, so its fields cannot be "+
-								"inlined; give it an explicit json tag to nest it instead",
-							rtField.Name, element.Type())
-					}
-					mergeInlined(body, nestedFields, shallowNames)
-				}
-				continue
+		// An embed with a list of its own is inlined under that list. A named field of such a
+		// type is an ordinary field, built further down; it used to be dropped here.
+		embedType := util.IndirectType(rtField.Type)
+		if rtField.Anonymous && embedType.Kind() == reflect.Struct && isLimited(embedType) {
+			embed := util.IndirectValue(rvField)
+			if !embed.IsValid() {
+				continue // a nil pointer contributes nothing
 			}
+			nestedElement, e := thiz.buildBodyElement(embed, depth+1)
+			if e != nil {
+				return nil, e
+			}
+			// buildBodyElement returns a json.RawMessage instead of a map when the value
+			// marshals itself, so this assertion could fail for an embedded type that is
+			// both a LimitedFieldsMarshaller and a json.Marshaler. Reached from any response
+			// DTO with an embedded struct, which makes it a panic on a response path.
+			nestedFields, ok := nestedElement.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf(
+					"dto: embedded field %s of %s marshals itself, so its fields cannot be "+
+						"inlined; give it an explicit json tag to nest it instead",
+					rtField.Name, element.Type())
+			}
+			mergeInlined(body, nestedFields, shallowNames)
+			continue
 		}
 
 		// An anonymous embedded struct is inlined the way encoding/json inlines
@@ -258,7 +283,7 @@ func (thiz *ApiReturnObject) buildBodyElementWithin(element reflect.Value, inher
 			if !allows(rtField.Name) {
 				embedAllowed = allowedFields
 			}
-			if inlined, ok := thiz.inlineEmbedded(rvField, embedAllowed); ok {
+			if inlined, ok := thiz.inlineEmbedded(rvField, embedAllowed, depth+1); ok {
 				nested, e := inlined()
 				if e != nil {
 					return nil, e
@@ -280,7 +305,7 @@ func (thiz *ApiReturnObject) buildBodyElementWithin(element reflect.Value, inher
 			continue
 		}
 
-		if nestedValue, e := thiz.callBuilderFunc(rvField); e == nil {
+		if nestedValue, e := thiz.callBuilderFunc(rvField, depth+1); e == nil {
 			body[tag.Name] = nestedValue
 		} else {
 			return nil, e
@@ -342,7 +367,7 @@ func mergeInlined(body map[string]any, promoted map[string]any, shallowNames map
 // non-nil pointer to one) is inlined; anything else — an embedded interface, or an
 // embedded named non-struct type — is a normal field. allowed is the outer struct's
 // AllowedFields list when it restricts the promoted fields, nil when it does not.
-func (thiz *ApiReturnObject) inlineEmbedded(rvField reflect.Value, allowed []string) (func() (map[string]any, error), bool) {
+func (thiz *ApiReturnObject) inlineEmbedded(rvField reflect.Value, allowed []string, depth int) (func() (map[string]any, error), bool) {
 	if util.IndirectType(rvField.Type()).Kind() != reflect.Struct {
 		return nil, false
 	}
@@ -367,7 +392,7 @@ func (thiz *ApiReturnObject) inlineEmbedded(rvField reflect.Value, allowed []str
 	}
 
 	return func() (map[string]any, error) {
-		nested, e := thiz.buildBodyElementWithin(value, allowed)
+		nested, e := thiz.buildBodyElementWithin(value, allowed, depth)
 		if e != nil {
 			return nil, e
 		}

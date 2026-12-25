@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"unsafe"
 
 	"github.com/osbits/gorgany/v2/app/core"
 )
@@ -23,103 +24,96 @@ var (
 // AllowedFields leaves out. encoding/json knows nothing of the list, so a DTO that kept a
 // field to itself in a response of its own gave it away inside another one.
 //
-// v is a copy the caller owns, and must be settable. What it points to is copied before it is
-// changed, so the application's values are never touched.
-func restrictChildren(v reflect.Value, depth int) error {
+// v is a copy the caller owns, and must be addressable. What it points to is copied before it
+// is changed, so the application's values are never touched. inPlace says whether encoding/json
+// will find v addressable too; see marshalsItself.
+func restrictChildren(v reflect.Value, inPlace bool, depth int) error {
 	for i := 0; i < v.NumField(); i++ {
 		field := v.Type().Field(i)
 		if !isMarshalled(field) {
 			continue
 		}
-		if err := restrictNested(v.Field(i), depth+1); err != nil {
+		if err := restrictNested(v.Field(i), inPlace, depth+1); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func restrictNested(v reflect.Value, depth int) error {
+func restrictNested(v reflect.Value, inPlace bool, depth int) error {
 	if !mayHoldDto(v.Type()) {
 		return nil
 	}
 	if depth > maxNestedDepth {
-		return errors.New("dto: nested too deeply, or a cycle: " + v.Type().String())
+		return errNestedTooDeep(v.Type())
 	}
+	v = settable(v)
 
 	switch v.Kind() {
 	case reflect.Struct:
 		// A type that marshals itself decides what it writes.
-		if marshalsItself(v.Type()) {
+		if marshalsItself(v.Type(), inPlace) {
 			return nil
 		}
-		if reflect.PointerTo(v.Type()).Implements(limitedFieldsType) {
+		if isLimited(v.Type()) {
 			zeroFieldsNotIn(v, allowedFieldsOf(v))
 		}
-		return restrictChildren(v, depth)
+		return restrictChildren(v, inPlace, depth)
 
 	case reflect.Pointer:
-		if v.IsNil() {
-			return nil
-		}
-		if !v.CanSet() {
-			// An embedded pointer to an unexported type. encoding/json writes its exported
-			// fields, and reflection cannot replace the pointer with one to a copy.
-			if v.Type().Implements(limitedFieldsType) {
-				return errors.New("dto: cannot restrict the embedded " + v.Type().String() +
-					"; embed it by value or export its type")
-			}
+		if v.IsNil() || marshalsItself(v.Type().Elem(), true) {
 			return nil
 		}
 		copied := reflect.New(v.Type().Elem())
 		copied.Elem().Set(v.Elem())
-		if err := restrictNested(copied.Elem(), depth+1); err != nil {
+		if err := restrictNested(copied.Elem(), true, depth+1); err != nil {
 			return err
 		}
 		v.Set(copied.Convert(v.Type()))
 
 	case reflect.Interface:
-		if v.IsNil() || !v.CanSet() {
+		if v.IsNil() {
 			return nil
 		}
 		copied := reflect.New(v.Elem().Type()).Elem()
 		copied.Set(v.Elem())
-		if err := restrictNested(copied, depth+1); err != nil {
+		if err := restrictNested(copied, false, depth+1); err != nil {
 			return err
 		}
 		v.Set(copied)
 
 	case reflect.Slice:
-		if v.IsNil() || marshalsItself(v.Type()) {
+		if v.IsNil() || marshalsItself(v.Type(), inPlace) {
 			return nil
 		}
 		copied := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
 		reflect.Copy(copied, v)
 		for i := 0; i < copied.Len(); i++ {
-			if err := restrictNested(copied.Index(i), depth+1); err != nil {
+			if err := restrictNested(copied.Index(i), true, depth+1); err != nil {
 				return err
 			}
 		}
 		v.Set(copied)
 
 	case reflect.Array:
-		if marshalsItself(v.Type()) {
+		if marshalsItself(v.Type(), inPlace) {
 			return nil
 		}
 		for i := 0; i < v.Len(); i++ {
-			if err := restrictNested(v.Index(i), depth+1); err != nil {
+			if err := restrictNested(v.Index(i), inPlace, depth+1); err != nil {
 				return err
 			}
 		}
 
 	case reflect.Map:
-		if v.IsNil() || marshalsItself(v.Type()) {
+		if v.IsNil() || marshalsItself(v.Type(), inPlace) {
 			return nil
 		}
 		copied := reflect.MakeMapWithSize(v.Type(), v.Len())
 		for entries := v.MapRange(); entries.Next(); {
 			value := reflect.New(v.Type().Elem()).Elem()
 			value.Set(entries.Value())
-			if err := restrictNested(value, depth+1); err != nil {
+			if err := restrictNested(value, false, depth+1); err != nil {
 				return err
 			}
 			copied.SetMapIndex(entries.Key(), value)
@@ -143,26 +137,25 @@ func zeroFieldsNotIn(v reflect.Value, allowed []string) {
 		if !isMarshalled(field) || containsFold(allowed, field.Name) {
 			continue
 		}
-		if field.Anonymous && field.Type.Kind() == reflect.Struct && !marshalsItself(field.Type) {
-			if !reflect.PointerTo(field.Type).Implements(limitedFieldsType) {
-				zeroFieldsNotIn(v.Field(i), allowed)
-			}
-			continue
+		value := settable(v.Field(i))
+		embedded := field.Type
+		if embedded.Kind() == reflect.Pointer {
+			embedded = embedded.Elem()
 		}
-		if embedded := v.Field(i); field.Anonymous && field.Type.Kind() == reflect.Pointer &&
-			field.Type.Elem().Kind() == reflect.Struct && !marshalsItself(field.Type) &&
-			!embedded.IsNil() && embedded.CanSet() {
-			if !field.Type.Implements(limitedFieldsType) {
-				copied := reflect.New(field.Type.Elem())
-				copied.Elem().Set(embedded.Elem())
+		if field.Anonymous && embedded.Kind() == reflect.Struct && !marshalsItself(embedded, true) {
+			switch {
+			case isLimited(embedded):
+			case value.Kind() == reflect.Struct:
+				zeroFieldsNotIn(value, allowed)
+			case !value.IsNil():
+				copied := reflect.New(embedded)
+				copied.Elem().Set(value.Elem())
 				zeroFieldsNotIn(copied.Elem(), allowed)
-				embedded.Set(copied)
+				value.Set(copied.Convert(value.Type()))
 			}
 			continue
 		}
-		if v.Field(i).CanSet() {
-			v.Field(i).SetZero()
-		}
+		value.SetZero()
 	}
 }
 
@@ -175,12 +168,48 @@ func allowedFieldsOf(v reflect.Value) (allowed []string) {
 		}
 	}()
 
-	pointer := v.Addr()
-	if !pointer.CanInterface() {
-		// An embedded struct of unexported type, which reflection may not hand out.
-		pointer = reflect.New(v.Type())
+	return v.Addr().Interface().(core.LimitedFieldsMarshaller).AllowedFields()
+}
+
+// isLimited reports whether the struct type t declares an AllowedFields list, on the value or
+// on the pointer.
+func isLimited(t reflect.Type) bool {
+	return reflect.PointerTo(t).Implements(limitedFieldsType)
+}
+
+// addressable returns v, or a copy of it that has an address. A method declared on the pointer,
+// AllowedFields or MarshalJSON, can only be found on such a value.
+func addressable(v reflect.Value) reflect.Value {
+	if v.CanAddr() {
+		return v
 	}
-	return pointer.Interface().(core.LimitedFieldsMarshaller).AllowedFields()
+	copied := reflect.New(v.Type()).Elem()
+	copied.Set(v)
+	return copied
+}
+
+// settable returns v in a form reflection lets go of. An embedded struct of unexported type is
+// the one value that needs it: encoding/json writes its exported fields, and reflection refuses
+// to replace it. v is always part of a copy this file made, so writing to it is safe.
+func settable(v reflect.Value) reflect.Value {
+	if v.CanSet() || !v.CanAddr() {
+		return v
+	}
+	return reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem()
+}
+
+// restricted returns a copy of v for encoding/json, in which every nested DTO keeps to its list.
+func restricted(v reflect.Value) (any, error) {
+	copied := reflect.New(v.Type()).Elem()
+	copied.Set(v)
+	if err := restrictNested(copied, false, 0); err != nil {
+		return nil, err
+	}
+	return copied.Interface(), nil
+}
+
+func errNestedTooDeep(t reflect.Type) error {
+	return errors.New("dto: nested too deeply, or a cycle: " + t.String())
 }
 
 // isMarshalled reports whether encoding/json looks at a field: an exported one, or an embedded
@@ -199,10 +228,16 @@ func isMarshalled(field reflect.StructField) bool {
 	return !parseJSONTag(field).Skip
 }
 
-func marshalsItself(t reflect.Type) bool {
+// marshalsItself reports whether encoding/json will call a method of t instead of writing its
+// fields. A method declared on the pointer is only called on a value that has an address, which
+// one held by an interface or a map has not: there the fields are written, and have to be
+// restricted.
+func marshalsItself(t reflect.Type, inPlace bool) bool {
+	if t.Implements(jsonMarshalerType) || t.Implements(textMarshalerType) {
+		return true
+	}
 	pointer := reflect.PointerTo(t)
-	return pointer.Implements(jsonMarshalerType) || pointer.Implements(textMarshalerType) ||
-		t.Implements(jsonMarshalerType) || t.Implements(textMarshalerType)
+	return inPlace && (pointer.Implements(jsonMarshalerType) || pointer.Implements(textMarshalerType))
 }
 
 // mayHoldDto reports whether a value of type t can hold a struct at all, which spares copying
