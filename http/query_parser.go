@@ -19,7 +19,16 @@ type QueryParser struct {
 }
 
 func (p *QueryParser) Parse(arg interface{}) error {
+	// Query says nothing of what was wrong with a query string it could not parse.
+	if request, ok := p.message.Request().(*HTTPRequestScope); ok {
+		if err := request.parseQuery(); err != nil {
+			return error2.NewInputBodyParseError("", "query string", err)
+		}
+	}
 	queryParams := p.message.Request().Query()
+	if queryParams == nil {
+		return error2.NewInputBodyParseError("", "query string", errors.New("the query string could not be parsed"))
+	}
 
 	err := p.initStruct(arg, queryParams.AsMap())
 	if err != nil {
@@ -190,6 +199,10 @@ func (p *QueryParser) setStruct(field reflect.Value, key string, value interface
 			return newValidationError(key, "Cannot parse time value: %v", err)
 		}
 		return nil
+	}
+
+	if bound, err := bindObject(field, key, value); bound {
+		return err
 	}
 
 	found, err := p.initDomain(field, key, value)

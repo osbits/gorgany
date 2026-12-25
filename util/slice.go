@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"golang.org/x/exp/constraints"
 	"reflect"
+	"slices"
 )
 
 // InArray
@@ -224,8 +225,9 @@ func Group[T any, V comparable](s []T, closure func(T) V) map[V][]T {
 	return grouped
 }
 
-// Merge
+// MergeSlice returns the elements of all the slices in one. None of them is written to.
 func MergeSlice[T any](s []T, ms ...[]T) []T {
+	s = slices.Clip(s)
 	for _, mergeSlice := range ms {
 		s = append(s, mergeSlice...)
 	}

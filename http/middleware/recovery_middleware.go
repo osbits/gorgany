@@ -3,6 +3,8 @@ package middleware
 import (
 	"fmt"
 
+	"github.com/osbits/gorgany/v2"
+	"github.com/osbits/gorgany/v2/app"
 	"github.com/osbits/gorgany/v2/app/core"
 	error2 "github.com/osbits/gorgany/v2/err"
 	grghttp "github.com/osbits/gorgany/v2/http"
@@ -94,11 +96,18 @@ func (thiz RecoveryMiddleware) catch(err error, message core.HttpMessage, stackt
 
 // respondInternalError writes the framework's standard 500 envelope, guarding
 // against a response that has already been written.
+//
+// detail is the text of the panic, which can hold anything, so it is only sent in development,
+// as the default error handler does with an error. It is in the log in any mode.
 func (thiz RecoveryMiddleware) respondInternalError(message core.HttpMessage, detail string) {
 	defer func() {
 		// Writing to an already-committed response is not worth a second panic.
 		_ = recover()
 	}()
+
+	if app.GetRunMode() != gorgany.Dev {
+		detail = "Oops... Internal error."
+	}
 
 	message.Response().JSON(
 		dto.ReturnObject(nil, core.InternalErrorHttpStatus, detail),
