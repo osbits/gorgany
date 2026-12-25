@@ -511,7 +511,7 @@ func (o *ORM[T]) Refresh(entity T) error {
 	meta.IsLoaded = true
 	meta.IsDirty = false
 	meta.DataSource = o.db.DataSource()
-	noteRow(o.db, entity, entitySchema, nil)
+	noteRead(o.db, entity, entitySchema)
 
 	return nil
 }

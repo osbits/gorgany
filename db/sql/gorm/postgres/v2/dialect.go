@@ -480,9 +480,25 @@ func (d *PostgresDialect) formatWrite(
 	if err != nil {
 		return "", nil, err
 	}
-	where, whereArgs, err := d.writeFilter(q, statement, table)
+	where, whereArgs, err := d.FormatWhere(q.Where)
 	if err != nil {
 		return "", nil, err
+	}
+	if err := dml.RefuseEmptyFilter(q, where, DialectName, statement); err != nil {
+		return "", nil, err
+	}
+	if q.Limit != nil || q.Offset != nil {
+		picked, pickedArgs, err := d.pickRows(q, table)
+		if err != nil {
+			return "", nil, err
+		}
+		if with == "" {
+			with = "WITH " + picked
+		} else {
+			with += ", " + picked
+		}
+		args = append(args, pickedArgs...)
+		where, whereArgs = "WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM "+pickedRows+")", nil
 	}
 
 	var parts []string
@@ -506,8 +522,11 @@ func (d *PostgresDialect) formatWrite(
 	return strings.Join(parts, " "), args, nil
 }
 
-// writeFilter renders the WHERE of an UPDATE or a DELETE. With a Limit or an Offset, which
-// Postgres does not take there, it names the rows a SELECT with them finds.
+// pickedRows names the rows that an UPDATE or a DELETE with a Limit writes.
+const pickedRows = "gorgany_picked_rows"
+
+// pickRows renders the CTE of an UPDATE or a DELETE with a Limit or an Offset, which Postgres does not
+// take there. It finds the rows with a SELECT that does.
 //
 // ctid is where a row lies in its table, and tableoid is that table: a partitioned one has rows
 // with the same ctid in several partitions.
@@ -516,18 +535,11 @@ func (d *PostgresDialect) formatWrite(
 // does not match any more after that is passed over for the next. Without the lock two workers found
 // the same rows, and the second was told that there was nothing left to do. One that still matches
 // has moved, and is left alone rather than written against its new values.
-func (d *PostgresDialect) writeFilter(q *dbCore.Query, statement, table string) (string, []interface{}, error) {
-	where, args, err := d.FormatWhere(q.Where)
-	if err != nil {
-		return "", nil, err
-	}
-	if err := dml.RefuseEmptyFilter(q, where, DialectName, statement); err != nil {
-		return "", nil, err
-	}
-	if q.Limit == nil && q.Offset == nil {
-		return where, args, nil
-	}
-
+//
+// It has to be a CTE, which Postgres runs once. A subquery in the WHERE it may run for every row of
+// the table, and one that locks passes over what the statement has written already: each run found
+// the next rows, and the statement wrote them all.
+func (d *PostgresDialect) pickRows(q *dbCore.Query, table string) (string, []interface{}, error) {
 	rows, args, err := d.formatSelect(&dbCore.Query{
 		Select:  &dbCore.SelectClause{Fields: []string{"tableoid", "ctid"}},
 		From:    &dbCore.FromClause{Table: table},
@@ -539,7 +551,7 @@ func (d *PostgresDialect) writeFilter(q *dbCore.Query, statement, table string) 
 	if err != nil {
 		return "", nil, err
 	}
-	return "WHERE (tableoid, ctid) IN (" + rows + " FOR UPDATE)", args, nil
+	return pickedRows + " AS (" + rows + " FOR UPDATE)", args, nil
 }
 
 // formatWith renders the WITH clause, or "" when there are no CTEs.

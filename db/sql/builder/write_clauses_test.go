@@ -27,23 +27,23 @@ func TestAWriteKeepsToItsLimit(t *testing.T) {
 		build    func(b *builder.Builder) dbCore.IQueryBuilder
 		postgres string
 		mysql    string
-		args     []any
+		args     []any // in the order of MySQL; Postgres reads those of the rows it picks first
 	}{
 		"delete": {
 			func(b *builder.Builder) dbCore.IQueryBuilder { return b.Delete("sessions").Limit(100) },
-			`DELETE FROM sessions WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM sessions LIMIT 100 FOR UPDATE)`,
+			`WITH gorgany_picked_rows AS (SELECT tableoid, ctid FROM sessions LIMIT 100 FOR UPDATE) DELETE FROM sessions WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM gorgany_picked_rows)`,
 			"DELETE FROM sessions LIMIT 100", nil},
 		"the oldest": {
 			func(b *builder.Builder) dbCore.IQueryBuilder {
 				return b.Delete("sessions").Where(olderThan("2024")).OrderBy("expires_at", "ASC").OrderByRaw("id + 1", "DESC").Limit(0)
 			},
-			`DELETE FROM sessions WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM sessions WHERE expires_at < ? ORDER BY "expires_at" ASC, id + 1 DESC LIMIT 0 FOR UPDATE)`,
+			`WITH gorgany_picked_rows AS (SELECT tableoid, ctid FROM sessions WHERE expires_at < ? ORDER BY "expires_at" ASC, id + 1 DESC LIMIT 0 FOR UPDATE) DELETE FROM sessions WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM gorgany_picked_rows)`,
 			"DELETE FROM sessions WHERE expires_at < ? ORDER BY `expires_at` ASC, id + 1 DESC LIMIT 0", []any{"2024"}},
 		"an update": {
 			func(b *builder.Builder) dbCore.IQueryBuilder {
 				return b.Update("jobs").Set("state", "taken").Eq("state", "new").OrderBy("nope; --", "ASC").Limit(1)
 			},
-			`UPDATE jobs SET state = ? WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM jobs WHERE state = ? ORDER BY ? ASC LIMIT 1 FOR UPDATE)`,
+			`WITH gorgany_picked_rows AS (SELECT tableoid, ctid FROM jobs WHERE state = ? ORDER BY ? ASC LIMIT 1 FOR UPDATE) UPDATE jobs SET state = ? WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM gorgany_picked_rows)`,
 			"UPDATE jobs SET state = ? WHERE state = ? ORDER BY ? ASC LIMIT 1", []any{"taken", "new", "nope; --"}},
 		"an order without a limit": { // changes nothing about which rows are written
 			func(b *builder.Builder) dbCore.IQueryBuilder { return b.Delete("sessions").OrderBy("id", "ASC") },
@@ -72,13 +72,26 @@ func TestAWriteKeepsToItsLimit(t *testing.T) {
 			sql, args, err := test.build(builder.New(dialect)).ToSQL()
 			require.NoError(t, err, "%s on %s", name, engine)
 			assert.Equal(t, want, sql, "%s on %s", name, engine)
+			if name == "an update" && engine == "postgres" {
+				assert.Equal(t, []any{"new", "nope; --", "taken"}, args)
+				continue
+			}
 			assert.Equal(t, test.args, args, "%s on %s", name, engine)
 		}
 	}
 
 	sql, _, err := builder.New(&postgresv2.PostgresDialect{}).Delete("jobs").OrderBy("id", "DESC").Limit(2).Offset(3).Returning("id").ToSQL()
 	require.NoError(t, err)
-	assert.Equal(t, `DELETE FROM jobs WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM jobs ORDER BY "id" DESC LIMIT 2 OFFSET 3 FOR UPDATE) RETURNING id`, sql)
+	assert.Equal(t, `WITH gorgany_picked_rows AS (SELECT tableoid, ctid FROM jobs ORDER BY "id" DESC LIMIT 2 OFFSET 3 FOR UPDATE) DELETE FROM jobs WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM gorgany_picked_rows) RETURNING id`, sql)
+
+	b := builder.New(&postgresv2.PostgresDialect{})
+	sql, args, err := b.WithCTE("p", paid).Update("users").Set("active", false).
+		InSubquery("id", builder.New(b.Dialect()).Select("user_id").From("p").Build()).Limit(1).ToSQL()
+	require.NoError(t, err)
+	assert.Equal(t, `WITH p AS (SELECT user_id FROM orders WHERE status = ?), `+
+		`gorgany_picked_rows AS (SELECT tableoid, ctid FROM users WHERE id IN (SELECT user_id FROM p) LIMIT 1 FOR UPDATE) `+
+		`UPDATE users SET active = ? WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM gorgany_picked_rows)`, sql)
+	assert.Equal(t, []any{"paid", false}, args)
 }
 
 // TestAWriteRefusesWhatItWouldDrop: each of these was left out without a word, and the statement

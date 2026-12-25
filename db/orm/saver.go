@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"sort"
@@ -137,11 +138,13 @@ func (o *ORM[T]) Delete(entity T) error {
 			return fmt.Errorf("failed to delete domain: %w", err)
 		}
 		if entityVal := structOf(entity); update.result.RowsAffected > 0 && entityVal.CanAddr() {
-			if err := soft.field.Set(o.context(), entityVal, now); err != nil {
+			if err := o.setField(soft.field, entityVal, now); err != nil {
 				return fmt.Errorf("orm: the row of %s was marked as deleted, but %s could not be set on the entity: %w",
 					tableName, soft.field.DBName, err)
 			}
-			noteRow(o.db, entity, entitySchema, update.columns)
+			if meta.IsLoaded {
+				o.noteWritten(entity, entitySchema, update.columns)
+			}
 		}
 	} else if res := o.db.Executor().Exec(o.context(), whereAll(o.db.Query().Delete(tableName), key)); res.Error != nil {
 		return fmt.Errorf("failed to delete domain: %w", res.Error)
@@ -172,7 +175,7 @@ func (o *ORM[T]) Delete(entity T) error {
 func (o *ORM[T]) createEntity(entity T) error {
 	meta := metaOf(entity)
 	if meta.IsLoaded {
-		meta = ofAnotherRow(entity)
+		meta = o.ofAnotherRow(entity)
 	}
 	state := o.saving.visit(entity)
 	state.begun = true
@@ -231,7 +234,7 @@ func (o *ORM[T]) createEntity(entity T) error {
 
 	// After the hooks, so a time one of them set is kept, and before the columns are read,
 	// so the INSERT carries the time (see stampCreateTimes).
-	if err := stampCreateTimes(o.context(), entitySchema, val); err != nil {
+	if err := o.stampCreateTimes(entitySchema, val); err != nil {
 		return err
 	}
 
@@ -308,7 +311,7 @@ func (o *ORM[T]) createEntity(entity T) error {
 				// read is: the entity would carry a key, or a version, that is not the row's.
 				// Any other default column is left as it was when it cannot be, as it always
 				// has been.
-				if err := sf.Set(o.context(), destVal, val); err != nil && (sf.PrimaryKey || readback[col]) {
+				if err := o.setField(sf, destVal, val); err != nil && (sf.PrimaryKey || readback[col]) {
 					return fmt.Errorf("orm: the INSERT into %s succeeded but its column %s could not be "+
 						"set on the entity; the row exists: %w", tableName, col, err)
 				}
@@ -317,14 +320,9 @@ func (o *ORM[T]) createEntity(entity T) error {
 	}
 
 	// Update metadata
-	meta.IsLoaded = true
-	meta.IsDirty = false
 	meta.DataSource = o.db.DataSource()
-	noteRow(o.db, entity, entitySchema, nil)
+	o.noteWritten(entity, entitySchema, nil)
 	state.exists, state.created, state.written, state.linked = true, true, true, nil
-	if tx, ok := o.db.(*transaction); ok {
-		tx.onRollback(func() { forgetInsert(entitySchema, meta, destVal, inserted) })
-	}
 
 	// Execute after hooks
 	if hook, ok := any(entity).(interface{ AfterCreate(*gorm.DB) error }); ok {
@@ -345,18 +343,6 @@ func (o *ORM[T]) createEntity(entity T) error {
 	}
 
 	return nil
-}
-
-// forgetInsert makes an entity new again whose INSERT was rolled back. A key the server gave it is
-// not its own any more.
-func forgetInsert(s *schema.Schema, meta *EntityMeta, v reflect.Value, inserted map[string]bool) {
-	meta.IsLoaded = false
-	meta.snapshot, meta.seen = nil, noted{}
-	for _, field := range s.PrimaryFields {
-		if key, ok := fieldAt(v, field); ok && !inserted[field.DBName] && key.CanSet() {
-			key.SetZero()
-		}
-	}
 }
 
 // updateEntity handles the actual update logic for an domain.
@@ -384,7 +370,6 @@ func forgetInsert(s *schema.Schema, meta *EntityMeta, v reflect.Value, inserted 
 // a guard therefore means either the row is gone or the guard lost, and the existence probe
 // below tells them apart.
 func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
-	meta := metaOf(entity)
 	state := o.saving.visit(entity)
 	state.begun, state.exists = true, true
 
@@ -394,6 +379,7 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 	if err != nil {
 		return fmt.Errorf("cannot update domain: %w", err)
 	}
+	meta := o.ownMeta(entity, entitySchema)
 	if len(entitySchema.PrimaryFieldDBNames) > 0 {
 		meta.PrimaryKey = entitySchema.PrimaryFieldDBNames[0]
 	}
@@ -446,7 +432,7 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 
 	// What the entity belongs to is written before its own row, so a guard that refuses it is asked
 	// first. It is asked again by the UPDATE.
-	if (requireRow || len(meta.UpdateGuard) > 0) && holdsParent(o.context(), entitySchema, val) {
+	if (requireRow || len(meta.UpdateGuard) > 0) && !state.partial && holdsParent(o.context(), entitySchema, val) {
 		if err := o.requireRowWithoutWrite(tableName, entitySchema.PrimaryFieldDBNames, alive, meta.UpdateGuard); err != nil {
 			return err
 		}
@@ -454,10 +440,16 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 
 	// What the entity belongs to comes first: its key goes into this row, whatever DirtyColumns
 	// names.
-	if err := o.saveParents(entity, entitySchema); err != nil {
-		return fmt.Errorf("failed to auto-save relations: %w", err)
+	if !state.partial {
+		if err := o.saveParents(entity, entitySchema); err != nil {
+			return fmt.Errorf("failed to auto-save relations: %w", err)
+		}
 	}
 	updateFields := updatedColumns(o.context(), entitySchema, val, meta)
+	if state.partial && len(meta.DirtyColumns) == 0 {
+		changed := meta.snapshot.changed(entitySchema, val)
+		maps.DeleteFunc(updateFields, func(column string, _ any) bool { return !slices.Contains(changed, column) })
+	}
 	for _, column := range state.linked {
 		value, _ := entitySchema.FieldsByDBName[column].ValueOf(o.context(), val)
 		updateFields[column] = value
@@ -477,18 +469,16 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 				return err
 			}
 		}
+		o.keepNotes(entity)
 		meta.IsDirty = false
 		meta.IsLoaded = true
 		state.written = true
-		if err := o.saveChildren(entity, entitySchema); err != nil {
-			return fmt.Errorf("failed to auto-save relations: %w", err)
-		}
-		return nil
+		return o.saveChildrenOfUpdated(entity, entitySchema)
 	}
 
 	// Only now that the statement is going to be sent: an update with nothing to write does
 	// not move the row's update time (see stampUpdateTimes).
-	if err := stampUpdateTimes(o.context(), entitySchema, val, updateFields); err != nil {
+	if err := o.stampUpdateTimes(entitySchema, val, updateFields); err != nil {
 		return err
 	}
 
@@ -502,13 +492,11 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 	}
 
 	// Update metadata
-	meta.IsDirty = false
-	meta.IsLoaded = true
 	written := update.columns
-	if len(meta.DirtyColumns) == 0 {
+	if len(meta.DirtyColumns) == 0 && !state.partial {
 		written = nil
 	}
-	noteRow(o.db, entity, entitySchema, written)
+	o.noteWritten(entity, entitySchema, written)
 	state.written, state.linked = true, nil
 
 	// Execute after hooks
@@ -525,10 +513,16 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 	}
 
 	// Auto-save relations after updating the main domain
-	if err := o.saveChildren(entity, entitySchema); err != nil {
+	return o.saveChildrenOfUpdated(entity, entitySchema)
+}
+
+func (o *ORM[T]) saveChildrenOfUpdated(entity T, s *schema.Schema) error {
+	if o.saving.visit(entity).partial {
+		return nil
+	}
+	if err := o.saveChildren(entity, s); err != nil {
 		return fmt.Errorf("failed to auto-save relations: %w", err)
 	}
-
 	return nil
 }
 
@@ -617,7 +611,7 @@ func (o *ORM[T]) updateOf(entity EntityWithMeta, s *schema.Schema, key, guard []
 			if !result.Found {
 				return nil
 			}
-			return setReadbackFields(o.context(), tableName, readback, returned, v)
+			return o.setReadbackFields(tableName, readback, returned, v)
 		}
 	}
 
@@ -916,14 +910,14 @@ func fieldColumns(fields []*schema.Field) []string {
 
 // setReadbackFields sets each of fields on entityVal from the row the UPDATE of tableName
 // returned or a re-read selected. A column the row does not hold is left as it was.
-func setReadbackFields(ctx context.Context, tableName string, fields []*schema.Field, row map[string]interface{},
+func (o *ORM[T]) setReadbackFields(tableName string, fields []*schema.Field, row map[string]interface{},
 	entityVal reflect.Value) error {
 	for _, f := range fields {
 		value, ok := columnValue(row, f.DBName)
 		if !ok {
 			continue
 		}
-		if err := f.Set(ctx, entityVal, value); err != nil {
+		if err := o.setField(f, entityVal, value); err != nil {
 			return fmt.Errorf("orm: the UPDATE of %s succeeded but its read-back column %s could not be "+
 				"set on the entity: %w", tableName, f.DBName, err)
 		}
@@ -966,5 +960,5 @@ func (o *ORM[T]) rereadReadbackFields(tableName string, fields []*schema.Field, 
 	if !queryRes.Found {
 		return nil
 	}
-	return setReadbackFields(o.context(), tableName, fields, row, entityVal)
+	return o.setReadbackFields(tableName, fields, row, entityVal)
 }

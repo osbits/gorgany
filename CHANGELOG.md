@@ -24,7 +24,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - `orm.Unscoped()` reads, updates and deletes the rows of a soft-deleting model like any others.
 - `orm.Transaction(ctx, session, fn)` runs `fn` with a session for `orm.New` whose statements are all
-  stored, or none. After a rollback the same entities can be saved again.
+  stored, or none. After a rollback the same entities can be saved again: the keys, versions, times
+  and foreign keys the ORM set on them are taken back.
 - `core.EventArgs(ctx)` returns the arguments an event was published with, in a subscriber.
   `core.WithEventArgs` is for an event bus of your own, and for tests.
 - `model.NewSortParamWithAccess` checks a sort field from a request against the model and the access
@@ -77,15 +78,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Entities loaded with a relation are updated by a later `Save`. They were inserted a second time.
 - A many-to-many relation that was loaded writes the difference only. It deleted the links another
   request had added, and those a preload condition had left out.
-- A related entity whose key names a row that is there is linked to it, so `&Role{ID: 10}` is role 10.
-  It was inserted.
+- An entity in a belongs-to or many-to-many relation whose key names a row that is there is linked to
+  it, so `&Role{ID: 10}` is role 10. It was inserted. A later save writes only what you change on it
+  after that, and no column you never set.
+- A related entity that was read from another datasource, such as a replica, is written only if it was
+  changed. If its row is not there, it is inserted.
+- An entity that a query returned without its key is refused in a relation.
 - A relation without a row is `nil`, or an empty slice. A belongs-to or has-one relation held an empty
   entity, which the next `Save` stored.
 - Composite, polymorphic and `references:` keys link the right columns, and entities held by value
   are saved.
 - Entities that refer to each other are saved once. `Save` never ended.
-- Changing the parent of a row whose foreign key is part of its own key is refused. The `UPDATE`
-  addressed another row.
+- Changing the parent of a row whose foreign key is part of its own key is refused, before anything is
+  written. The `UPDATE` addressed another row. A copy of the parent, stored with `Create`, gets copies
+  of such rows.
 - A guarded update, or `UpdateExisting`, that is refused has not written what the entity belongs to.
 - A soft delete, and a foreign key stored by itself, read the `grgorm:"readback"` columns back.
 - `Preload` works for a model whose key field is not named like its column, reads each relation of

@@ -3,6 +3,7 @@ package orm
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
 	"sort"
 	"sync"
@@ -18,9 +19,8 @@ type cascade struct {
 	checked map[visitedEntity]bool
 	visits  map[visitedEntity]*visit
 	// later holds the links to an entity that had no row yet when they were needed. They are stored
-	// once every entity has one, which is when finishing is set.
-	later     []func() error
-	finishing bool
+	// once every entity the Save began with has one, and may lead to more of both.
+	later []func() error
 }
 
 // visit is how far a cascade has come with one entity.
@@ -29,6 +29,7 @@ type visit struct {
 	exists  bool     // its row is there, so another row can refer to it
 	created bool     // the cascade inserted it
 	written bool     // its statement was sent, so what is set on it now is not stored by it
+	partial bool     // only its changed columns are written, and none of its relations
 	linked  []string // foreign key columns the cascade set and has not stored
 }
 
@@ -74,9 +75,8 @@ func (o *ORM[T]) cascading(save func(o *ORM[T]) error) error {
 	if err := save(&root); err != nil {
 		return err
 	}
-	root.saving.finishing = true
-	for _, link := range root.saving.later {
-		if err := link(); err != nil {
+	for i := 0; i < len(root.saving.later); i++ {
+		if err := root.saving.later[i](); err != nil {
 			return fmt.Errorf("failed to auto-save relations: %w", err)
 		}
 	}
@@ -96,7 +96,8 @@ func (o *ORM[T]) forRelated() *ORM[EntityWithMeta] {
 // rows of what the relation gained since it was loaded and loses those of what it lost; for a
 // relation that was not loaded, the slice the caller set is the whole relation, and a nil one is
 // left alone. A related entity that was read or saved, and has not changed since, is not written. One
-// that was given another key since it was read is a new one.
+// that was given another key since it was read is a new one. One that has a key and was never read,
+// &Role{ID: 10}, is linked if role 10 is there, and only what is changed on it afterwards is written.
 //
 // It refuses, before writing anything, what checkCascade refuses. It is not a transaction: call it,
 // and Save, inside Transaction where a failure half way must leave nothing behind.
@@ -120,7 +121,7 @@ func (o *ORM[T]) SaveRelations(entity T) error {
 // it takes is stored by a statement of its own.
 func (o *ORM[T]) saveRelationsOf(entity EntityWithMeta, s *schema.Schema) error {
 	seen := o.saving.visit(entity)
-	seen.begun, seen.exists = true, metaOf(entity).IsLoaded
+	seen.begun, seen.exists = true, o.ownMeta(entity, s).IsLoaded
 	if err := o.saveParents(entity, s); err != nil {
 		return err
 	}
@@ -156,7 +157,7 @@ func (o *ORM[T]) saveParents(entity EntityWithMeta, s *schema.Schema) error {
 				if err := o.link(entity, s, rel, held.Elem()); err != nil {
 					return err
 				}
-				rememberParent(o.context(), entity, rel)
+				o.noteParent(entity, rel)
 				return nil
 			}
 			if exists {
@@ -193,6 +194,9 @@ func (o *ORM[T]) saveChildren(entity EntityWithMeta, s *schema.Schema) error {
 				if err != nil {
 					return err
 				}
+				if o.saving.visit(entity).created && o.goesWithANewOwner(child, childSchema, rel, v) {
+					o.ofAnotherRow(child)
+				}
 				if err := o.link(child, childSchema, rel, v); err != nil {
 					return err
 				}
@@ -209,11 +213,30 @@ func (o *ORM[T]) saveChildren(entity EntityWithMeta, s *schema.Schema) error {
 	return nil
 }
 
+// goesWithANewOwner reports whether child, of an owner that was just inserted, is to be inserted too
+// although it was read: its key names the owner, as that of a line of an order does, or it is from
+// another database, where a row with its key may be another one.
+func (o *ORM[T]) goesWithANewOwner(child EntityWithMeta, s *schema.Schema, rel *schema.Relationship, owner reflect.Value) bool {
+	return !o.saving.visit(child).begun && standingOf(o.db, child, s) != ofNoRow &&
+		(!metaOf(child).seen.sameSource(o.db) || movedKey(o.context(), rel, structOf(child), owner) != nil)
+}
+
+// movedKey returns the column of child's primary key that a link to parent would change, or nil.
+func movedKey(ctx context.Context, rel *schema.Relationship, child, parent reflect.Value) *schema.Field {
+	for _, key := range unlinked(ctx, rel, child, parent) {
+		if key.field.PrimaryKey {
+			return key.field
+		}
+	}
+	return nil
+}
+
 // saveRelated saves an entity that a relation holds and reports whether its row is there, which it
 // is not while the entity is being saved further up.
 //
 // With reuse, an entity that has a key and was not loaded is looked up first. A row that is there is
-// linked and left as it is, so &Role{ID: 10} refers to role 10.
+// linked and left as it is, so &Role{ID: 10} refers to role 10. An entity whose row may not be here
+// is looked up in any case.
 func (o *ORM[T]) saveRelated(related EntityWithMeta, reuse bool) (exists bool, err error) {
 	s, err := o.saving.schemaOf(related)
 	if err != nil {
@@ -229,14 +252,13 @@ func (o *ORM[T]) saveRelated(related EntityWithMeta, reuse bool) (exists bool, e
 	}
 
 	known := standingOf(o.db, related, s)
-	if known == ofARow {
-		if needsWrite(o.db, related, s) {
-			return true, r.updateEntity(related, false)
+	if known != ofNoRow {
+		if err := readWithKey(o.context(), related, s); err != nil {
+			return false, err
 		}
-		return true, r.saveRelationsOf(related, s)
 	}
-	stored := false
-	if reuse || known == ofAnotherSource {
+	stored := known == ofARow
+	if known == ofAnUncertainRow || known == ofNoRow && reuse {
 		if stored, err = r.isStored(related, s); err != nil {
 			return false, err
 		}
@@ -244,15 +266,27 @@ func (o *ORM[T]) saveRelated(related EntityWithMeta, reuse bool) (exists bool, e
 	switch {
 	case !stored:
 		return true, r.createEntity(related)
-	case known == ofAnotherSource:
+	case known == ofNoRow:
+		r.noteLinked(related, s)
+		seen.begun, seen.exists, seen.written = true, true, true
+		return true, nil
+	case hasNews(o.db, related, s):
+		seen.partial = metaOf(related).linked
 		return true, r.updateEntity(related, false)
+	case metaOf(related).linked:
+		seen.begun, seen.exists, seen.written = true, true, true
+		return true, r.storeLinks(related, s)
 	}
-	if metaOf(related).IsLoaded {
-		ofAnotherRow(related)
+	return true, r.saveRelationsOf(related, s)
+}
+
+// readWithKey refuses to relate to an entity that a query returned without its key: the zero it holds
+// instead would be stored.
+func readWithKey(ctx context.Context, entity EntityWithMeta, s *schema.Schema) error {
+	if _, err := pkPredicate(ctx, s, structOf(entity)); err != nil {
+		return fmt.Errorf("orm: cannot relate to an entity that was read without its key: %w", err)
 	}
-	r.markStored(related, s)
-	seen.begun, seen.exists, seen.written = true, true, true
-	return true, nil
+	return nil
 }
 
 // isStored reports whether the row entity's key names is there. An entity without a key has none.
@@ -314,15 +348,19 @@ func (o *ORM[T]) link(child EntityWithMeta, s *schema.Schema, rel *schema.Relati
 			return fmt.Errorf("orm: cannot link relation %q: the %s was passed by value", rel.Name, s.Name)
 		}
 		if key.field.PrimaryKey && (seen.exists || standingOf(o.db, child, s) != ofNoRow) {
-			return fmt.Errorf("orm: cannot link relation %q: it would change primary key column %q of a row of %s; "+
-				"delete the row and create it again", rel.Name, key.field.DBName, s.Table)
+			return keyMoveError(rel, key.field)
 		}
-		if err := key.field.Set(o.context(), v, key.value); err != nil {
+		if err := o.setField(key.field, v, key.value); err != nil {
 			return fmt.Errorf("orm: cannot link relation %q: cannot set %s.%s: %w", rel.Name, s.Table, key.field.DBName, err)
 		}
 		seen.linked = append(seen.linked, key.field.DBName)
 	}
 	return nil
+}
+
+func keyMoveError(rel *schema.Relationship, field *schema.Field) error {
+	return fmt.Errorf("orm: cannot link relation %q: it would change primary key column %q of a row of %s; "+
+		"delete the row and create it again", rel.Name, field.DBName, field.Schema.Table)
 }
 
 // storeLinks writes the foreign keys a link set on an entity whose own statement does not carry
@@ -341,14 +379,14 @@ func (o *ORM[T]) storeLinks(entity EntityWithMeta, s *schema.Schema) error {
 	for _, column := range seen.linked {
 		columns[column], _ = s.FieldsByDBName[column].ValueOf(o.context(), v)
 	}
-	if err := stampUpdateTimes(o.context(), s, v, columns); err != nil {
+	if err := o.stampUpdateTimes(s, v, columns); err != nil {
 		return err
 	}
 	update := o.updateOf(entity, s, key, nil)
 	if err := update.send(columns, o.softDeleteOf(s) != nil); err != nil {
 		return fmt.Errorf("failed to store %v of %s: %w", seen.linked, tableNameOf(entity), err)
 	}
-	noteRow(o.db, entity, s, update.columns)
+	o.noteWritten(entity, s, update.columns)
 	seen.linked = nil
 	return nil
 }
@@ -392,7 +430,7 @@ func (o *ORM[T]) saveJoined(entity EntityWithMeta, v reflect.Value, rel *schema.
 		if err != nil {
 			return err
 		}
-		if !exists && !o.saving.finishing {
+		if !exists {
 			// It is being saved further up and waits for this entity.
 			o.saving.later = append(o.saving.later, func() error { return o.saveJoined(entity, v, rel) })
 			return nil
@@ -403,6 +441,7 @@ func (o *ORM[T]) saveJoined(entity EntityWithMeta, v reflect.Value, rel *schema.
 	kept := map[string]any{}
 	var keptKeys []any
 	linked := linkedRows(o.db, entity, rel, owner, o.saving.visit(entity).created)
+	changed := false
 	for _, item := range saved {
 		key, err := o.joinKey(rel, relatedRef.PrimaryKey, item)
 		if err != nil {
@@ -417,8 +456,10 @@ func (o *ORM[T]) saveJoined(entity EntityWithMeta, v reflect.Value, rel *schema.
 		}
 		kept[text] = key
 		keptKeys = append(keptKeys, key)
-		if _, have := linked[text]; have {
-			continue
+		if linked != nil {
+			if _, have := linked.there[text]; have {
+				continue
+			}
 		}
 
 		row := o.newBuilder().
@@ -430,22 +471,24 @@ func (o *ORM[T]) saveJoined(entity EntityWithMeta, v reflect.Value, rel *schema.
 		if res := o.db.Executor().Exec(o.context(), row); res.Error != nil {
 			return fmt.Errorf("failed to upsert join table %s: %w", joinTable, res.Error)
 		}
+		changed = true
 	}
 
 	limit := dbCore.BindParameterLimit(o.dialect())
 	var stale []dbCore.Condition
+	lost := map[string]any{}
 	switch {
 	case linked != nil:
-		var lost []string
-		for text := range linked {
+		var texts []string
+		for text, key := range linked.known {
 			if _, have := kept[text]; !have {
-				lost = append(lost, text)
+				texts, lost[text] = append(texts, text), key
 			}
 		}
-		sort.Strings(lost)
-		keys := make([]any, len(lost))
-		for i, text := range lost {
-			keys[i] = linked[text]
+		sort.Strings(texts)
+		keys := make([]any, len(texts))
+		for i, text := range texts {
+			keys[i] = lost[text]
 		}
 		if len(keys) > 0 {
 			for _, chunk := range chunkValues(keys, limit, 1) {
@@ -470,28 +513,64 @@ func (o *ORM[T]) saveJoined(entity EntityWithMeta, v reflect.Value, rel *schema.
 		if res := o.db.Executor().Exec(o.context(), builder); res.Error != nil {
 			return fmt.Errorf("failed to clean up join table %s: %w", joinTable, res.Error)
 		}
+		changed = true
 	}
-	if text, ok := digest(owner); ok && loaded != nil {
-		loaded.links = joinRows{noted: noteFor(o.db), owner: text, related: kept}
+	if text, ok := digest(owner); ok && loaded != nil && (changed || linked == nil) {
+		o.noteLinks(loaded, text, kept, lost)
 	}
 	return nil
 }
 
+// noteLinks records the join rows that a Save left for a relation, and those it deleted.
+func (o *ORM[T]) noteLinks(relation *RelationMeta, owner string, kept, lost map[string]any) {
+	before := relation.links
+	if tx, ok := o.db.(*transaction); ok {
+		tx.onRollback(func() { relation.links = before })
+	}
+	relation.links = joinRows{noted: noteFor(o.db), owner: owner, related: kept}
+	relation.links.wrote = true
+	if ofUnknownEnd(o.db) {
+		removed := maps.Clone(lost)
+		if before.owner == owner {
+			for text, key := range before.removed {
+				if _, have := kept[text]; !have {
+					removed[text] = key
+				}
+			}
+		}
+		relation.links.removed = removed
+	}
+}
+
+// linkState is what is known of the join rows of a relation: there are the related keys it has for
+// certain, and known all that a Save is to delete where the relation does not hold them any more.
+type linkState struct{ there, known map[string]any }
+
 // linkedRows returns the join rows that entity, whose key in them is owner, is known to have for rel,
-// or nil when that is not known: the relation was not loaded, or loaded for another key, from another
-// datasource, or in a transaction that was rolled back. A row that is new has none.
-func linkedRows(db dbCore.ISession, entity EntityWithMeta, rel *schema.Relationship, owner any, isNew bool) map[string]any {
+// or nil when that is not known: the relation was not loaded, or loaded for another key. The slice is
+// the whole relation then. A row that is new has none.
+//
+// What was read in another datasource, or written in a transaction that may not have lasted, is
+// stored again. Rows that were not in the relation, since another session added them or a preload
+// condition left them out, are not touched for that.
+func linkedRows(db dbCore.ISession, entity EntityWithMeta, rel *schema.Relationship, owner any, isNew bool) *linkState {
 	loaded := metaOf(entity).GetRelationMeta(rel.Name)
 	if loaded == nil {
 		return nil
 	}
 	if isNew {
-		return map[string]any{}
+		return &linkState{}
 	}
-	if text, ok := digest(owner); !ok || text != loaded.links.owner || !loaded.links.holdsFor(db) {
+	links := loaded.links
+	if text, ok := digest(owner); !ok || text != links.owner || links.related == nil {
 		return nil
 	}
-	return loaded.links.related
+	if links.holdsFor(db) {
+		return &linkState{there: links.related, known: links.related}
+	}
+	known := maps.Clone(links.related)
+	maps.Copy(known, links.removed)
+	return &linkState{known: known}
 }
 
 // joinKey returns the value of field in v that a join row of rel stores.
@@ -531,6 +610,8 @@ func joinedKeys(ctx context.Context, rel *schema.Relationship, rows []reflect.Va
 // into every related entity and asks each one:
 //   - on an external_schema datasource, whether it opts in with CascadingSaves, if any of its
 //     relations would be written (see CascadingSaves);
+//   - on any datasource, whether a link would change the key of a row that is there (see link), or
+//     take the key of an entity that was read without it;
 //   - on any datasource, whether a many-to-many relation that would be written is linked by a
 //     composite key (see joinReferences), and whether it keeps more related rows than the one DELETE
 //     of the others can bind under the dialect's limit.
@@ -591,6 +672,9 @@ func (c cascadeCheck) walk(entity EntityWithMeta, s *schema.Schema, v reflect.Va
 			related, schemas = append(related, item), append(schemas, itemSchema)
 		}
 		relationPath := path + rel.Name
+		if err := c.checkKeys(entity, s, rel, v, related, schemas); err != nil {
+			return err
+		}
 		if c.writes(entity, rel, v, related, schemas) {
 			if c.external && !optedIn {
 				return &cascadeRefusedError{relation: relationPath}
@@ -600,9 +684,40 @@ func (c cascadeCheck) walk(entity EntityWithMeta, s *schema.Schema, v reflect.Va
 			}
 		}
 		for i, item := range related {
+			if metaOf(item).linked && standingOf(c.db, item, schemas[i]) != ofNoRow {
+				continue // its relations are not saved
+			}
 			if err := c.walk(item, schemas[i], structOf(item), relationPath+"."); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+// checkKeys refuses a link between entity and what it holds in rel that saveRelated or link would.
+func (c cascadeCheck) checkKeys(entity EntityWithMeta, s *schema.Schema, rel *schema.Relationship, v reflect.Value,
+	related []EntityWithMeta, schemas []*schema.Schema) error {
+	stored := standingOf(c.db, entity, s) != ofNoRow
+	for i, item := range related {
+		known := standingOf(c.db, item, schemas[i]) != ofNoRow
+		if known {
+			if err := readWithKey(c.ctx, item, schemas[i]); err != nil {
+				return err
+			}
+		}
+		if !stored {
+			continue // it takes any key
+		}
+		child, parent, refused := structOf(item), v, known
+		if rel.Type == schema.BelongsTo {
+			child, parent, refused = v, structOf(item), !repointed(c.ctx, entity, rel)
+		}
+		if rel.Type == schema.Many2Many || !refused {
+			continue
+		}
+		if field := movedKey(c.ctx, rel, child, parent); field != nil {
+			return keyMoveError(rel, field)
 		}
 	}
 	return nil
@@ -640,11 +755,11 @@ func (c cascadeCheck) writes(entity EntityWithMeta, rel *schema.Relationship, v 
 		rows[i] = reflect.ValueOf(item)
 	}
 	now := joinedKeys(c.ctx, rel, rows)
-	if len(now) != len(linked) {
+	if len(now) != len(linked.known) {
 		return true
 	}
 	for text := range now {
-		if _, have := linked[text]; !have {
+		if _, have := linked.there[text]; !have {
 			return true
 		}
 	}
@@ -654,6 +769,9 @@ func (c cascadeCheck) writes(entity EntityWithMeta, rel *schema.Relationship, v 
 // takesAnotherParent reports whether a foreign key of entity would change for what it belongs to,
 // which writes its row though nothing in it was changed.
 func (c cascadeCheck) takesAnotherParent(entity EntityWithMeta, s *schema.Schema) bool {
+	if metaOf(entity).linked {
+		return false
+	}
 	v := structOf(entity)
 	for _, rel := range sortedRelations(s) {
 		if rel.Type != schema.BelongsTo || repointed(c.ctx, entity, rel) {
@@ -675,7 +793,7 @@ func (c cascadeCheck) takesAnotherParent(entity EntityWithMeta, s *schema.Schema
 	return false
 }
 
-func (c cascadeCheck) linkedRows(entity EntityWithMeta, rel *schema.Relationship, v reflect.Value) map[string]any {
+func (c cascadeCheck) linkedRows(entity EntityWithMeta, rel *schema.Relationship, v reflect.Value) *linkState {
 	ownerRef, _, err := joinReferences(rel.Name, rel)
 	if err != nil || ownerRef == nil {
 		return nil
@@ -740,10 +858,7 @@ func rememberParent(ctx context.Context, owner EntityWithMeta, rel *schema.Relat
 		return
 	}
 	meta := metaOf(owner)
-	if meta.parents == nil {
-		meta.parents = map[string]heldParent{}
-	}
-	meta.parents[rel.Name] = parentOf(ctx, owner, rel)
+	meta.parents = rememberParentIn(meta.parents, rel.Name, parentOf(ctx, owner, rel))
 }
 
 // repointed reports whether the caller changed the foreign key of a belongs-to relation and left its

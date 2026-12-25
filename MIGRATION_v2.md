@@ -5001,7 +5001,7 @@ rg -n -A8 '\.(Update|Delete)\("' --glob '*.go' .
 |---|---|---|
 | Belongs-to | The key was set on the struct, not in the row | The parent is saved first, and its key is stored |
 | Read, and not changed | Inserted again, or written back whole | Not written, and its hooks do not run |
-| New, with the key of a row that is there | Inserted | Linked, and left as it is |
+| New, with the key of a row that is there, in a belongs-to or many-to-many relation | Inserted | Linked, and left as it is, with its own relations. Only what you change on it later is written |
 | Read, and given another key since | Updated under the new key | A new one: inserted, or linked as above |
 | Many-to-many, loaded | All links written again, others deleted | Only what you added or removed |
 | Many-to-many, not loaded | The slice became the whole relation | The same; a `nil` slice changes nothing |
@@ -5033,9 +5033,13 @@ err := orm.Transaction(ctx, session, func(session dbCore.ISession) error { // db
 })
 ```
 
-If it is rolled back you can save the same entities again. With a session of your own around an
-`IDBTransaction`, the first save after the transaction writes related entities whole, as v2.8.2 did,
-since the ORM cannot know how it ended. An entity that was new in it has to be saved with `Create`.
+If it is rolled back you can save the same entities again: what the ORM set on them is taken back, such
+as keys and versions. What you or a hook set stays.
+
+With a session of your own around an `IDBTransaction` the ORM cannot know how the transaction ended.
+The next save writes related entities that were saved in it once more, whole. After a rollback, an
+entity that was new in it has to be given its zero key back and saved with `Create`. Use
+`orm.Transaction` instead where you can.
 
 ### Every subscriber of an event runs (behaviour)
 

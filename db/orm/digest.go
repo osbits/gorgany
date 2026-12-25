@@ -222,14 +222,27 @@ func (taken snapshot) sameKey(s *schema.Schema, v reflect.Value) bool {
 	return true
 }
 
-// renew records what columns of v hold now.
-func (taken snapshot) renew(s *schema.Schema, v reflect.Value, columns []string) {
+// renewed returns taken with what columns of v hold now.
+func (taken snapshot) renewed(s *schema.Schema, v reflect.Value, columns []string) snapshot {
 	if len(taken) != len(s.DBNames) {
-		return
+		return taken
 	}
+	taken = slices.Clone(taken)
 	for i, name := range s.DBNames {
 		if slices.Contains(columns, name) {
 			taken[i] = hashColumn(s, v, i)
 		}
 	}
+	return taken
+}
+
+// changed returns the columns of v that hold something else than when the snapshot was taken.
+func (taken snapshot) changed(s *schema.Schema, v reflect.Value) []string {
+	var columns []string
+	for i, name := range s.DBNames {
+		if len(taken) != len(s.DBNames) || taken[i] != hashColumn(s, v, i) {
+			columns = append(columns, name)
+		}
+	}
+	return columns
 }

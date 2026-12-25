@@ -37,7 +37,7 @@ sql:  "DELETE FROM sessions WHERE expires_at < ? ORDER BY `expires_at` ASC LIMIT
 args: [string("2024-01-01")]
 
 === delete/limit-and-order [postgres]
-sql:  "DELETE FROM sessions WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM sessions WHERE expires_at < ? ORDER BY \"expires_at\" ASC LIMIT 100 FOR UPDATE)"
+sql:  "WITH gorgany_picked_rows AS (SELECT tableoid, ctid FROM sessions WHERE expires_at < ? ORDER BY \"expires_at\" ASC LIMIT 100 FOR UPDATE) DELETE FROM sessions WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM gorgany_picked_rows)"
 args: [string("2024-01-01")]
 
 === delete/returning [mysql]
@@ -866,8 +866,8 @@ sql:  "UPDATE users SET active = ? WHERE region = ? ORDER BY `id` ASC LIMIT 10"
 args: [bool(false), string("eu")]
 
 === update/limit-and-order [postgres]
-sql:  "UPDATE users SET active = ? WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM users WHERE region = ? ORDER BY \"id\" ASC LIMIT 10 FOR UPDATE)"
-args: [bool(false), string("eu")]
+sql:  "WITH gorgany_picked_rows AS (SELECT tableoid, ctid FROM users WHERE region = ? ORDER BY \"id\" ASC LIMIT 10 FOR UPDATE) UPDATE users SET active = ? WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM gorgany_picked_rows)"
+args: [string("eu"), bool(false)]
 
 === update/returning [mysql]
 err:  unsupported "mysql does not support RETURNING; read the generated key with LAST_INSERT_ID(), or SELECT the rows inside the same transaction"

@@ -1,7 +1,6 @@
 package orm
 
 import (
-	"context"
 	"fmt"
 	"reflect"
 	"time"
@@ -30,7 +29,7 @@ var clock = time.Now
 // v is the entity's struct value. The fields are set on the entity itself, so it holds what
 // the row holds; an entity that cannot be written to, because it was passed by value, is left
 // as it is.
-func stampCreateTimes(ctx context.Context, s *schema.Schema, v reflect.Value) error {
+func (o *ORM[T]) stampCreateTimes(s *schema.Schema, v reflect.Value) error {
 	if s == nil || !v.CanAddr() {
 		return nil
 	}
@@ -43,13 +42,13 @@ func stampCreateTimes(ctx context.Context, s *schema.Schema, v reflect.Value) er
 		if !field.Creatable || !isMappedField(s, field) {
 			continue
 		}
-		if _, zero := field.ValueOf(ctx, v); !zero {
+		if _, zero := field.ValueOf(o.context(), v); !zero {
 			continue
 		}
 		if now.IsZero() {
 			now = clock()
 		}
-		if err := field.Set(ctx, v, now); err != nil {
+		if err := o.setField(field, v, now); err != nil {
 			return fmt.Errorf("orm: cannot set the create time of %s.%s: %w", s.Table, field.DBName, err)
 		}
 	}
@@ -67,7 +66,7 @@ func stampCreateTimes(ctx context.Context, s *schema.Schema, v reflect.Value) er
 //
 // The caller runs it only when the statement has something else to write. An update that
 // writes nothing is not sent, and it does not move the time either.
-func stampUpdateTimes(ctx context.Context, s *schema.Schema, v reflect.Value, updateFields map[string]interface{}) error {
+func (o *ORM[T]) stampUpdateTimes(s *schema.Schema, v reflect.Value, updateFields map[string]interface{}) error {
 	if s == nil || !v.CanAddr() {
 		return nil
 	}
@@ -83,10 +82,10 @@ func stampUpdateTimes(ctx context.Context, s *schema.Schema, v reflect.Value, up
 		if now.IsZero() {
 			now = clock()
 		}
-		if err := field.Set(ctx, v, now); err != nil {
+		if err := o.setField(field, v, now); err != nil {
 			return fmt.Errorf("orm: cannot set the update time of %s.%s: %w", s.Table, field.DBName, err)
 		}
-		value, _ := field.ValueOf(ctx, v)
+		value, _ := field.ValueOf(o.context(), v)
 		updateFields[field.DBName] = value
 	}
 	return nil

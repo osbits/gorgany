@@ -19,7 +19,7 @@ import (
 func read[T EntityWithMeta](t *testing.T, db dbCore.ISession, entity T) T {
 	t.Helper()
 	metaOf(entity).IsLoaded = true
-	noteRow(db, entity, mustSchema(t, entity), nil)
+	noteRead(db, entity, mustSchema(t, entity))
 	return entity
 }
 
@@ -88,14 +88,19 @@ func TestAnEntityOfAnotherDatabase(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			to, sent := answering(t, dbCore.DataSourcePolicy{}, nil)
 			to.session.executor.countRawFunc = func(context.Context, string, ...any) (int64, error) { return there, nil }
-			author := read(t, from.session, &savedAuthor{ID: 7, Books: []*savedBook{
-				read(t, from.session, &savedBook{ID: 1, AuthorID: 7, Title: "one"})}})
-			want := "INSERT INTO saved_books (id, author_id, title) VALUES (?, ?, ?) RETURNING id"
+			book := read(t, from.session, &savedBook{ID: 1, AuthorID: 7, Title: "one"})
+			author := read(t, from.session, &savedAuthor{ID: 7, Books: []*savedBook{book}})
+			want := []string{"INSERT INTO saved_books (id, author_id, title) VALUES (?, ?, ?) RETURNING id"}
 			if there > 0 {
-				want = "UPDATE saved_books SET author_id = ?, title = ? WHERE id = ?"
+				want = []string{} // a replica may be behind
 			}
 			require.NoError(t, New[*savedAuthor](to.session).SaveRelations(author))
-			assert.Equal(t, []string{want}, *sent)
+			assert.Equal(t, want, *sent)
+
+			*sent = nil
+			book.Title = "two"
+			require.NoError(t, New[*savedAuthor](to.session).SaveRelations(author))
+			assert.Equal(t, []string{"UPDATE saved_books SET author_id = ?, title = ? WHERE id = ?"}, *sent)
 		})
 	}
 }
@@ -127,6 +132,7 @@ func TestWhatATransactionWroteIsForgottenWithIt(t *testing.T) {
 	begin := func() ownSession {
 		return ownSession{mockDS.session, &mockTransaction{MockExecutor: mockDS.session.executor, session: mockDS.session}}
 	}
+	mockDS.session.executor.countRawFunc = func(context.Context, string, ...any) (int64, error) { return 1, nil }
 	book := read(t, mockDS.session, &savedBook{ID: 1, AuthorID: 7, Title: "one"})
 	author := read(t, mockDS.session, &savedAuthor{ID: 7, Books: []*savedBook{book}})
 	book.Title = "changed"
@@ -329,4 +335,113 @@ func TestAGuardIsAskedBeforeParentsAreWritten(t *testing.T) {
 	book := read(t, mockDS.session, &savedBook{ID: 1, Author: &savedAuthor{Name: "new"}})
 	assert.ErrorIs(t, New[*savedBook](mockDS.session).UpdateExisting(book), ErrRowGone)
 	assert.Equal(t, []string{"SELECT id FROM saved_books WHERE id = ? LIMIT 1"}, *sent)
+}
+
+// inline has its meta by value, as a model that declares the field itself may.
+type inline struct {
+	Meta  EntityMeta `gorm:"-"`
+	ID    int64
+	Title string
+}
+
+func (e *inline) GetMeta() *EntityMeta     { return &e.Meta }
+func (e *inline) SetMeta(meta *EntityMeta) { e.Meta = *meta }
+
+// TestACopyThatHoldsItsMetaByValueIsLoaded: what was noted went to a meta that the entity had no part
+// in, so it was inserted a second time.
+func TestACopyThatHoldsItsMetaByValueIsLoaded(t *testing.T) {
+	mockDS, sent := answering(t, dbCore.DataSourcePolicy{}, nil)
+	entities := New[*inline](mockDS.session)
+	entity := &inline{Title: "a"}
+	require.NoError(t, entities.Create(entity))
+	entity.ID = 0
+	require.NoError(t, entities.Create(entity))
+	entity.Title = "b"
+	require.NoError(t, entities.Save(entity))
+	assert.Equal(t, []string{"INSERT INTO inlines (title) VALUES (?) RETURNING id",
+		"INSERT INTO inlines (title) VALUES (?) RETURNING id", "UPDATE inlines SET title = ? WHERE id = ?"}, *sent)
+}
+
+// inTransactionOf runs fn as Transaction does, and rolls back.
+func inTransactionOf(session *MockSession, fn func(tx *transaction)) {
+	tx := &transaction{ISession: session, tx: &mockTransaction{MockExecutor: session.executor, session: session}}
+	fn(tx)
+	tx.forget()
+}
+
+// TestARetryOnAnExternalSchema: the first save wrote nothing but the order, so it was let through,
+// and the retry was refused.
+func TestARetryOnAnExternalSchema(t *testing.T) {
+	mockDS, sent := answering(t, externalSchema, func(dest any) {
+		*dest.(*[]*savedGenre) = []*savedGenre{{ID: 1, Name: "one"}}
+	})
+	books := New[*savedBook](mockDS.session)
+	book := read(t, mockDS.session, &savedBook{ID: 5, AuthorID: 7, Title: "t"})
+	require.NoError(t, books.LoadRelation(book, "Genres"))
+	inTransactionOf(mockDS.session, func(tx *transaction) { require.NoError(t, New[*savedBook](tx).Save(book)) })
+	require.NoError(t, books.Save(book))
+	require.NoError(t, New[*savedBook](ownSession{mockDS.session,
+		&mockTransaction{MockExecutor: mockDS.session.executor, session: mockDS.session}}).Save(book))
+	*sent = nil
+	require.NoError(t, books.Save(book))
+	assert.Equal(t, []string{"UPDATE saved_books SET author_id = ?, title = ? WHERE id = ?"}, *sent)
+}
+
+// TestARollbackLeavesWhatTheCallerSet: only what the ORM set, and nobody changed since, is taken back.
+func TestARollbackLeavesWhatTheCallerSet(t *testing.T) {
+	type copyOfBook struct {
+		BaseEntity
+		ID     int64
+		BookID *int64
+		Book   *savedBook
+		Shelf  string
+	}
+	mockDS, _ := answering(t, dbCore.DataSourcePolicy{}, nil)
+	first := &savedBook{ID: 1}
+	held := read(t, mockDS.session, &copyOfBook{ID: 9, BookID: &first.ID})
+	fresh := &copyOfBook{Shelf: "a"}
+	inTransactionOf(mockDS.session, func(tx *transaction) {
+		held.Book = &savedBook{Title: "new"}
+		require.NoError(t, New[*copyOfBook](tx).Save(held))
+		assert.Equal(t, held.Book.ID, *held.BookID)
+		require.NoError(t, New[*copyOfBook](tx).Save(fresh))
+		fresh.ID, fresh.Shelf = 77, "b"
+	})
+	assert.EqualValues(t, 1, first.ID, "the key that the foreign key pointed at is not written")
+	assert.Same(t, &first.ID, held.BookID)
+	assert.Zero(t, held.Book.ID)
+	assert.False(t, held.Book.GetMeta().IsLoaded)
+	assert.True(t, held.GetMeta().IsLoaded)
+	assert.EqualValues(t, 77, fresh.ID)
+	assert.Equal(t, "b", fresh.Shelf)
+	assert.False(t, fresh.GetMeta().IsLoaded)
+}
+
+// TestWhatIsLinkedIsLeftAsItIs: the second save of the same thing replaced the relations of a row
+// that the first had only linked.
+func TestWhatIsLinkedIsLeftAsItIs(t *testing.T) {
+	mockDS, sent := answering(t, dbCore.DataSourcePolicy{}, nil)
+	db := mockDS.session
+	db.executor.countRawFunc = func(context.Context, string, ...any) (int64, error) { return 1, nil }
+	type loan struct {
+		BaseEntity
+		ID     int64
+		BookID int64
+		Book   *savedBook
+	}
+	held := read(t, db, &loan{ID: 1, Book: &savedBook{ID: 2, Genres: []savedGenre{{ID: 3}}}})
+	for range 2 {
+		require.NoError(t, New[*loan](db).SaveRelations(held))
+	}
+	assert.Equal(t, []string{"UPDATE loans SET book_id = ? WHERE id = ?"}, *sent)
+
+	*sent = nil
+	held.Book.Title = "two"
+	require.NoError(t, New[*loan](db).SaveRelations(held))
+	assert.Equal(t, []string{"UPDATE saved_books SET title = ? WHERE id = ?"}, *sent, "the author is not known")
+	*sent = nil
+	require.NoError(t, New[*loan](db).SaveRelations(held))
+	assert.Empty(t, *sent)
+	require.NoError(t, New[*savedBook](db).Save(held.Book))
+	assert.Contains(t, *sent, "UPDATE saved_books SET author_id = ?, title = ? WHERE id = ?", "saved itself, it is written whole")
 }

@@ -3,6 +3,7 @@ package orm
 import (
 	"context"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -16,8 +17,8 @@ import (
 //		return orm.New[*Order](session).WithContext(ctx).Save(order)
 //	})
 //
-// After a rollback the same entities can be saved again: the ORM forgets what it noted about them,
-// and one that was new is new again, without the key the server gave it.
+// After a rollback the same entities can be saved again. What the ORM set on them is taken back: keys
+// and versions the server gave, foreign keys, times. What the caller or a hook set stays.
 //
 // A transaction of the session fn gets is part of this one. There are no savepoints.
 func Transaction(ctx context.Context, session dbCore.ISession, fn func(session dbCore.ISession) error) error {
@@ -35,7 +36,9 @@ func Transaction(ctx context.Context, session dbCore.ISession, fn func(session d
 		open = &transaction{ISession: session, tx: tx}
 		return fn(open)
 	})
-	committed = err == nil
+	if committed = err == nil; committed && open != nil {
+		open.keep()
+	}
 	return err
 }
 
@@ -60,7 +63,7 @@ func (t *transaction) Transaction(_ context.Context, fn func(dbCore.IDBTransacti
 // Close does nothing: the transaction ends with the function it was opened for.
 func (t *transaction) Close() error { return nil }
 
-// onRollback has undo run when the transaction is rolled back.
+// onRollback has undo run when the transaction is rolled back, the last one first.
 func (t *transaction) onRollback(undo func()) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -71,9 +74,16 @@ func (t *transaction) forget() {
 	t.rolledBack.Store(true)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for _, undo := range t.undo {
+	for _, undo := range slices.Backward(t.undo) {
 		undo()
 	}
+	t.undo = nil
+}
+
+// keep lets go of what a rollback would have needed. The entities refer to t from then on.
+func (t *transaction) keep() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.undo = nil
 }
 
@@ -96,6 +106,7 @@ func transactionOf(db dbCore.ISession) any {
 type noted struct {
 	source      dbCore.IDataSource
 	transaction any
+	wrote       bool // it was written then, and not only read
 }
 
 func noteFor(db dbCore.ISession) noted {
@@ -106,7 +117,8 @@ func noteFor(db dbCore.ISession) noted {
 }
 
 // holdsFor reports whether it is still so for db. It is not in another database, and not after a
-// transaction that was rolled back. How a transaction the application runs itself ended is not known.
+// transaction that was rolled back. How a transaction the application runs itself ended is not known,
+// so what was written in it may not be there.
 func (n noted) holdsFor(db dbCore.ISession) bool {
 	if !n.sameSource(db) {
 		return false
@@ -114,7 +126,14 @@ func (n noted) holdsFor(db dbCore.ISession) bool {
 	if own, ok := n.transaction.(*transaction); ok {
 		return !own.rolledBack.Load()
 	}
-	return n.transaction == nil || identical(n.transaction, transactionOf(db))
+	return n.transaction == nil || !n.wrote || identical(n.transaction, transactionOf(db))
+}
+
+// ofUnknownEnd reports whether the statements of db run in a transaction the application ends itself.
+func ofUnknownEnd(db dbCore.ISession) bool {
+	tx := transactionOf(db)
+	_, own := tx.(*transaction)
+	return tx != nil && !own
 }
 
 func (n noted) sameSource(db dbCore.ISession) bool {

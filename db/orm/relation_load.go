@@ -281,7 +281,8 @@ func (o *ORM[T]) readJoined(owners []EntityWithMeta, rel *schema.Relationship, e
 	return rows, nil
 }
 
-// readRelated runs builder and returns the rows as pointers to rel's model, marked as loaded.
+// readRelated runs builder and returns the rows as pointers to rel's model, marked as loaded. Without
+// that, a Save of the entity they are loaded for inserted them a second time.
 func (o *ORM[T]) readRelated(builder dbCore.IQueryBuilder, rel *schema.Relationship) ([]reflect.Value, error) {
 	dest := reflect.New(reflect.SliceOf(reflect.PointerTo(rel.FieldSchema.ModelType)))
 	if res := o.db.Executor().Find(o.context(), builder, dest.Interface()); res.Error != nil {
@@ -294,25 +295,12 @@ func (o *ORM[T]) readRelated(builder dbCore.IQueryBuilder, rel *schema.Relations
 			continue
 		}
 		if entity, ok := row.Interface().(EntityWithMeta); ok {
-			o.markStored(entity, rel.FieldSchema)
+			o.markLoaded(entity, rel.FieldSchema)
+			noteRead(o.db, entity, rel.FieldSchema)
 		}
 		rows = append(rows, row)
 	}
 	return rows, nil
-}
-
-// markStored records on entity that it holds what its row does. Without it, a Save of the entity
-// that was loaded with a relation inserted its related rows a second time.
-func (o *ORM[T]) markStored(entity EntityWithMeta, s *schema.Schema) {
-	meta := metaOf(entity)
-	meta.TableName = s.Table
-	if len(s.PrimaryFieldDBNames) > 0 {
-		meta.PrimaryKey = s.PrimaryFieldDBNames[0]
-	}
-	meta.IsLoaded = true
-	meta.IsDirty = false
-	meta.DataSource = o.db.DataSource()
-	noteRow(o.db, entity, s, nil)
 }
 
 // assignRelation sets rel on owner to rows, or to nothing when there are none, and records it as

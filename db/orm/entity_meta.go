@@ -3,7 +3,6 @@ package orm
 import (
 	"maps"
 	"reflect"
-	"slices"
 	"time"
 
 	dbCore "github.com/osbits/gorgany/v2/db/sql/core"
@@ -28,6 +27,7 @@ type joinRows struct {
 	noted
 	owner   string         // digest of the key in them
 	related map[string]any // the other key of each, by its digest; nil when they are not known
+	removed map[string]any // those deleted in a transaction of which the end is not known
 }
 
 // EntityMeta stores metadata about an domain
@@ -75,7 +75,11 @@ type EntityMeta struct {
 	// snapshot is what the row held when the entity was read or saved, seen is where and when that
 	// was, and parents is what its belongs-to relations held. They are the ORM's own notes, and a
 	// cascading Save goes by them.
+	//
+	// linked says that the row was not read: it was found by the key of the entity, and snapshot is
+	// what the entity held then.
 	snapshot snapshot
+	linked   bool
 	seen     noted
 	parents  map[string]heldParent
 }
@@ -93,19 +97,7 @@ func (e *EntityMeta) clone() *EntityMeta {
 		copied.RelationMeta[name] = relation
 	}
 	copied.DirtyColumns = maps.Clone(e.DirtyColumns)
-	copied.snapshot = slices.Clone(e.snapshot)
-	copied.parents = maps.Clone(e.parents)
-	return &copied
-}
-
-// ofAnotherRow gives entity, which was copied from one that was loaded, a meta of its own for the row
-// it is to be. A copy of a struct shares the meta of the original, which goes on describing that.
-func ofAnotherRow(entity EntityWithMeta) *EntityMeta {
-	meta := metaOf(entity).clone()
-	meta.IsLoaded = false
-	meta.snapshot, meta.seen = nil, noted{}
-	entity.SetMeta(meta)
-	return meta
+	return &copied // snapshot and parents are not changed in place
 }
 
 // metaOf returns entity's meta, and gives it one when it has none.
