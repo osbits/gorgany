@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	dbCore "github.com/osbits/gorgany/v2/db/sql/core"
+	"github.com/osbits/gorgany/v2/db/sql/internal/dml"
 )
 
 // DialectName is the registry key and error-message name for this dialect.
@@ -34,13 +35,15 @@ func (d *PostgresDialect) Name() string { return DialectName }
 // FormatSelect formats the SELECT clause
 func (d *PostgresDialect) FormatSelect(fields []string, distinct bool, distinctOn []string) (string, []interface{}, error) {
 	var parts []string
-	if distinct {
-		if len(distinctOn) > 0 {
-			parts = append(parts, fmt.Sprintf("SELECT DISTINCT ON (%s)", strings.Join(distinctOn, ", ")))
-		} else {
-			parts = append(parts, "SELECT DISTINCT")
+	switch {
+	case len(distinctOn) > 0:
+		parts = append(parts, fmt.Sprintf("SELECT DISTINCT ON (%s)", strings.Join(distinctOn, ", ")))
+		if len(fields) == 0 { // DistinctOn is all that made the clause
+			fields = []string{"*"}
 		}
-	} else {
+	case distinct:
+		parts = append(parts, "SELECT DISTINCT")
+	default:
 		parts = append(parts, "SELECT")
 	}
 	parts = append(parts, strings.Join(fields, ", "))
@@ -134,6 +137,10 @@ func (d *PostgresDialect) FormatWhere(where *dbCore.WhereClause) (string, []inte
 		if len(args) > 0 {
 			allArgs = append(allArgs, args...)
 		}
+	}
+
+	if len(conditions) == 0 {
+		return "", nil, nil
 	}
 
 	return fmt.Sprintf("WHERE %s", strings.Join(conditions, fmt.Sprintf(" %s ", where.Operator))), allArgs, nil
@@ -354,6 +361,10 @@ func (d *PostgresDialect) refuseWrite(q *dbCore.Query) error {
 
 // formatInsert generates SQL for INSERT queries
 func (d *PostgresDialect) formatInsert(q *dbCore.Query) (string, []interface{}, error) {
+	if err := dml.RefuseInsert(q, DialectName); err != nil {
+		return "", nil, err
+	}
+
 	var sqlBuilder strings.Builder
 	var args []interface{}
 
@@ -370,7 +381,7 @@ func (d *PostgresDialect) formatInsert(q *dbCore.Query) (string, []interface{}, 
 	// Add values or select
 	if q.Insert.FromQuery != nil {
 		// INSERT ... SELECT ...
-		selectSQL, selectArgs, err := d.formatSelect(q.Insert.FromQuery)
+		selectSQL, selectArgs, err := d.formatSelect(dml.Source(q))
 		if err != nil {
 			return "", nil, err
 		}
@@ -433,78 +444,116 @@ func (d *PostgresDialect) formatInsert(q *dbCore.Query) (string, []interface{}, 
 	return sqlBuilder.String(), args, nil
 }
 
-// formatUpdate generates SQL for UPDATE queries
+// formatUpdate renders an UPDATE:
+//
+//	[WITH …] UPDATE <t> SET <col> = ?, … [WHERE …] [RETURNING …]
 func (d *PostgresDialect) formatUpdate(q *dbCore.Query) (string, []interface{}, error) {
-	var sqlBuilder strings.Builder
-	var args []interface{}
-
-	sqlBuilder.WriteString("UPDATE ")
-	sqlBuilder.WriteString(q.Update.Table)
-	sqlBuilder.WriteString(" SET ")
-
-	// Add SET values
 	updates := make([]string, 0, len(q.Update.Values))
+	args := make([]interface{}, 0, len(q.Update.Values))
 	for _, field := range dbCore.SortedKeys(q.Update.Values) {
 		updates = append(updates, field+" = "+"?")
 		args = append(args, q.Update.Values[field])
 	}
-
-	sqlBuilder.WriteString(strings.Join(updates, ", "))
-
-	// Add WHERE clause if specified
-	if q.Where != nil {
-		whereSQL, whereArgs := q.Where.ToSQL()
-		if whereSQL != "" {
-			sqlBuilder.WriteString(" WHERE ")
-			sqlBuilder.WriteString(whereSQL)
-			args = append(args, whereArgs...)
-		}
-	}
-
-	// Add RETURNING clause if specified
-	if len(q.Returning) > 0 {
-		returningSQL, returningArgs, err := d.FormatReturning(q.Returning)
-		if err != nil {
-			return "", nil, err
-		}
-		sqlBuilder.WriteString(" ")
-		sqlBuilder.WriteString(returningSQL)
-		args = append(args, returningArgs...)
-	}
-
-	return sqlBuilder.String(), args, nil
+	return d.formatWrite(q, "UPDATE", q.Update.Table,
+		"UPDATE "+q.Update.Table+" SET "+strings.Join(updates, ", "), args)
 }
 
-// formatDelete generates SQL for DELETE queries
+// formatDelete renders a DELETE:
+//
+//	[WITH …] DELETE FROM <t> [WHERE …] [RETURNING …]
 func (d *PostgresDialect) formatDelete(q *dbCore.Query) (string, []interface{}, error) {
-	var sqlBuilder strings.Builder
-	var args []interface{}
+	return d.formatWrite(q, "DELETE", q.Delete.Table, "DELETE FROM "+q.Delete.Table, nil)
+}
 
-	sqlBuilder.WriteString("DELETE FROM ")
-	sqlBuilder.WriteString(q.Delete.Table)
+// formatWrite puts the clauses of q around head, an UPDATE or a DELETE of table. One it cannot
+// render is refused: see package dml.
+//
+// An order without a limit is left out. It has no say in which rows are written, and Postgres
+// has no place for it.
+func (d *PostgresDialect) formatWrite(
+	q *dbCore.Query, statement, table, head string, headArgs []interface{}) (string, []interface{}, error) {
 
-	// Add WHERE clause if specified
-	if q.Where != nil {
-		whereSQL, whereArgs := q.Where.ToSQL()
-		if whereSQL != "" {
-			sqlBuilder.WriteString(" WHERE ")
-			sqlBuilder.WriteString(whereSQL)
-			args = append(args, whereArgs...)
-		}
+	if err := dml.Refuse(q, DialectName, statement, table); err != nil {
+		return "", nil, err
+	}
+	with, args, err := d.formatWith(q.CTEs)
+	if err != nil {
+		return "", nil, err
+	}
+	where, whereArgs, err := d.writeFilter(q, statement, table)
+	if err != nil {
+		return "", nil, err
 	}
 
-	// Add RETURNING clause if specified
+	var parts []string
+	if with != "" {
+		parts = append(parts, with)
+	}
+	parts = append(parts, head)
+	args = append(args, headArgs...)
+	if where != "" {
+		parts = append(parts, where)
+		args = append(args, whereArgs...)
+	}
 	if len(q.Returning) > 0 {
-		returningSQL, returningArgs, err := d.FormatReturning(q.Returning)
+		returning, returningArgs, err := d.FormatReturning(q.Returning)
 		if err != nil {
 			return "", nil, err
 		}
-		sqlBuilder.WriteString(" ")
-		sqlBuilder.WriteString(returningSQL)
+		parts = append(parts, returning)
 		args = append(args, returningArgs...)
 	}
+	return strings.Join(parts, " "), args, nil
+}
 
-	return sqlBuilder.String(), args, nil
+// writeFilter renders the WHERE of an UPDATE or a DELETE. With a Limit or an Offset, which
+// Postgres does not take there, it names the rows a SELECT with them finds.
+//
+// ctid is where a row lies in its table, and tableoid is that table: a partitioned one has rows
+// with the same ctid in several partitions. A row that another transaction changes in the
+// meantime has moved, and is left alone rather than written against its new values.
+func (d *PostgresDialect) writeFilter(q *dbCore.Query, statement, table string) (string, []interface{}, error) {
+	where, args, err := d.FormatWhere(q.Where)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := dml.RefuseEmptyFilter(q, where, DialectName, statement); err != nil {
+		return "", nil, err
+	}
+	if q.Limit == nil && q.Offset == nil {
+		return where, args, nil
+	}
+
+	rows, args, err := d.formatSelect(&dbCore.Query{
+		Select:  &dbCore.SelectClause{Fields: []string{"tableoid", "ctid"}},
+		From:    &dbCore.FromClause{Table: table},
+		Where:   q.Where,
+		OrderBy: q.OrderBy,
+		Limit:   q.Limit,
+		Offset:  q.Offset,
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	return "WHERE (tableoid, ctid) IN (" + rows + ")", args, nil
+}
+
+// formatWith renders the WITH clause, or "" when there are no CTEs.
+func (d *PostgresDialect) formatWith(ctes []*dbCore.CTEClause) (string, []interface{}, error) {
+	if len(ctes) == 0 {
+		return "", nil, nil
+	}
+	var args []interface{}
+	parts := make([]string, len(ctes))
+	for i, cte := range ctes {
+		sql, cteArgs, err := d.FormatCTE(cte.Name, cte.Query)
+		if err != nil {
+			return "", nil, err
+		}
+		parts[i] = sql
+		args = append(args, cteArgs...)
+	}
+	return "WITH " + strings.Join(parts, ", "), args, nil
 }
 
 // formatSelect formats a complete SELECT query
@@ -512,18 +561,22 @@ func (d *PostgresDialect) formatSelect(query *dbCore.Query) (string, []interface
 	var parts []string
 	var allArgs []interface{}
 
-	// Add CTEs if any
-	if len(query.CTEs) > 0 {
-		cteParts := make([]string, len(query.CTEs))
-		for i, cte := range query.CTEs {
-			cteSQL, cteArgs, err := d.FormatCTE(cte.Name, cte.Query)
-			if err != nil {
-				return "", nil, err
-			}
-			cteParts[i] = cteSQL
-			allArgs = append(allArgs, cteArgs...)
+	for _, window := range query.Windows {
+		if window == nil {
+			continue
 		}
-		parts = append(parts, "WITH "+strings.Join(cteParts, ", "))
+		if err := window.Definition.Validate(); err != nil {
+			return "", nil, fmt.Errorf("%s: cannot render window %q: %w", DialectName, window.Name, err)
+		}
+	}
+
+	with, withArgs, err := d.formatWith(query.CTEs)
+	if err != nil {
+		return "", nil, err
+	}
+	if with != "" {
+		parts = append(parts, with)
+		allArgs = append(allArgs, withArgs...)
 	}
 
 	// Add SELECT clause

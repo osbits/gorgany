@@ -9,31 +9,31 @@
 # "nil" is a nil slice and "[]" an empty one, which callers can tell apart.
 
 === aggregate/count-star
-text: "COUNT (*)"
+text: "COUNT(*)"
 
 === aggregate/distinct
-text: "COUNT DISTINCT (user_id)"
+text: "COUNT(DISTINCT user_id)"
 
 === aggregate/everything
-text: "ARRAY_AGG DISTINCT (name) FILTER (WHERE name LIKE ?) WITHIN GROUP (ORDER BY name, id DESC)"
+text: "ARRAY_AGG(DISTINCT name) WITHIN GROUP (ORDER BY name, id DESC) FILTER (WHERE name LIKE ?)"
 
 === aggregate/filter-binary-args-discarded
-text: "SUM (amount) FILTER (WHERE status = ?)"
+text: "SUM(amount) FILTER (WHERE status = ?)"
 
 === aggregate/filter-composite
-text: "AVG (amount) FILTER (WHERE (deleted_at IS NULL AND region IN (?, ?)))"
+text: "AVG(amount) FILTER (WHERE (deleted_at IS NULL AND region IN (?, ?)))"
 
 === aggregate/filter-raw
-text: "COUNT (*) FILTER (WHERE (amount > 0))"
+text: "COUNT(*) FILTER (WHERE (amount > 0))"
 
 === aggregate/no-arguments
-text: "NOW ()"
+text: "NOW()"
 
 === aggregate/several-arguments
-text: "STRING_AGG (name, ', ')"
+text: "STRING_AGG(name, ', ')"
 
 === aggregate/within-group
-text: "PERCENTILE_CONT (0.5) WITHIN GROUP (ORDER BY amount DESC)"
+text: "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY amount DESC)"
 
 === between/field-demoted
 sql:  "? BETWEEN ? AND ?"
@@ -295,7 +295,7 @@ args: nil
 text: "GROUPS CURRENT ROW"
 
 === frame/string/frame-start-only
-text: "ROWS BETWEEN UNBOUNDED PRECEDING"
+text: "ROWS UNBOUNDED PRECEDING"
 
 === frame/string/frame-type-only
 text: "ROWS EXCLUDE TIES"
@@ -304,10 +304,10 @@ text: "ROWS EXCLUDE TIES"
 text: "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
 
 === frame/string/frame-with-offsets
-text: "RANGE BETWEEN PRECEDING 3 AND FOLLOWING 1 day EXCLUDE CURRENT ROW"
+text: "RANGE BETWEEN 3 PRECEDING AND 1 day FOLLOWING EXCLUDE CURRENT ROW"
 
 === frame/tosql/frame-end-only
-sql:  "GROUPS AND CURRENT ROW"
+sql:  "GROUPS CURRENT ROW"
 args: nil
 
 === frame/tosql/frame-start-only
@@ -319,40 +319,40 @@ sql:  "ROWS EXCLUDE TIES"
 args: nil
 
 === frame/tosql/frame-unbounded-to-current
-sql:  "ROWS UNBOUNDED PRECEDING AND CURRENT ROW"
+sql:  "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
 args: nil
 
 === frame/tosql/frame-with-offsets
-sql:  "RANGE PRECEDING 3 AND FOLLOWING 1 day EXCLUDE CURRENT ROW"
-args: [int(3), string("1 day")]
+sql:  "RANGE BETWEEN 3 PRECEDING AND 1 day FOLLOWING EXCLUDE CURRENT ROW"
+args: nil
 
 === framebound/string/int-value
-text: "PRECEDING 2"
+text: "2 PRECEDING"
 
 === framebound/string/string-value
-text: "FOLLOWING INTERVAL '1 day'"
+text: "INTERVAL '1 day' FOLLOWING"
 
 === framebound/string/type-only
 text: "CURRENT ROW"
 
 === framebound/string/zero-value
-text: "PRECEDING 0"
+text: "0 PRECEDING"
 
 === framebound/tosql/int-value
-sql:  "PRECEDING 2"
-args: [int(2)]
+sql:  "2 PRECEDING"
+args: nil
 
 === framebound/tosql/string-value
-sql:  "FOLLOWING INTERVAL '1 day'"
-args: [string("INTERVAL '1 day'")]
+sql:  "INTERVAL '1 day' FOLLOWING"
+args: nil
 
 === framebound/tosql/type-only
 sql:  "CURRENT ROW"
 args: nil
 
 === framebound/tosql/zero-value
-sql:  "PRECEDING 0"
-args: [int(0)]
+sql:  "0 PRECEDING"
+args: nil
 
 === having/composite
 sql:  "(SUM(amount) >= ? AND COUNT(*) < ?)"
@@ -554,7 +554,7 @@ args: [string("active")]
 text: ""
 
 === orderby/string/fields
-text: "a DESC, b, lower(c) sideways"
+text: "a DESC, b, lower(c) ASC"
 
 === raw/dot-column
 sql:  "(users.id = ?)"
@@ -648,16 +648,16 @@ args: [int(5)]
 sql:  "EXISTS (WITH c AS (SELECT user_id FROM orders) SELECT a FROM t UNION ALL SELECT user_id FROM orders)"
 args: nil
 
-=== subquery/distinct-on-needs-distinct-flag
-sql:  "EXISTS (SELECT a, b FROM t)"
+=== subquery/distinct-on-alone
+sql:  "EXISTS (SELECT DISTINCT ON (a) a, b FROM t)"
 args: nil
 
 === subquery/every-clause
 sql:  "EXISTS (SELECT DISTINCT ON (o.user_id) o.user_id, COUNT(*) FROM (SELECT id FROM orders WHERE status = ? LIMIT 1) AS o INNER JOIN users ON users.id = o.user_id LEFT JOIN (SELECT id FROM refunds WHERE status = ? LIMIT 1) AS r ON (r.id = o.id AND r.amount > ?) CROSS JOIN regions WHERE users.active = ? AND o.deleted_at IS NULL GROUP BY o.user_id HAVING COUNT(*) > ? ORDER BY o.user_id desc, COUNT(*) LIMIT 10 OFFSET 20)"
 args: [string("paid"), string("open"), int(0), bool(true), int(2)]
 
-=== subquery/from-alias-dropped
-sql:  "EXISTS (SELECT a FROM t)"
+=== subquery/from-alias
+sql:  "EXISTS (SELECT a FROM t AS x)"
 args: nil
 
 === subquery/from-digit-leading-table-verbatim
@@ -672,12 +672,12 @@ args: [string("paid")]
 sql:  "EXISTS (SELECT a, COUNT(*) FROM t GROUP BY a, b)"
 args: nil
 
-=== subquery/group-by-modifiers-dropped
-sql:  "EXISTS (SELECT a FROM t GROUP BY a)"
+=== subquery/group-by-modifiers
+sql:  "EXISTS (SELECT a FROM t GROUP BY a, ROLLUP (b), CUBE (c), GROUPING SETS ((d)))"
 args: nil
 
 === subquery/group-by-only-modifiers
-sql:  "EXISTS (SELECT a FROM t GROUP BY )"
+sql:  "EXISTS (SELECT a FROM t GROUP BY ROLLUP (a))"
 args: nil
 
 === subquery/having
@@ -704,8 +704,8 @@ args: [string("paid")]
 sql:  "EXISTS (SELECT a FROM t INNER JOIN u ON (u.id = t.u_id))"
 args: nil
 
-=== subquery/join-table-alias-dropped
-sql:  "EXISTS (SELECT a FROM t INNER JOIN users ON (u.id = t.u_id))"
+=== subquery/join-table-alias
+sql:  "EXISTS (SELECT a FROM t INNER JOIN users AS u ON (u.id = t.u_id))"
 args: nil
 
 === subquery/join-without-condition
@@ -733,7 +733,7 @@ sql:  "EXISTS (SELECT 1)"
 args: nil
 
 === subquery/no-select-clause
-sql:  "EXISTS ( FROM t)"
+sql:  "EXISTS (SELECT * FROM t)"
 args: nil
 
 === subquery/offset-without-limit
@@ -741,7 +741,7 @@ sql:  "EXISTS (SELECT a FROM t OFFSET 5)"
 args: nil
 
 === subquery/order-by-empty
-sql:  "EXISTS (SELECT a FROM t ORDER BY )"
+sql:  "EXISTS (SELECT a FROM t)"
 args: nil
 
 === subquery/order-by-hardened
@@ -843,7 +843,7 @@ text: ""
 text: "GROUPS CURRENT ROW"
 
 === window/string/frame-start-only
-text: "ROWS BETWEEN UNBOUNDED PRECEDING"
+text: "ROWS UNBOUNDED PRECEDING"
 
 === window/string/frame-type-only
 text: "ROWS EXCLUDE TIES"
@@ -852,16 +852,16 @@ text: "ROWS EXCLUDE TIES"
 text: "PARTITION BY user_id ORDER BY created_at ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
 
 === window/string/frame-with-offsets
-text: "ORDER BY id ASC RANGE BETWEEN PRECEDING 3 AND FOLLOWING 1 day EXCLUDE CURRENT ROW"
+text: "ORDER BY id ASC RANGE BETWEEN 3 PRECEDING AND 1 day FOLLOWING EXCLUDE CURRENT ROW"
 
 === window/string/order
 text: "ORDER BY created_at DESC, id asc"
 
-=== window/string/order-raw-flag-ignored
+=== window/string/order-raw
 text: "ORDER BY a || b DESC"
 
 === window/string/order-without-direction
-text: "ORDER BY id "
+text: "ORDER BY id"
 
 === window/string/partition
 text: "PARTITION BY user_id, region"
@@ -874,7 +874,7 @@ sql:  ""
 args: nil
 
 === window/tosql/frame-end-only
-sql:  "GROUPS AND CURRENT ROW"
+sql:  "GROUPS CURRENT ROW"
 args: nil
 
 === window/tosql/frame-start-only
@@ -886,23 +886,23 @@ sql:  "ROWS EXCLUDE TIES"
 args: nil
 
 === window/tosql/frame-unbounded-to-current
-sql:  "PARTITION BY user_id ORDER BY created_at ASC ROWS UNBOUNDED PRECEDING AND CURRENT ROW"
+sql:  "PARTITION BY user_id ORDER BY created_at ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
 args: nil
 
 === window/tosql/frame-with-offsets
-sql:  "ORDER BY id ASC RANGE PRECEDING 3 AND FOLLOWING 1 day EXCLUDE CURRENT ROW"
-args: [int(3), string("1 day")]
+sql:  "ORDER BY id ASC RANGE BETWEEN 3 PRECEDING AND 1 day FOLLOWING EXCLUDE CURRENT ROW"
+args: nil
 
 === window/tosql/order
 sql:  "ORDER BY created_at DESC, id asc"
 args: nil
 
-=== window/tosql/order-raw-flag-ignored
+=== window/tosql/order-raw
 sql:  "ORDER BY a || b DESC"
 args: nil
 
 === window/tosql/order-without-direction
-sql:  "ORDER BY id "
+sql:  "ORDER BY id"
 args: nil
 
 === window/tosql/partition

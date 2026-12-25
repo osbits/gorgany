@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -116,9 +117,10 @@ type OrderByClause struct {
 // position. Set Raw when the caller is trusted and Field is a deliberate SQL
 // expression (e.g. "first_name || ' ' || last_name") that must be emitted verbatim.
 //
-// That holds for the ORDER BY of a query and of a subquery. The one inside a window or an
-// aggregate (WindowDefinition, AggregateFunction) is written as it stands, so what goes there
-// must never come from a request.
+// Inside a window or an aggregate (WindowDefinition, AggregateFunction) nothing can be bound,
+// since both are text for the select list. A Field there that is neither an identifier nor Raw is
+// refused by the dialect, for a window, and otherwise written as the name of a column that does
+// not exist.
 type OrderByField struct {
 	Field     string
 	Direction string
@@ -173,30 +175,25 @@ type WindowDefinition struct {
 	Frame       *WindowFrame
 }
 
-// ToSQL returns the SQL representation of the window definition
+// ToSQL returns the SQL of the window definition, which is String's. There are never arguments:
+// a window is text for the select list, where nothing can be bound.
 func (w *WindowDefinition) ToSQL() (string, []interface{}) {
-	var parts []string
-	var args []interface{}
+	return w.String(), nil
+}
 
-	if len(w.PartitionBy) > 0 {
-		parts = append(parts, fmt.Sprintf("PARTITION BY %s", strings.Join(w.PartitionBy, ", ")))
+// Validate refuses an ORDER BY field that is neither an identifier nor marked Raw. The dialects
+// ask it of every window a query defines.
+func (w *WindowDefinition) Validate() error {
+	if w == nil {
+		return nil
 	}
-
-	if len(w.OrderBy) > 0 {
-		orderParts := make([]string, len(w.OrderBy))
-		for i, field := range w.OrderBy {
-			orderParts[i] = fmt.Sprintf("%s %s", field.Field, field.Direction)
+	for _, field := range w.OrderBy {
+		if !field.Raw && !IsSimpleIdentifier(field.Field) {
+			return fmt.Errorf("the ORDER BY of a window has %q, which is not a column reference; "+
+				"set Raw on the field if it is an SQL expression of your own", field.Field)
 		}
-		parts = append(parts, fmt.Sprintf("ORDER BY %s", strings.Join(orderParts, ", ")))
 	}
-
-	if w.Frame != nil {
-		frameSQL, frameArgs := w.Frame.ToSQL()
-		parts = append(parts, frameSQL)
-		args = append(args, frameArgs...)
-	}
-
-	return strings.Join(parts, " "), args
+	return nil
 }
 
 // WindowFrame represents a window frame specification
@@ -207,44 +204,22 @@ type WindowFrame struct {
 	Exclusion string // EXCLUDE CURRENT ROW, EXCLUDE GROUP, EXCLUDE TIES, or EXCLUDE NO OTHERS
 }
 
-// ToSQL returns the SQL representation of the window frame
+// ToSQL returns the SQL of the window frame, which is String's, and no arguments.
 func (f *WindowFrame) ToSQL() (string, []interface{}) {
-	var parts []string
-	var args []interface{}
-
-	parts = append(parts, f.Type)
-
-	if f.Start != nil {
-		startSQL, startArgs := f.Start.ToSQL()
-		parts = append(parts, startSQL)
-		args = append(args, startArgs...)
-	}
-
-	if f.End != nil {
-		endSQL, endArgs := f.End.ToSQL()
-		parts = append(parts, "AND", endSQL)
-		args = append(args, endArgs...)
-	}
-
-	if f.Exclusion != "" {
-		parts = append(parts, f.Exclusion)
-	}
-
-	return strings.Join(parts, " "), args
+	return f.String(), nil
 }
 
 // FrameBound represents a window frame boundary
 type FrameBound struct {
-	Type  string // UNBOUNDED PRECEDING, PRECEDING, CURRENT ROW, FOLLOWING, or UNBOUNDED FOLLOWING
+	Type string // UNBOUNDED PRECEDING, PRECEDING, CURRENT ROW, FOLLOWING, or UNBOUNDED FOLLOWING
+	// Value is the offset of PRECEDING and FOLLOWING: a number, or an SQL expression such as
+	// INTERVAL '1 day'. It is written as it stands, so it must never come from a request.
 	Value interface{}
 }
 
-// ToSQL returns the SQL representation of the frame boundary
+// ToSQL returns the SQL of the frame boundary, which is String's, and no arguments.
 func (b *FrameBound) ToSQL() (string, []interface{}) {
-	if b.Value == nil {
-		return b.Type, nil
-	}
-	return fmt.Sprintf("%s %v", b.Type, b.Value), []interface{}{b.Value}
+	return b.String(), nil
 }
 
 // Condition represents a SQL condition
@@ -261,28 +236,24 @@ type AggregateFunction struct {
 	IsDistinct  bool
 }
 
-// String returns the SQL representation of the aggregate function
+// String returns the SQL of the aggregate function, for the select list.
+//
+// The arguments of Filter cannot come along: a query that uses one has to bind them itself, or
+// to write a RawCondition without any.
 func (af *AggregateFunction) String() string {
-	var parts []string
-	parts = append(parts, af.Name)
-
+	arguments := strings.Join(af.Arguments, ", ")
 	if af.IsDistinct {
-		parts = append(parts, "DISTINCT")
+		arguments = strings.TrimSpace("DISTINCT " + arguments)
 	}
+	parts := []string{af.Name + "(" + arguments + ")"}
 
-	if len(af.Arguments) > 0 {
-		parts = append(parts, "("+strings.Join(af.Arguments, ", ")+")")
-	} else {
-		parts = append(parts, "()")
+	if af.WithinGroup != nil && len(af.WithinGroup.Fields) > 0 {
+		parts = append(parts, "WITHIN GROUP (ORDER BY "+af.WithinGroup.String()+")")
 	}
 
 	if af.Filter != nil {
 		sql, _ := af.Filter.ToSQL()
 		parts = append(parts, "FILTER (WHERE "+sql+")")
-	}
-
-	if af.WithinGroup != nil {
-		parts = append(parts, "WITHIN GROUP (ORDER BY "+af.WithinGroup.String()+")")
 	}
 
 	return strings.Join(parts, " ")
@@ -297,11 +268,7 @@ func (wd *WindowDefinition) String() string {
 	}
 
 	if len(wd.OrderBy) > 0 {
-		orderParts := make([]string, len(wd.OrderBy))
-		for i, field := range wd.OrderBy {
-			orderParts[i] = fmt.Sprintf("%s %s", field.Field, field.Direction)
-		}
-		parts = append(parts, fmt.Sprintf("ORDER BY %s", strings.Join(orderParts, ", ")))
+		parts = append(parts, "ORDER BY "+inlineOrder(wd.OrderBy))
 	}
 
 	if wd.Frame != nil {
@@ -316,12 +283,12 @@ func (wf *WindowFrame) String() string {
 	var parts []string
 	parts = append(parts, wf.Type)
 
-	if wf.Start != nil {
-		parts = append(parts, "BETWEEN "+wf.Start.String())
-		if wf.End != nil {
-			parts = append(parts, "AND "+wf.End.String())
-		}
-	} else if wf.End != nil {
+	switch {
+	case wf.Start != nil && wf.End != nil:
+		parts = append(parts, "BETWEEN "+wf.Start.String()+" AND "+wf.End.String())
+	case wf.Start != nil:
+		parts = append(parts, wf.Start.String())
+	case wf.End != nil:
 		parts = append(parts, wf.End.String())
 	}
 
@@ -337,23 +304,31 @@ func (fb *FrameBound) String() string {
 	if fb.Value == nil {
 		return fb.Type
 	}
-	return fmt.Sprintf("%s %v", fb.Type, fb.Value)
+	return fmt.Sprintf("%v %s", fb.Value, fb.Type)
 }
 
-// String returns the SQL representation of the ORDER BY clause
-func (ob *OrderByClause) String() string {
-	if len(ob.Fields) == 0 {
-		return ""
-	}
+// String returns the fields of the ORDER BY for a place where nothing can be bound.
+func (ob *OrderByClause) String() string { return inlineOrder(ob.Fields) }
 
-	parts := make([]string, len(ob.Fields))
-	for i, field := range ob.Fields {
-		if field.Direction != "" {
-			parts[i] = fmt.Sprintf("%s %s", field.Field, field.Direction)
-		} else {
-			parts[i] = field.Field
+// inlineOrder renders ORDER BY fields into text for the select list.
+//
+// A field that is neither an identifier nor Raw cannot be bound there, as it is elsewhere, and
+// cannot be refused either, since String has no error to return. It becomes the name of a column
+// that does not exist, so the statement fails with the field in its message.
+func inlineOrder(fields []OrderByField) string {
+	parts := make([]string, len(fields))
+	for i, field := range fields {
+		parts[i] = field.Field
+		if !field.Raw && !IsSimpleIdentifier(field.Field) {
+			parts[i] = `"not a column: ` + notInlineSafe.ReplaceAllString(field.Field, "_") + `"`
+		}
+		if direction := subqueryOrderDirection(field.Direction); direction != "" {
+			parts[i] += " " + direction
 		}
 	}
-
 	return strings.Join(parts, ", ")
 }
+
+// notInlineSafe matches what could end the quoted name, which MySQL reads as a string, or be
+// taken for a placeholder.
+var notInlineSafe = regexp.MustCompile(`[^A-Za-z0-9_ .,()+*/|<>=-]`)

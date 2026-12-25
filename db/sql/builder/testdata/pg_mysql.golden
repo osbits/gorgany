@@ -32,12 +32,12 @@ args: [string("paid"), int(100)]
 sql:  "WITH paid AS (SELECT user_id FROM orders WHERE status = ?) SELECT user_id FROM paid WHERE user_id > ?"
 args: [string("paid"), int(100)]
 
-=== delete/limit-and-order-ignored [mysql]
-sql:  "DELETE FROM sessions WHERE expires_at < ?"
+=== delete/limit-and-order [mysql]
+sql:  "DELETE FROM sessions WHERE expires_at < ? ORDER BY `expires_at` ASC LIMIT 100"
 args: [string("2024-01-01")]
 
-=== delete/limit-and-order-ignored [postgres]
-sql:  "DELETE FROM sessions WHERE expires_at < ?"
+=== delete/limit-and-order [postgres]
+sql:  "DELETE FROM sessions WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM sessions WHERE expires_at < ? ORDER BY \"expires_at\" ASC LIMIT 100)"
 args: [string("2024-01-01")]
 
 === delete/returning [mysql]
@@ -63,13 +63,11 @@ args: [string("paid"), string("2020-01-01")]
 sql:  "DELETE FROM users WHERE id IN (SELECT user_id FROM orders WHERE status = ?) AND created_at < ?"
 args: [string("paid"), string("2020-01-01")]
 
-=== delete/where-not-validated [mysql]
-sql:  "DELETE FROM users WHERE ? = ?"
-args: [string("a = 1 OR 1=1"), bool(true)]
+=== delete/where-not-a-column [mysql]
+err:  error "cannot render WHERE: the left side of a comparison is \"a = 1 OR 1=1\", which is not a column reference. A column goes in as-is; an expression such as COUNT(*) or lower(email) must be wrapped in core.Raw so it is clear the caller vouches for it as SQL"
 
-=== delete/where-not-validated [postgres]
-sql:  "DELETE FROM users WHERE ? = ?"
-args: [string("a = 1 OR 1=1"), bool(true)]
+=== delete/where-not-a-column [postgres]
+err:  error "cannot render WHERE: the left side of a comparison is \"a = 1 OR 1=1\", which is not a column reference. A column goes in as-is; an expression such as COUNT(*) or lower(email) must be wrapped in core.Raw so it is clear the caller vouches for it as SQL"
 
 === delete/with-where [mysql]
 sql:  "DELETE FROM users WHERE id = ?"
@@ -704,7 +702,7 @@ args: nil
 err:  unsupported "mysql does not support DISTINCT ON; rewrite as a ROW_NUMBER() window function in a subquery filtered to rn = 1"
 
 === select/distinct-on-without-distinct-flag [postgres]
-sql:  "SELECT id, user_id FROM orders"
+sql:  "SELECT DISTINCT ON (user_id) id, user_id FROM orders"
 args: nil
 
 === select/every-clause [mysql]
@@ -857,20 +855,18 @@ args: [string("eu"), string("us"), string("apac")]
 sql:  "SELECT id FROM users WHERE region = ? UNION SELECT id FROM archived_users WHERE region = ? UNION ALL SELECT id FROM pending_users WHERE region = ?"
 args: [string("eu"), string("us"), string("apac")]
 
-=== update/join-ignored [mysql]
-sql:  "UPDATE users SET active = ?"
-args: [bool(false)]
+=== update/join-refused [mysql]
+err:  unsupported "mysql does not support JOIN on an UPDATE; filter the rows with an IN or EXISTS subquery instead"
 
-=== update/join-ignored [postgres]
-sql:  "UPDATE users SET active = ?"
-args: [bool(false)]
+=== update/join-refused [postgres]
+err:  unsupported "postgres does not support JOIN on an UPDATE; filter the rows with an IN or EXISTS subquery instead"
 
-=== update/limit-and-order-ignored [mysql]
-sql:  "UPDATE users SET active = ? WHERE region = ?"
+=== update/limit-and-order [mysql]
+sql:  "UPDATE users SET active = ? WHERE region = ? ORDER BY `id` ASC LIMIT 10"
 args: [bool(false), string("eu")]
 
-=== update/limit-and-order-ignored [postgres]
-sql:  "UPDATE users SET active = ? WHERE region = ?"
+=== update/limit-and-order [postgres]
+sql:  "UPDATE users SET active = ? WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM users WHERE region = ? ORDER BY \"id\" ASC LIMIT 10)"
 args: [bool(false), string("eu")]
 
 === update/returning [mysql]
@@ -921,12 +917,10 @@ sql:  "UPDATE [dbo].[2024Orders] SET [Status] = ? WHERE ([Id] = ?)"
 args: [string("done"), int(1)]
 
 === update/where-composite-empty [mysql]
-sql:  "UPDATE users SET active = ?"
-args: [bool(false)]
+err:  error "mysql: every condition of the UPDATE is empty, which would update every row of the table; add no condition at all if that is what you want"
 
 === update/where-composite-empty [postgres]
-sql:  "UPDATE users SET active = ?"
-args: [bool(false)]
+err:  error "postgres: every condition of the UPDATE is empty, which would update every row of the table; add no condition at all if that is what you want"
 
 === update/where-composite-or [mysql]
 sql:  "UPDATE users SET active = ? WHERE (email IS NULL OR banned = ?)"
@@ -960,13 +954,11 @@ args: [bool(false), string("%@example.com")]
 sql:  "UPDATE users SET active = ? WHERE email ILIKE ?"
 args: [bool(false), string("%@example.com")]
 
-=== update/where-not-validated [mysql]
-sql:  "UPDATE users SET active = ? WHERE ? = ?"
-args: [bool(false), string("a = 1 OR 1=1"), bool(true)]
+=== update/where-not-a-column [mysql]
+err:  error "cannot render WHERE: the left side of a comparison is \"a = 1 OR 1=1\", which is not a column reference. A column goes in as-is; an expression such as COUNT(*) or lower(email) must be wrapped in core.Raw so it is clear the caller vouches for it as SQL"
 
-=== update/where-not-validated [postgres]
-sql:  "UPDATE users SET active = ? WHERE ? = ?"
-args: [bool(false), string("a = 1 OR 1=1"), bool(true)]
+=== update/where-not-a-column [postgres]
+err:  error "cannot render WHERE: the left side of a comparison is \"a = 1 OR 1=1\", which is not a column reference. A column goes in as-is; an expression such as COUNT(*) or lower(email) must be wrapped in core.Raw so it is clear the caller vouches for it as SQL"
 
 === update/without-set [mysql]
 err:  error "mysql: UPDATE requires at least one SET assignment"
@@ -1004,7 +996,7 @@ sql:  "SELECT id FROM users"
 args: nil
 
 === where/composite-empty [postgres]
-sql:  "SELECT id FROM users WHERE "
+sql:  "SELECT id FROM users"
 args: nil
 
 === where/composite-empty-beside-condition [mysql]
@@ -1184,11 +1176,11 @@ sql:  "SELECT id FROM users WHERE id IN (SELECT DISTINCT ON (o.user_id) o.user_i
 args: [string("paid"), int(2)]
 
 === where/in-subquery-without-select [mysql]
-sql:  "SELECT id FROM users WHERE id IN ( FROM orders)"
+sql:  "SELECT id FROM users WHERE id IN (SELECT * FROM orders)"
 args: nil
 
 === where/in-subquery-without-select [postgres]
-sql:  "SELECT id FROM users WHERE id IN ( FROM orders)"
+sql:  "SELECT id FROM users WHERE id IN (SELECT * FROM orders)"
 args: nil
 
 === where/is-not-null [mysql]

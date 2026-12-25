@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	dbCore "github.com/osbits/gorgany/v2/db/sql/core"
+	"github.com/osbits/gorgany/v2/db/sql/internal/dml"
 )
 
 // DialectName is the registry key and error-message name for this dialect.
@@ -432,6 +433,10 @@ func (d *MySQLDialect) refuseWrite(q *dbCore.Query) error {
 // idiomatic self-assignment of the first insert column, which makes the
 // statement a documented no-op on conflict.
 func (d *MySQLDialect) formatInsert(q *dbCore.Query) (string, []any, error) {
+	if err := dml.RefuseInsert(q, DialectName); err != nil {
+		return "", nil, err
+	}
+
 	if len(q.Returning) > 0 {
 		if _, _, err := d.FormatReturning(q.Returning); err != nil {
 			return "", nil, err
@@ -451,7 +456,7 @@ func (d *MySQLDialect) formatInsert(q *dbCore.Query) (string, []any, error) {
 	}
 
 	if q.Insert.FromQuery != nil {
-		selectSQL, selectArgs, err := d.formatSelect(q.Insert.FromQuery)
+		selectSQL, selectArgs, err := d.formatSelect(dml.Source(q))
 		if err != nil {
 			return "", nil, err
 		}
@@ -533,67 +538,109 @@ func noopUpdateColumn(insert *dbCore.InsertClause) (string, error) {
 	return "", fmt.Errorf("mysql: DO NOTHING needs at least one insert column or conflict target to build the no-op assignment")
 }
 
-// formatUpdate generates SQL for UPDATE queries.
+// formatUpdate renders an UPDATE:
+//
+//	[WITH …] UPDATE <t> SET <col> = ?, … [WHERE …] [ORDER BY …] [LIMIT n]
 func (d *MySQLDialect) formatUpdate(q *dbCore.Query) (string, []any, error) {
-	if len(q.Returning) > 0 {
-		if _, _, err := d.FormatReturning(q.Returning); err != nil {
-			return "", nil, err
-		}
-	}
 	if len(q.Update.Values) == 0 {
 		return "", nil, fmt.Errorf("mysql: UPDATE requires at least one SET assignment")
 	}
-
-	var sqlBuilder strings.Builder
-	var args []any
-
-	sqlBuilder.WriteString("UPDATE ")
-	sqlBuilder.WriteString(q.Update.Table)
-	sqlBuilder.WriteString(" SET ")
-
 	updates := make([]string, 0, len(q.Update.Values))
+	args := make([]any, 0, len(q.Update.Values))
 	for _, field := range dbCore.SortedKeys(q.Update.Values) {
 		updates = append(updates, field+" = ?")
 		args = append(args, q.Update.Values[field])
 	}
-	sqlBuilder.WriteString(strings.Join(updates, ", "))
-
-	if q.Where != nil {
-		whereSQL, whereArgs := q.Where.ToSQL()
-		if whereSQL != "" {
-			sqlBuilder.WriteString(" WHERE ")
-			sqlBuilder.WriteString(ilikeRE.ReplaceAllString(whereSQL, "LIKE"))
-			args = append(args, whereArgs...)
-		}
-	}
-
-	return sqlBuilder.String(), args, nil
+	return d.formatWrite(q, "UPDATE", q.Update.Table,
+		"UPDATE "+q.Update.Table+" SET "+strings.Join(updates, ", "), args)
 }
 
-// formatDelete generates SQL for DELETE queries.
+// formatDelete renders a DELETE:
+//
+//	[WITH …] DELETE FROM <t> [WHERE …] [ORDER BY …] [LIMIT n]
 func (d *MySQLDialect) formatDelete(q *dbCore.Query) (string, []any, error) {
+	return d.formatWrite(q, "DELETE", q.Delete.Table, "DELETE FROM "+q.Delete.Table, nil)
+}
+
+// formatWrite puts the clauses of q around head, an UPDATE or a DELETE of table. One it cannot
+// render is refused: see package dml.
+func (d *MySQLDialect) formatWrite(
+	q *dbCore.Query, statement, table, head string, headArgs []any) (string, []any, error) {
+
 	if len(q.Returning) > 0 {
 		if _, _, err := d.FormatReturning(q.Returning); err != nil {
 			return "", nil, err
 		}
 	}
+	if err := dml.Refuse(q, DialectName, statement, table); err != nil {
+		return "", nil, err
+	}
+	if q.Offset != nil {
+		return "", nil, unsupported("an Offset on "+statement,
+			"MySQL takes a LIMIT there but no OFFSET; read the keys of the rows with a SELECT first")
+	}
+	with, args, err := d.formatWith(q.CTEs)
+	if err != nil {
+		return "", nil, err
+	}
+	where, whereArgs, err := d.FormatWhere(q.Where)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := dml.RefuseEmptyFilter(q, where, DialectName, statement); err != nil {
+		return "", nil, err
+	}
+	order, orderArgs := d.formatOrder(q.OrderBy)
 
-	var sqlBuilder strings.Builder
-	var args []any
-
-	sqlBuilder.WriteString("DELETE FROM ")
-	sqlBuilder.WriteString(q.Delete.Table)
-
-	if q.Where != nil {
-		whereSQL, whereArgs := q.Where.ToSQL()
-		if whereSQL != "" {
-			sqlBuilder.WriteString(" WHERE ")
-			sqlBuilder.WriteString(ilikeRE.ReplaceAllString(whereSQL, "LIKE"))
-			args = append(args, whereArgs...)
+	args = append(append(append(args, headArgs...), whereArgs...), orderArgs...)
+	var parts []string
+	for _, part := range []string{with, head, where, order} {
+		if part != "" {
+			parts = append(parts, part)
 		}
 	}
+	if q.Limit != nil {
+		limit, _, err := d.FormatLimit(*q.Limit)
+		if err != nil {
+			return "", nil, err
+		}
+		parts = append(parts, limit)
+	}
+	return strings.Join(parts, " "), args, nil
+}
 
-	return sqlBuilder.String(), args, nil
+// formatWith renders the WITH clause, or "" when there are no CTEs. They require MySQL 8.0+.
+func (d *MySQLDialect) formatWith(ctes []*dbCore.CTEClause) (string, []any, error) {
+	if len(ctes) == 0 {
+		return "", nil, nil
+	}
+	var args []any
+	parts := make([]string, len(ctes))
+	for i, cte := range ctes {
+		sql, cteArgs, err := d.FormatCTE(cte.Name, cte.Query)
+		if err != nil {
+			return "", nil, err
+		}
+		parts[i] = sql
+		args = append(args, cteArgs...)
+	}
+	return "WITH " + strings.Join(parts, ", "), args, nil
+}
+
+// formatOrder renders the ORDER BY clause, or "" when there is none. Each field is hardened: see
+// orderByField.
+func (d *MySQLDialect) formatOrder(order *dbCore.OrderByClause) (string, []any) {
+	if order == nil || len(order.Fields) == 0 {
+		return "", nil
+	}
+	var args []any
+	parts := make([]string, len(order.Fields))
+	for i, field := range order.Fields {
+		sql, fieldArgs := d.orderByField(field)
+		parts[i] = sql
+		args = append(args, fieldArgs...)
+	}
+	return "ORDER BY " + strings.Join(parts, ", "), args
 }
 
 // mysqlMaxLimit is the sentinel row count MySQL's own documentation prescribes
@@ -612,18 +659,22 @@ func (d *MySQLDialect) formatSelect(query *dbCore.Query) (string, []any, error) 
 		}
 	}
 
-	// CTEs (MySQL 8.0+).
-	if len(query.CTEs) > 0 {
-		cteParts := make([]string, len(query.CTEs))
-		for i, cte := range query.CTEs {
-			cteSQL, cteArgs, err := d.FormatCTE(cte.Name, cte.Query)
-			if err != nil {
-				return "", nil, err
-			}
-			cteParts[i] = cteSQL
-			allArgs = append(allArgs, cteArgs...)
+	for _, window := range query.Windows {
+		if window == nil {
+			continue
 		}
-		parts = append(parts, "WITH "+strings.Join(cteParts, ", "))
+		if err := window.Definition.Validate(); err != nil {
+			return "", nil, fmt.Errorf("%s: cannot render window %q: %w", DialectName, window.Name, err)
+		}
+	}
+
+	with, withArgs, err := d.formatWith(query.CTEs)
+	if err != nil {
+		return "", nil, err
+	}
+	if with != "" {
+		parts = append(parts, with)
+		allArgs = append(allArgs, withArgs...)
 	}
 
 	if query.Select != nil {

@@ -743,16 +743,16 @@ func updateDeleteCases() []dialectCase {
 		{name: "update/where-dot-placeholders", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {
 			return b.Update("users").Set("active", false).Where(&dbCore.RawCondition{SQL: "?.id = ?", Args: []any{"users", 7}})
 		}},
-		{name: "update/where-not-validated", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {
+		{name: "update/where-not-a-column", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {
 			return b.Update("users").Set("active", false).Eq("a = 1 OR 1=1", true)
 		}},
 		{name: "update/where-ilike-rewritten", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {
 			return b.Update("users").Set("active", false).Where(&dbCore.BinaryCondition{Left: "email", Operator: "ILIKE", Right: "%@example.com"})
 		}},
-		{name: "update/limit-and-order-ignored", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {
+		{name: "update/limit-and-order", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {
 			return b.Update("users").Set("active", false).Eq("region", "eu").OrderBy("id", "asc").Limit(10)
 		}},
-		{name: "update/join-ignored", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {
+		{name: "update/join-refused", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {
 			return b.Update("users").Set("active", false).InnerJoin("orders", &dbCore.RawCondition{SQL: "orders.user_id = users.id"})
 		}},
 		{name: "update/returning", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {
@@ -770,13 +770,13 @@ func updateDeleteCases() []dialectCase {
 		{name: "delete/where-in-subquery", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {
 			return b.Delete("users").InSubquery("id", goldenPaidOrders(b)).Lt("created_at", "2020-01-01")
 		}},
-		{name: "delete/where-not-validated", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {
+		{name: "delete/where-not-a-column", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {
 			return b.Delete("users").Eq("a = 1 OR 1=1", true)
 		}},
 		{name: "delete/where-ilike-rewritten", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {
 			return b.Delete("users").Where(&dbCore.RawCondition{SQL: "email ILIKE ?", Args: []any{"%@example.com"}})
 		}},
-		{name: "delete/limit-and-order-ignored", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {
+		{name: "delete/limit-and-order", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {
 			return b.Delete("sessions").Lt("expires_at", "2024-01-01").OrderBy("expires_at", "asc").Limit(100)
 		}},
 		{name: "delete/returning", build: func(b dbCore.IQueryBuilder) dbCore.IQueryBuilder {

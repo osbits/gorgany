@@ -447,12 +447,12 @@ func subqueryEntries() []goldenEntry {
 			q.Select.Distinct = true
 			q.Select.DistinctOn = []string{"a"}
 		}))),
-		sqlEntry("subquery/distinct-on-needs-distinct-flag", exists(with(selectFrom("a", "b"), func(q *dbCore.Query) {
+		sqlEntry("subquery/distinct-on-alone", exists(with(selectFrom("a", "b"), func(q *dbCore.Query) {
 			q.Select.DistinctOn = []string{"a"}
 		}))),
 		sqlEntry("subquery/no-select-clause", exists(&dbCore.Query{From: &dbCore.FromClause{Table: "t"}})),
 		sqlEntry("subquery/no-from-clause", exists(&dbCore.Query{Select: &dbCore.SelectClause{Fields: []string{"1"}}})),
-		sqlEntry("subquery/from-alias-dropped", exists(with(selectFrom("a"), func(q *dbCore.Query) {
+		sqlEntry("subquery/from-alias", exists(with(selectFrom("a"), func(q *dbCore.Query) {
 			q.From.Alias = "x"
 		}))),
 		sqlEntry("subquery/from-subquery", exists(with(selectFrom("x.id"), func(q *dbCore.Query) {
@@ -464,7 +464,7 @@ func subqueryEntries() []goldenEntry {
 		sqlEntry("subquery/join-table", exists(with(selectFrom("a"), func(q *dbCore.Query) {
 			q.Joins = []*dbCore.JoinClause{{Type: "INNER", Table: "u", Condition: &dbCore.RawCondition{SQL: "u.id = t.u_id"}}}
 		}))),
-		sqlEntry("subquery/join-table-alias-dropped", exists(with(selectFrom("a"), func(q *dbCore.Query) {
+		sqlEntry("subquery/join-table-alias", exists(with(selectFrom("a"), func(q *dbCore.Query) {
 			q.Joins = []*dbCore.JoinClause{{Type: "INNER", Table: "users", Alias: "u", Condition: &dbCore.RawCondition{SQL: "u.id = t.u_id"}}}
 		}))),
 		sqlEntry("subquery/join-without-condition", exists(with(selectFrom("a"), func(q *dbCore.Query) {
@@ -500,7 +500,7 @@ func subqueryEntries() []goldenEntry {
 		sqlEntry("subquery/group-by", exists(with(selectFrom("a", "COUNT(*)"), func(q *dbCore.Query) {
 			q.GroupBy = &dbCore.GroupByClause{Fields: []string{"a", "b"}}
 		}))),
-		sqlEntry("subquery/group-by-modifiers-dropped", exists(with(selectFrom("a"), func(q *dbCore.Query) {
+		sqlEntry("subquery/group-by-modifiers", exists(with(selectFrom("a"), func(q *dbCore.Query) {
 			q.GroupBy = &dbCore.GroupByClause{
 				Fields: []string{"a"}, Rollup: []string{"b"}, Cube: []string{"c"}, Sets: [][]string{{"d"}},
 			}
@@ -621,7 +621,7 @@ func windowEntries() []goldenEntry {
 		{"order-without-direction", func() *dbCore.WindowDefinition {
 			return &dbCore.WindowDefinition{OrderBy: []dbCore.OrderByField{{Field: "id"}}}
 		}},
-		{"order-raw-flag-ignored", func() *dbCore.WindowDefinition {
+		{"order-raw", func() *dbCore.WindowDefinition {
 			return &dbCore.WindowDefinition{OrderBy: []dbCore.OrderByField{{Field: "a || b", Direction: "DESC", Raw: true}}}
 		}},
 		{"frame-unbounded-to-current", func() *dbCore.WindowDefinition {

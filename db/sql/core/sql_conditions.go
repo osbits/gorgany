@@ -766,6 +766,30 @@ func subqueryOrderDirection(direction string) string {
 	return "ASC"
 }
 
+// groupingTerms returns the terms of a GROUP BY as standard SQL has them. MySQL has only the plain
+// list, and its server refuses the others, which is better than a subquery that groups by less
+// than it was asked to.
+func groupingTerms(groupBy *GroupByClause) []string {
+	if groupBy == nil {
+		return nil
+	}
+	terms := append([]string{}, groupBy.Fields...)
+	if len(groupBy.Rollup) > 0 {
+		terms = append(terms, "ROLLUP ("+strings.Join(groupBy.Rollup, ", ")+")")
+	}
+	if len(groupBy.Cube) > 0 {
+		terms = append(terms, "CUBE ("+strings.Join(groupBy.Cube, ", ")+")")
+	}
+	if len(groupBy.Sets) > 0 {
+		sets := make([]string, len(groupBy.Sets))
+		for i, set := range groupBy.Sets {
+			sets[i] = "(" + strings.Join(set, ", ") + ")"
+		}
+		terms = append(terms, "GROUPING SETS ("+strings.Join(sets, ", ")+")")
+	}
+	return terms
+}
+
 // buildSubquerySQL builds SQL for a subquery and returns its SQL and arguments
 func buildSubquerySQL(query *Query) (string, []interface{}) {
 	var sqlBuilder strings.Builder
@@ -784,20 +808,22 @@ func buildSubquerySQL(query *Query) (string, []interface{}) {
 	}
 
 	// Add SELECT clause
-	if query.Select != nil {
-		if query.Select.Distinct {
-			if len(query.Select.DistinctOn) > 0 {
-				sqlBuilder.WriteString(fmt.Sprintf("SELECT DISTINCT ON (%s) %s",
-					strings.Join(query.Select.DistinctOn, ", "),
-					strings.Join(query.Select.Fields, ", ")))
-			} else {
-				sqlBuilder.WriteString(fmt.Sprintf("SELECT DISTINCT %s",
-					strings.Join(query.Select.Fields, ", ")))
+	if query.Select == nil {
+		sqlBuilder.WriteString("SELECT *")
+	} else {
+		fields := query.Select.Fields
+		switch {
+		case len(query.Select.DistinctOn) > 0:
+			if len(fields) == 0 {
+				fields = []string{"*"}
 			}
-		} else {
-			sqlBuilder.WriteString(fmt.Sprintf("SELECT %s",
-				strings.Join(query.Select.Fields, ", ")))
+			sqlBuilder.WriteString(fmt.Sprintf("SELECT DISTINCT ON (%s) ", strings.Join(query.Select.DistinctOn, ", ")))
+		case query.Select.Distinct:
+			sqlBuilder.WriteString("SELECT DISTINCT ")
+		default:
+			sqlBuilder.WriteString("SELECT ")
 		}
+		sqlBuilder.WriteString(strings.Join(fields, ", "))
 	}
 
 	// Add FROM clause
@@ -809,6 +835,9 @@ func buildSubquerySQL(query *Query) (string, []interface{}) {
 			args = append(args, subqueryArgs...)
 		} else {
 			sqlBuilder.WriteString(query.From.Table)
+			if query.From.Alias != "" {
+				sqlBuilder.WriteString(" AS " + query.From.Alias)
+			}
 		}
 	}
 
@@ -821,6 +850,9 @@ func buildSubquerySQL(query *Query) (string, []interface{}) {
 			args = append(args, subqueryArgs...)
 		} else {
 			sqlBuilder.WriteString(join.Table)
+			if join.Alias != "" {
+				sqlBuilder.WriteString(" AS " + join.Alias)
+			}
 		}
 
 		if join.Condition != nil {
@@ -841,9 +873,8 @@ func buildSubquerySQL(query *Query) (string, []interface{}) {
 	}
 
 	// Add GROUP BY clause
-	if query.GroupBy != nil {
-		sqlBuilder.WriteString(fmt.Sprintf(" GROUP BY %s",
-			strings.Join(query.GroupBy.Fields, ", ")))
+	if terms := groupingTerms(query.GroupBy); len(terms) > 0 {
+		sqlBuilder.WriteString(" GROUP BY " + strings.Join(terms, ", "))
 	}
 
 	// Add HAVING clause
@@ -857,7 +888,7 @@ func buildSubquerySQL(query *Query) (string, []interface{}) {
 	}
 
 	// Add ORDER BY clause
-	if query.OrderBy != nil {
+	if query.OrderBy != nil && len(query.OrderBy.Fields) > 0 {
 		sqlBuilder.WriteString(" ORDER BY ")
 		orderByParts := make([]string, len(query.OrderBy.Fields))
 		for i, field := range query.OrderBy.Fields {
