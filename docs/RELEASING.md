@@ -114,7 +114,7 @@ The script rewrites every local ref and then force-pushes `develop` together wit
 
 ```bash
 # over HTTPS, which needs no key on the host
-git fetch --no-tags https://github.com/osbits/gorgany.git +refs/heads/develop:refs/remotes/github/develop
+git fetch --no-tags https://github.com/osbits/gorgany +refs/heads/develop:refs/remotes/github/develop
 
 # develop fast-forwards github/develop: nothing published is replaced
 git merge-base --is-ancestor github/develop develop && echo fast-forward
@@ -124,7 +124,7 @@ git log develop --tags --format='%ae|%ce' | grep -vc 'foundation@osbits.io|found
 
 # local tags github does not have, which --tags would publish: should print nothing
 comm -23 <(git tag | sort) \
-  <(git ls-remote --tags https://github.com/osbits/gorgany.git | awk '{print $2}' | sed 's#refs/tags/##; s#\^{}##' | sort -u)
+  <(git ls-remote --tags https://github.com/osbits/gorgany | awk '{print $2}' | sed 's#refs/tags/##; s#\^{}##' | sort -u)
 
 # the new tag does not exist yet; the script reuses an existing local tag as it is
 git rev-parse -q --verify refs/tags/vX.Y.Z || echo "vX.Y.Z is free"
@@ -172,7 +172,7 @@ Verify the release:
 ```bash
 git status --short                  # clean
 git rev-parse develop github/develop 'vX.Y.Z^{commit}'   # three equal hashes
-git ls-remote --tags https://github.com/osbits/gorgany.git 'vX.Y.Z*'
+git ls-remote --tags https://github.com/osbits/gorgany 'vX.Y.Z*'
 (cd "$(mktemp -d)" && GOFLAGS=-mod=mod go list -m github.com/osbits/gorgany/v2@vX.Y.Z)
 ```
 
@@ -193,7 +193,7 @@ Then:
 | Symptom | Cause and fix |
 |---------|---------------|
 | `Checking out develop failed because …/index.lock is still present`, after the push succeeded | Docker Desktop's file mount keeps an empty `index.lock` open after git exits. The script removes stale empty locks itself (`.github/index-lock.sh`). If one survives and no git process is running, remove it, then run `git checkout develop` and `git branch -D build-<timestamp>`. The release itself is published. |
-| `Local branch develop-YYMMDDHHMM already exists; refusing to rename develop.` | Two runs within the same minute. Rename or delete the archive branch, then run `git fetch --no-tags https://github.com/osbits/gorgany.git +refs/heads/develop:refs/remotes/github/develop` and `git checkout -B develop --track github/develop`. The release itself is published. |
+| `Local branch develop-YYMMDDHHMM already exists; refusing to rename develop.` | Two runs within the same minute. Rename or delete the archive branch, then run `git fetch --no-tags https://github.com/osbits/gorgany +refs/heads/develop:refs/remotes/github/develop` and `git checkout -B develop --track github/develop`. The release itself is published. |
 | `The release is published, but develop could not be fetched from github.` | The push succeeded, and the host could not reach GitHub. Local `develop` was not renamed. Run the `git fetch` that the message names, rename `develop` to `develop-YYMMDDHHMM`, then run `git checkout -b develop --track github/develop`. |
 | `VERSION_TAG: unbound variable` | The script was run without a version. Run `git checkout develop`, delete the `build-*` branch it left, and run it again with the version. |
 | `Tag vX.Y.Z already exists locally.` | The script reuses a local tag as it is. If the tag has not been pushed and points at the wrong commit, delete it locally (`git tag -d vX.Y.Z`) and rerun. If it has been pushed, release the next patch version instead. |
