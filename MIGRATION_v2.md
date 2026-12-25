@@ -1,8 +1,9 @@
 # Migrating an app to gorgany v2
 
-> **Already on v2?** Read [§53: Upgrading to v2.8.0](#53-upgrading-to-v280) for the security
-> release's reverse-proxy setting, stricter access rules and driver changes. Coming from an
-> earlier v2 release, read [§52: Upgrading to v2.7.0](#52-upgrading-to-v270) for the four
+> **Already on v2?** Read [§54: Upgrading to v2.8.1](#54-upgrading-to-v281) for the security
+> release's stricter allowlists, filters and access rules. Coming from an earlier v2 release,
+> read [§53: Upgrading to v2.8.0](#53-upgrading-to-v280) for the reverse-proxy setting and
+> driver changes, [§52: Upgrading to v2.7.0](#52-upgrading-to-v270) for the four
 > defaults that release changes (ORM timestamps, the wait for a database at boot, HTTP
 > server timeouts, `${VAR:-default}`),
 > [§51: Upgrading to v2.6.1](#51-upgrading-to-v261) for the security release's toolchain and
@@ -4665,6 +4666,145 @@ Then, through the real proxy, confirm that `message.Request().IP()` is the clien
 and that a made-up `X-Forwarded-For` does not change it. Exceed a login limit and confirm the
 429 stays when a path parameter changes. As a user without the role, filter and sort on a
 protected field by its Go name and its column, and confirm both are refused.
+
+---
+
+## 54. Upgrading to v2.8.1
+
+v2.8.1 is a security release. It removes no API and needs no configuration and no
+database/schema migration; coming from a release before v2.8.0, read §53 as well. Several checks
+that were skipped now run, without any compile error. Expect fewer fields in some responses and
+more refusals, and check each part below before deploying.
+
+### Build and deployment requirements
+
+The toolchain and the dependencies are those of v2.8.0.
+
+```bash
+go get github.com/osbits/gorgany/v2@v2.8.1
+go mod tidy
+```
+
+Commit `go.mod` and `go.sum`, then rebuild and redeploy the server, CLI and worker
+binaries/images. Updating module files alone does not patch a running binary.
+
+### API responses hold to `AllowedFields` (behaviour, security)
+
+`ApiReturnObject` ignored the list of a DTO that declares it on the pointer, and of a DTO inside
+an `any`, a pointer, an array or the errors.
+
+**How to detect whether you are affected.** List the DTOs with an allowlist:
+
+```bash
+rg -n 'AllowedFields\(\) \[\]string' --glob '*.go' .
+```
+
+For each one with a pointer receiver, compare the list with what clients read. A field the list
+leaves out disappears; add it if clients need it. A list written for `FieldBinder` counts too: it
+is the same method, so an `ID` it leaves out is now missing from the response. Inside an `any`, a
+pointer or an array the field stays and holds its zero value, or is left out when its type cannot
+write one, as an enum that refuses `""`.
+
+Two shapes gain something: a named field whose type has an allowlist used to be missing from the
+response, and a type whose `MarshalJSON` is on the pointer is now written by it. That includes a
+struct that embeds such a type without a `MarshalJSON` of its own, as in `encoding/json`.
+
+A DTO that embeds a type with an allowlist and declares none of its own inherits that list, by
+Go's method promotion, and loses the fields the list does not name. Give the outer DTO a list:
+
+```go
+func (*UserPageDto) AllowedFields() []string          { return []string{"*"} }
+func (*UserPageDto) AllowedProtectedFields() []string { return nil }
+```
+
+The embedded type still answers to its own list. An embed with a name in its json tag, such as
+``User `json:"user"` ``, is a field like any other here: without a list on the outer DTO that names
+`User`, or is `"*"`, it disappears as well.
+
+An entity that embeds `orm.BaseEntity` no longer carries `Meta` in JSON, and a request can no
+longer set it.
+
+A response that fails to encode is now a 500 with the reason in the log. It used to be a success
+with an empty body, so an endpoint that starts to answer 500 was broken before.
+
+### Filters cover more paths (behaviour, security)
+
+A middleware added with `AsFilter()` now runs on `/admin` for the pattern `/admin/**`, and on a
+path with doubled slashes or dot segments when the cleaned path matches.
+
+**How to detect whether you are affected.** Look for a public page at the root of a filtered
+subtree:
+
+```bash
+rg -n 'WithPattern\(|WithExcludePatterns\(' --glob '*.go' .
+```
+
+If `/admin` itself has to stay open, for example as the login page of `/admin/**`, exclude it by
+name. An exclude of `/admin/login/**` still does not cover `/admin/login`.
+
+### Field rules (behaviour, security)
+
+- A rule on `company.email` no longer allows `users.email`. Without a rule of its own, a field
+  needs the domain-level rule and every rule on a column of that name to allow it. Give a field
+  that is now refused a rule under its own name.
+- `Deny: true` wins over `Allowed: true` for reading, filtering and sorting.
+- `NewPaginationParamsWithAccess` refuses `table.column` when no field rule mentions the column.
+  Add a rule for each joined column clients may filter or sort on.
+- In `FieldFilteredCollection` and `FieldFilteredPagination` a field with an `owner` rule is
+  shown only on items the user owns. The item says so by implementing `core.OwnerProvider`:
+
+```go
+func (o OrderDto) GetOwnerId() string { return o.CustomerID }
+```
+
+- An `AccessControl` you wrote yourself gets the item of such a list in `GetReadableFields`, where
+  it used to get the entity passed with the list. Handle both.
+
+### Row-level filters (behaviour, security)
+
+- A role in `SkipOwnershipForRoles` whose processor returns no filters now sees no rows, unless
+  the user also has an exempt role with no filters configured. Return
+  `[]model.DBFilter{{RawSQL: "1 = 1"}}` to mean "no restriction".
+- Placeholders in subqueries and lists are expanded. Remove any workaround that filled them in,
+  and declare each one you use in `UserContextFields`: an unknown one is an error, and so is one
+  inside a struct, a map or a `[]byte`.
+
+### Filters from requests (behaviour, security)
+
+- A `model.Filter` with an unknown operator or an empty list matches no rows, and the reason is
+  logged. It used to be ignored.
+- `NewFilter` reads an operator in any case. `LIKE` and `NOT IN` were taken for `=`; a client that
+  sends them gets what it asked for now.
+- `NewFilter` with `in` returns the values parsed for a numeric, boolean or date column, as
+  `[]any` in `Filter.Value`. For a text column the value is still the text.
+- `DomainFilters` in a JSON body takes `{"field", "operator", "value"}`, and still takes the same
+  inside `{"filter": {...}}`. A field that is not one of the model's is a validation error (422).
+  Decoded with `encoding/json` directly, such a filter matches no rows. Filters you add to the
+  list in code are not checked, and may name a joined column.
+- `filters[0][field]=name` in a query string or a form is bound. It was refused before.
+
+### Queries inside conditions (behaviour, security)
+
+On Postgres and MySQL, `OrderBy` in a query passed to `InSubquery`, `Exists` and the like binds
+anything that is not a column name, as it does in a query of its own. Such a query also keeps its
+`UNION` arms and CTEs.
+
+**How to detect whether you are affected.** An expression such as `lower(name)` in such an
+`OrderBy` no longer sorts; use `OrderByRaw`. A condition over a query with `Union` or `WithCTE`
+can return different rows, because the parts that were dropped now count. An arm that is not a
+complete `SELECT` is an error in the database, where it used to be ignored.
+
+### Upgrade checks
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+```
+
+Then compare the responses of your main list and detail endpoints with the previous version's,
+as a guest, an ordinary user and an administrator. Request a protected file with a doubled slash
+and confirm it is refused.
 
 ---
 

@@ -9,6 +9,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.8.1] - 2026-12-25
+
+A security release. It closes two SQL injections, a login filter bypass, response fields sent
+in spite of an allowlist, filters that were dropped from a query without an error, and an access
+rule regression from 2.8.0. Update from any earlier v2 release. No API is removed, and no
+configuration or database migration is needed, but some responses carry fewer fields and some
+requests that used to pass are refused. Read the
+[2.8.1 migration guide](MIGRATION_v2.md#54-upgrading-to-v281) before deploying.
+
 ### Security
 
 - The `ORDER BY` of a query used inside a condition (`InSubquery`, `NotInSubquery`, `Exists` and
@@ -20,13 +29,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   error, so a `NOT IN` over a `UNION` excluded only the rows of the first arm.
 - A request body bound to an ORM entity could set `BaseEntity.Meta`, and with it the table name
   the ORM writes into its SQL. `Meta` and the fields of `orm.EntityMeta` are now tagged out of
-  JSON and of the request binders. **Upgrade note:** an entity written as JSON no longer has a
-  `Meta` key.
+  JSON and of the request binders. **Upgrade note:** an entity that embeds `orm.BaseEntity` no
+  longer has a `Meta` key in JSON.
 - A field rule on one table's column no longer allows the column of the same name on another. In
   2.8.0 a rule that allowed `company.email` also allowed `users.email`, over the domain-level
   rule. Rules on another table, or without one, can now only refuse. A field with no rule of its
   own needs every one of them and the domain-level rule to allow it.
-- A filter middleware (`AsFilter()`) covers every spelling of a path. The file controllers serve
+- A filter middleware (`AsFilter()`) covers a path that is sent with doubled slashes or dot
+  segments. The file controllers serve
   the path a request cleans up to, so `/public//invoices/7.txt` and
   `/public/x/../invoices/7.txt` were answered without the filter on `/public/invoices/**`. A
   filter on `/admin/**` also covers `/admin` now, as other middleware always did, and an exclude
@@ -37,30 +47,38 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   of `[]*UserDto`, and for a DTO in an `any` field, behind a pointer, in an array or in the
   errors. A `MarshalJSON` declared on the pointer was ignored as well. **Upgrade note:** fields
   that were sent in spite of the list disappear from responses, or are sent as their zero value
-  where the DTO sits in an `any`, a pointer or an array.
+  where the DTO sits in an `any`, a pointer or an array. A DTO that embeds a type with such a list
+  and has none of its own inherits it, and needs a list to keep its other fields, the embed
+  included if its json tag names it. A type with a
+  `MarshalJSON` of its own decides what it writes, as before.
 - `FieldFilteredDto` and its siblings find an `AllowedFields` declared on the pointer of a DTO
   passed by value, and restrict fields promoted through an embedded pointer to an unexported
   struct.
 - `FieldFilteredCollection` and `FieldFilteredPagination` decide an `owner` field rule for each
   item. They asked whether the signed-in user owns itself, so fields that only an owner may read
   were sent for every row. **Upgrade note:** an item has to implement `core.OwnerProvider` or
-  `core.AccessibleEntity` for its owner to see those fields in a list.
-  `GetReadableFieldsForCollection` and `GetInheritedFieldPermissions` no longer list them.
+  `core.AccessibleEntity` for its owner to see those fields in a list, and an `AccessControl` of
+  your own gets the item in `GetReadableFields`, where it got the entity passed with the list.
+  `GetReadableFieldsForCollection` and `GetInheritedFieldPermissions` no longer list the fields.
 - A `model.Filter` that cannot be applied makes the query match nothing. It was left out, and
   the query matched everything: `in` with a Go slice or a number, and any operator the filter
   does not know, did that. `in` and `not in` now take any slice or a single value, and operators
-  are matched without regard to case.
-- `DomainFilters` filled in from a JSON body is checked against the model. A request could name
-  anything, and Postgres reads `users.quote_literal` as a function of the whole row, so a `like`
-  on it searched every column. `{}` and `null` in the list no longer panic.
-- `NewPaginationParamsWithAccess` refuses a qualified name such as `users.text` that no field
-  rule mentions, for the same reason. **Upgrade note:** to filter or sort on a joined column,
-  give it a field rule.
+  are matched without regard to case. In `NewFilter` as well: `NOT LIKE` became `=` there, the
+  opposite of the request. An operator it does not know is still `=`.
+- `DomainFilters` filled in from JSON is checked against the model. A request could name anything,
+  and Postgres reads `users.quote_literal` as a function of the whole row, so a `like` on it
+  searched every column. `{}` and `null` in the list no longer panic. Filters the application
+  adds to the list in code are its own, and are not checked.
+- `NewPaginationParamsWithAccess` refuses a qualified name such as `users.quote_literal` that no
+  field rule mentions, for the same reason. **Upgrade note:** to filter or sort on a joined
+  column, give it a field rule.
 - Row-level filters (`DBRBACConfig`) expand `{{user_id}}` and the other placeholders inside
-  subqueries, lists and the filters a processor returns. The text itself was compared with the
-  column, so a `NOT IN` hid nothing. An unknown placeholder there is an error.
+  subqueries, lists, named string types and the filters a processor returns. The text itself was
+  compared with the column, so a `NOT IN` hid nothing. A placeholder there that is unknown, or
+  that sits in a struct, a map or a `[]byte`, is an error.
 - A role in `SkipOwnershipForRoles` whose filter processor returns no filters gets no rows. It
-  got all of them. **Upgrade note:** a processor that means "no restriction" returns
+  got all of them. A user who also has an exempt role with no filters configured still does.
+  **Upgrade note:** a processor that means "no restriction" returns
   `DBFilter{RawSQL: "1 = 1"}`.
 - `Deny` in an `OperationConfig` wins over `Allowed` for reading, filtering and sorting fields
   and in `CanAccessEntityType`, as documented. Only `CanAccessEntity` and `owner` rules honoured
@@ -74,12 +92,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - A malformed query string (`?limit=%zz`) on a route with a query DTO is answered with 400
   instead of a panic and a 500.
+- A response that cannot be encoded as JSON is logged and answered with 500. The status went out
+  first and the error was dropped, so the client got a success with an empty body.
+- `DomainFilters` in a query string or a form (`filters[0][field]=name`) is bound. The query
+  parser refused it with 422 and the multipart parser failed with a 500.
+- A validation error in an element of a list in a JSON body is answered with 422 instead of 500.
+  It names the field, or the list when the element itself is wrong.
 - `NewFilter` parses `in` and `not in` for numeric, boolean and date columns, so `5,6` works on
   an integer column. It also accepts RFC 3339 dates, and returns an error instead of a nil
   filter when the domain is not a model.
 - A field of an API response whose type declares `AllowedFields` on the value was left out of
   the response. It is written, holding the fields its list allows.
-- A DTO that contains itself is an error from `ApiReturnObject` instead of a stack overflow,
+- A value that contains itself is an error from `ApiReturnObject` instead of a stack overflow,
   which ended the process.
 
 ## [2.8.0] - 2026-12-25
