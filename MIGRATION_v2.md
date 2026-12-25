@@ -5239,8 +5239,9 @@ trace are in the log in any mode.
 A run waits while another one works on the same database, and says so in the log. For most applications
 there is nothing to do. Look at these:
 
-- **A migration that starts `db:migrate` or `db:seed` itself,** as another process for example, waits for
-  ever. Give that command `--no-lock`, or start it after `db:migrate`.
+- **A migration that starts `db:migrate` or `db:seed` itself** waits for ever. Start that command after
+  `db:migrate` instead, or without the lock: with `--no-lock` on that command if it is another process, and
+  on the outer `db:migrate` if the migration calls it in its own.
 - **The number of connections:** the command uses one more than the pool of the datasource is configured
   for. If the server or a proxy does not allow it, or does not let functions like `GET_LOCK` pass, a warning
   says that there is no lock. Keep such runs from running at the same time, as before. If it allows the
