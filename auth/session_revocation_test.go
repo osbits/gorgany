@@ -128,8 +128,8 @@ func (r *fakeSessionRepo) Save(session *DbSessionEntity) error {
 		return err
 	}
 
-	// What the ORM does with whatever entity it is handed: extractFieldsForUpdate
-	// copies the whole struct through reflect, and the driver then asks
+	// What the ORM does with whatever entity it is handed: it reads the whole
+	// struct through reflect, and the driver then asks
 	// AttributesMap.Value to marshal the map.
 	_ = reflect.ValueOf(session).Elem().Interface()
 	if _, err := session.Attributes.Value(); err != nil {

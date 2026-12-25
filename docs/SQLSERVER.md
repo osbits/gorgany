@@ -637,7 +637,9 @@ On an `external_schema` datasource, `Save`, `Create`, `Update` and `UpdateExisti
 cascade into related entities, before anything is written, with an error that wraps
 `core.ErrExternalSchema`. A model whose related tables are safe to write through the ORM
 implements `orm.CascadingSaves` and returns true; it is asked of every entity the cascade would
-reach. Leaving relation fields out of the models, as above, avoids the question.
+reach. A related entity that was loaded and has not changed since is not written, so an entity
+loaded with its relations can be saved without it. Leaving relation fields out of the models, as
+above, avoids the question.
 
 ### VerifyModel
 
@@ -902,9 +904,6 @@ decision, from the owner's backups.
   neither works for a `legacy` model.
 - **RBAC.** `model/access_control.go` accepts only simple identifiers as table and field names,
   so it refuses a digit-leading table such as `2024Orders`.
-- **Preload**, on every engine, reads the parent's key through a column name as a Go field
-  name, so a model whose key field is not named like its column preloads nothing. Load
-  relations with `LoadRelation`, or query the related model.
 - **`ExecRaw` row counts include trigger rows**; builder writes count their own
   ([DIALECTS.md](DIALECTS.md#executed-differently)).
 - **`ON CONFLICT … DO NOTHING`** fails a statement whose own rows share a key (Msg 2627), and

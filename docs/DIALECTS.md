@@ -399,6 +399,7 @@ default). The dialect never emits SQL that relies on loose grouping.
 | `RETURNING` | MySQL has no `RETURNING` on any statement. | After `INSERT`, read the generated key with `LAST_INSERT_ID()`. For `UPDATE`/`DELETE`, `SELECT` the affected rows inside the same transaction. |
 | `DISTINCT ON` | Postgres-only. Degrading to plain `DISTINCT` would return a **different row set**, so it must not be substituted silently. | `ROW_NUMBER() OVER (PARTITION BY … ORDER BY …)` in a subquery, filtered to `rn = 1`. |
 | `FULL OUTER JOIN` | No such join type in MySQL. The workaround changes the query's shape enough that the dialect must not apply it for you. | `LEFT JOIN … UNION … RIGHT JOIN …`. |
+| `Offset` on an `UPDATE` or `DELETE`, and the clauses [no engine takes there](#clauses-of-an-update-or-a-delete) | MySQL has a `LIMIT` there but no `OFFSET`. | Read the keys of the rows with a `SELECT`, then write those. |
 | `CUBE` | No MySQL equivalent. | Enumerate the grouping combinations as a `UNION ALL` of `GROUP BY` queries. |
 | `GROUPING SETS` | No MySQL equivalent. | As `CUBE`. |
 | `search_path` | A MySQL schema *is* a database, so there is no schema search path to set. Ignoring the setting would silently connect to the wrong place. | Point `db` at the schema you want. |
@@ -434,7 +435,25 @@ write with error 1792, which is the driver's error and does not wrap
 | `ON CONFLICT (cols) DO UPDATE` | `ON CONFLICT (cols) DO UPDATE SET …` | **Refused by default.** Opt in with `databases.<name>.allow_unfaithful_upsert: true` — see the warning below. |
 | `ON CONFLICT DO NOTHING` | `ON CONFLICT DO NOTHING` | `ON DUPLICATE KEY UPDATE \`col\` = \`col\`` — the idiomatic MySQL no-op, self-assigning the first insert column. |
 | Bare `OFFSET` | `OFFSET 20` is legal on its own | MySQL rejects `OFFSET` without `LIMIT`, so `LIMIT 18446744073709551615` is synthesised — the sentinel MySQL's own documentation prescribes. |
+| `Limit` on an `UPDATE` or `DELETE` | `WHERE (tableoid, ctid) IN (SELECT … ORDER BY … LIMIT n)` | `ORDER BY … LIMIT n`, which MySQL has. |
 | Booleans | native `boolean` | `TINYINT(1)`; GORM handles the mapping. |
+
+### Clauses of an UPDATE or a DELETE
+
+`Delete("sessions").Where(…).Limit(100)` deletes at most 100 rows on every engine, and `WITH` is
+rendered on all of them. With `OrderBy`, Postgres and MySQL take the first 100; SQL Server
+[refuses that](#what-sql-server-refuses-and-translates). An `OrderBy` without a `Limit` does not
+change which rows are written, so Postgres leaves it out.
+
+What an engine has no place for is refused, because a write without it would reach other rows: a
+join, a `From` with another table, `GroupBy`, `Having`, `Union`, a negative `Limit` or `Offset`, and
+conditions that all came out empty, such as a group of filters none of which was set. To write every
+row, add no condition at all. An `INSERT` refuses `Where`, `Limit` and the like as well; they belong on
+the `SELECT` passed to `FromSelect`.
+
+On Postgres a limited write leaves a row alone that another transaction changes at the same moment, so
+fewer rows than the limit may be written. Repeat it until it writes none. It names rows by where they
+lie, which a view does not have, so limit a write to a view by its key instead.
 
 ### Supported as-is
 
@@ -591,7 +610,7 @@ the live ones, marked *live*, run against SQL Server 2022 in
 | `Limit(0)` | `LIMIT 0` | `TOP (0)`; `FETCH NEXT 0` is invalid | `TestTopZeroIsLegal`, `TestLimitZeroWithOffsetIsTopZero`; *live* `…/TOP` |
 | `Offset(m)` | `OFFSET m` | `ORDER BY … OFFSET m ROWS [FETCH NEXT n ROWS ONLY]`, with `ORDER BY (SELECT NULL)` when the query has none | `TestOffsetSynthesisesOrderBySelectNull`, `TestOffsetFetchWithOrderBy`, `TestBareOffsetIsOffsetRows`; *live* `…/OFFSET_FETCH` |
 | `DISTINCT` written into the first select item | as written | Lifted into its own place, before `TOP`: `SELECT DISTINCT TOP (n) …`, not `TOP (n) DISTINCT`, which is Msg 156 | `TestDistinctWrittenIntoTheFirstItemIsLifted`; *live* `TestSQLServerDistinctWithSelectNullOrderBy` |
-| `Limit` on an `UPDATE` or `DELETE` | — | `UPDATE TOP (n)`, `DELETE TOP (n) FROM` | `TestUpdateTop`, `TestDeleteTop`; *live* `…/DELETE_TOP_(1)` |
+| `Limit` on an `UPDATE` or `DELETE` | `WHERE (tableoid, ctid) IN (SELECT … LIMIT n)` | `UPDATE TOP (n)`, `DELETE TOP (n) FROM` | `TestUpdateTop`, `TestDeleteTop`; *live* `…/DELETE_TOP_(1)` |
 | `RETURNING` | `RETURNING …` | `OUTPUT INSERTED.[c]`, or `OUTPUT DELETED.[c]` on a `DELETE`, placed where T-SQL wants it. The server refuses it on a table with an enabled trigger on the statement's own action (Msg 334): a trigger on `UPDATE` does not block an `INSERT`'s. `ExecInsert` reads the key there instead (see below). | `TestFormatReturningIsOutputInserted`, `TestInsertOutputPlacement`, `TestDeleteOutputDeleted`; *live* `…/OUTPUT_on_each_statement` |
 | `ON CONFLICT (cols) DO NOTHING` | as written | `INSERT … SELECT … FROM (VALUES …) AS [src] WHERE NOT EXISTS (… WITH (UPDLOCK, HOLDLOCK) …)`. The hints hold concurrent inserts of one key apart, also where readers see a snapshot: one inserts it, the others then find it. Two things differ from Postgres. Rows of one statement that share a key are not deduplicated: the second fails with Msg 2627, so deduplicate the rows first. And the probe takes update locks on the keys that exist as well as on the missing ones, in whatever order the plan reads them, so concurrent multi-row statements whose keys overlap can deadlock (Msg 1205, rolled back whole and safe to retry, with a hint saying so); sort each statement's keys, keep batches small or send overlapping ones from one worker, and retry on 1205. MERGE's insert-only form was measured and not used: it avoids the deadlock where the keys exist, and deadlocks more where both statements insert new keys through a nonclustered unique index, an EF table's usual shape. | `TestDoNothingIsInsertWhereNotExists`, `TestServerErrorHints`; *live* `…/DO_NOTHING_twice`, `…/concurrent_upserts_of_one_key`, `…/concurrent_overlapping_batches` |
 | `ON CONFLICT (cols) DO UPDATE` | as written | `MERGE … WITH (HOLDLOCK) … ON` the conflict columns. It matches on the columns you name, so, unlike MySQL's, it is faithful and needs no opt-in. | `TestDoUpdateIsMerge`; *live* `…/MERGE_twice`, `…/concurrent_upserts_of_one_key` |

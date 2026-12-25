@@ -9,6 +9,117 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Security
+
+- The `ORDER BY` of a window or an aggregate (`WindowDefinition`, `AggregateFunction`) takes a column
+  name, or an expression marked `Raw`. Anything else was written into the SQL as it stood, so a sort
+  field taken from a request could inject SQL. A window with such a field is refused now.
+  `WindowDefinition.Validate` tells in advance.
+- A query string or form is refused when it asks for more than 10 000 list entries, all lists
+  together, or for an index above 999.
+- `Inf` and `NaN` are no numbers, in a query string, a form or a filter.
+
+### Added
+
+- `orm.Unscoped()` reads, updates and deletes the rows of a soft-deleting model like any others.
+- `core.EventArgs(ctx)` returns the arguments an event was published with, in a subscriber.
+  `core.WithEventArgs` is for an event bus of your own, and for tests.
+- `model.NewSortParamWithAccess` checks a sort field from a request against the model and the access
+  rules, and returns it as the name of the column. `NewSortParam` takes any name.
+- `auth.ErrReplacedByLogin` and `core.ConflictHttpStatus` (409).
+- Mail goes over TLS from the first byte when `SMTP_PORT` is 465. `Send` waited there until its time
+  was up.
+
+### Changed
+
+- **Soft delete.** A model with a `gorm.DeletedAt` field, as one that embeds `gorm.Model` has, is
+  soft-deleted by the ORM. `Delete` sets the field, and reads, updates and relations leave out the
+  rows where it is set. `Delete` removed the row, and reads returned deleted ones. **Upgrade note:** use
+  `orm.Unscoped()` where a row has to go, or where deleted ones have to be read.
+- **Events.** An event goes to every subscriber registered for its name, in the order they were
+  registered. Only the last one got it. **Upgrade note:** a subscriber that another one had replaced
+  runs now.
+- An asynchronous subscriber gets a context that does not end with the request. Its queries failed
+  once the response was written.
+- `Save` writes a related entity only if it is new or was changed since it was loaded. All of them were
+  written back whole, over what another request had stored in the meantime. **Upgrade note:** the hooks
+  of an unchanged one no longer run.
+- An embedded struct with a json name is a field of that name in a response, wherever its
+  `AllowedFields` is declared. With the method on the value instead of the pointer, its fields were
+  written among those of the outer DTO. **Upgrade note:** such a response has another shape now.
+
+### Fixed
+
+**UPDATE and DELETE**
+
+- An `UPDATE` or `DELETE` built with the query builder keeps every clause on Postgres and MySQL, or is
+  refused. `Limit`, `OrderBy`, joins, `From` and CTEs were left out without an error, so
+  `Delete("sessions").Limit(100)` emptied the table. A `Limit` works on every engine now. **Upgrade
+  note:** a join, another table in `From`, `GroupBy`, `Having`, `Union` and, on MySQL, `Offset` are errors.
+- An `UPDATE` or `DELETE` whose conditions all come out empty is an error on Postgres and MySQL. It
+  reached every row.
+- The left side of a comparison in the `WHERE` of an `UPDATE` or `DELETE` has to be a column or `Raw`,
+  as in a `SELECT`. It was bound as a value, and the condition compared two constants.
+- An `INSERT` refuses `Where`, `Limit` and other clauses it has no place for, and keeps its CTEs with
+  `FromSelect`.
+
+**Relations in the ORM**
+
+- What an entity belongs to is saved first, and its key is stored with the entity. The key was only
+  set on the struct, never in the row.
+- Entities loaded with a relation are updated by a later `Save`. They were inserted a second time.
+- A many-to-many relation that was loaded writes the difference only. It deleted the links another
+  request had added, and those a preload condition had left out.
+- A related entity whose key names a row that is there is linked to it, so `&Role{ID: 10}` is role 10.
+  It was inserted.
+- A relation without a row is `nil`, or an empty slice. A belongs-to or has-one relation held an empty
+  entity, which the next `Save` stored.
+- Composite, polymorphic and `references:` keys link the right columns, and entities held by value
+  are saved.
+- Entities that refer to each other are saved once. `Save` never ended.
+- Changing the parent of a row whose foreign key is part of its own key is refused. The `UPDATE`
+  addressed another row.
+- `Preload` works for a model whose key field is not named like its column, reads each relation of
+  all entities in one go, and takes nested paths such as `"Orders.Items"` and conditions for each.
+  Conditions of an unknown type and unknown relations are errors.
+- `PreloadFirst` reads one row. It read them all.
+
+**Columns in the ORM**
+
+- Fields with a gorm serializer, in an embedded pointer or under `embeddedPrefix` are written and read
+  like the others.
+- A query with a join that selects nothing in particular reads the columns of the model only. An `id` or
+  a `name` of the joined table replaced the model's own.
+
+**Query builder**
+
+- `DistinctOn` is `DISTINCT ON` by itself. Without `Distinct()` it did nothing.
+- A subquery in a condition keeps its table aliases, `ROLLUP`, `CUBE` and `GROUPING SETS`, and one that
+  names no columns selects `*`.
+- Window frames and aggregates are valid SQL: `COUNT(DISTINCT x)`, `3 PRECEDING`, `WITHIN GROUP` before
+  `FILTER`.
+
+**Sessions**
+
+- A request that was on its way during a login no longer logs the user out again. It was given an
+  anonymous session, whose cookie took the place of the login's. For ten seconds after a login, the
+  old cookie gets no session, and the CSRF endpoint answers it with 409 and `Retry-After`.
+- A session keeps its attributes when it is renewed because of its age or after a break. Everything
+  but the user and the CSRF token was lost. A login still starts an empty one.
+
+**Request binding**
+
+- `items[10][name]` is the eleventh entry. Only one digit was read, so a form with more than ten
+  lines lost the rest.
+- `items=x` together with `items[0][name]=y` is a 400 every time. It depended on the order of a map.
+- An object for a `NullField` of a DTO is bound as the DTO, the way it is written in a response.
+- A path parameter may have a type of its own, such as `type UserID string`, and a handler that takes
+  more of them than its route has is an error instead of a panic.
+
+**Mail**
+
+- Messages have a `Date` and a `Message-ID`.
+
 ## [2.8.2] - 2026-12-25
 
 A bug fix release. Features that did not work as documented now do: several event subscribers and

@@ -4925,6 +4925,173 @@ uploads a file, and trigger one event of each subscriber.
 
 ---
 
+## 56. Upgrading to v2.9.0
+
+v2.9.0 changes how the ORM saves and reads relations, honours soft deletes, and stops leaving out
+clauses of an `UPDATE` or `DELETE`. It removes no API and needs no configuration and no
+database/schema migration; coming from a release before v2.8.2, read §55 as well. Search your code for
+the points below before you deploy, since some change what is written to the database.
+
+### Build and deployment requirements
+
+The toolchain and the dependencies are those of v2.8.2.
+
+```bash
+go get github.com/osbits/gorgany/v2@v2.9.0
+go mod tidy
+```
+
+Commit `go.mod` and `go.sum`, then rebuild and redeploy the server, CLI and worker
+binaries/images. With sessions in the database, update all servers together: only an updated one
+knows which session a login has just replaced.
+
+### Soft-deleted rows stay in the table and out of reads (behaviour)
+
+A model with a `gorm.DeletedAt` field, which includes every one that embeds `gorm.Model`, is
+soft-deleted now:
+
+- `Delete` sets the field. It used to remove the row.
+- `Find`, `All`, `Count`, queries, preloads and updates pass over rows where it is set. They used to
+  return them. `RawQuery` and the query builder without the ORM are as before.
+
+**How to detect whether you are affected.**
+
+```bash
+rg -n 'gorm\.DeletedAt|gorm\.Model\b' --glob '*.go' .
+```
+
+If a row has to go, for a data protection request for example, or if its unique key has to be free
+again, delete it with `orm.Unscoped()`:
+
+```go
+err := users.Unscoped().Delete(user)
+```
+
+`Unscoped()` also reads deleted rows. To restore one, clear the field and save it with
+`users.Unscoped().Save(user)`.
+
+### UPDATE and DELETE do what they say, or fail (behaviour)
+
+On Postgres and MySQL the query builder dropped the clauses of an `UPDATE` or a `DELETE` it had no
+place for. What it can render is rendered now, and the rest is an error before anything is sent.
+[DIALECTS.md](docs/DIALECTS.md#clauses-of-an-update-or-a-delete) lists which is which.
+
+**How to detect whether you are affected.** Look at the chain of every write:
+
+```bash
+rg -n -A8 '\.(Update|Delete)\("' --glob '*.go' .
+```
+
+- A `Limit` now limits. A clean-up job that emptied a table in one go needs a loop until no row is left.
+- A join is an error. Filter with `IN` or `EXISTS` and a subquery instead.
+- Conditions that are all empty, such as an `And` of filters none of which was set, are an error.
+  Add no condition when every row is meant.
+- An expression on the left of a comparison, such as `lower(email)`, has to be wrapped in
+  `core.Raw`, as in a `SELECT`.
+
+### Saving relations (behaviour)
+
+`Save` and `SaveRelations` store an entity with its relations as you see them in the struct:
+
+| Relation | v2.8.2 | v2.9.0 |
+|---|---|---|
+| Belongs-to | The key was set on the struct, not in the row | The parent is saved first, and its key is stored |
+| Loaded, and not changed | Inserted again, or written back whole | Not written, and its hooks do not run |
+| New, with the key of a row that is there | Inserted | Linked, and left as it is |
+| Many-to-many, loaded | All links written again, others deleted | Only what you added or removed |
+| Many-to-many, not loaded | The slice became the whole relation | The same; a `nil` slice changes nothing |
+| No row | An empty entity, stored on the next save | `nil`, or an empty slice |
+
+**How to detect whether you are affected.** Look for code that works around the old behaviour:
+
+```bash
+rg -n 'SaveRelations\(|LoadRelation\(|Preload(With|First)?\w*\(' --glob '*.go' .
+```
+
+- Code that stores a foreign key itself after `Save` can go. If you change both the key and the
+  entity of a belongs-to relation, the entity counts. If you change only the key, the key does, and
+  the entity is read again when the relation is loaded.
+- Check for `nil` before you use a has-one or belongs-to relation, where you compared a key with
+  zero.
+- A related entity you only meant to touch, for a hook or an `updated_at`, has to be saved itself.
+- To replace a many-to-many relation without loading it, set the slice. To clear it, set an empty
+  slice, not `nil`.
+- Rows an earlier version stored twice, or with an empty foreign key, are still there. The release
+  does not repair them.
+
+A save writes several rows. Call it inside `session.Transaction(ctx, callback)` where a failure half
+way must leave nothing behind, as before.
+
+### Every subscriber of an event runs (behaviour)
+
+Two subscribers registered for one event name both run, in the order of registration. Before, the last
+one replaced the others with a warning in the log.
+
+```bash
+rg -n 'RegisterSubscriber|RegisterAsyncSubscriber|Subscribe(Async)?\(' --glob '*.go' .
+```
+
+Remove one that was replaced on purpose. A subscriber can read what the event was published with:
+
+```go
+func (s *Welcome) Handle(ctx context.Context) {
+	for _, args := range core.EventArgs(ctx) {
+		// args["user_id"], as passed to Publish
+	}
+}
+```
+
+A payload you carry in the context still arrives. The context of an asynchronous subscriber no longer
+ends with the request, so `context.WithoutCancel` around it is not needed any more. Set a timeout in
+the subscriber if it may hang.
+
+### Responses with a named embed (behaviour)
+
+A DTO that embeds another one under a json name, such as ``Author `json:"author"` ``, writes it as the
+field `author`, as `encoding/json` does. Where `AllowedFields` of the embed is declared on the value, its
+fields were written among those of the outer DTO. Compare such a response with what your clients read.
+
+### Sessions and logins
+
+- `NewSessionWithoutUser` returns `auth.ErrReplacedByLogin` for a request that carries a cookie a
+  login replaced within the last ten seconds. The session middleware serves it without a session. Check
+  for that error if you call the method yourself.
+- `GET` on the CSRF endpoint can answer 409 with `Retry-After: 1` right after a login, to a request
+  that was sent before it. Ask again, and the browser sends the new cookie.
+- Attributes set with `SetItem` survive the timed renewal of a session. If you relied on losing them
+  after a break, remove them yourself.
+
+### Requests that are answered differently (behaviour)
+
+- Lists in a query string or a form take an index up to 999, and 10 000 entries in all. Send more as
+  JSON.
+- `NaN` and `Inf` for a number are refused.
+- `NewSortParam` still takes any name. Use `NewSortParamWithAccess` for one from a request.
+
+### Windows and aggregates
+
+A `WindowDefinition` with an `ORDER BY` that is not a column needs `Raw: true` on the field, which must
+then not come from a request. Text produced by `String()` and `ToSQL()` changed where it was not valid
+SQL, so a test that compares it may need an update.
+
+### Mail
+
+With `SMTP_PORT=465` the connection uses TLS from the start, and the certificate has to match
+`SMTP_HOST`.
+
+### Upgrade checks
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+```
+
+Then, on a copy of your data, save an entity with each kind of relation you use and compare the rows,
+delete an entity of a soft-deleting model, and run your clean-up jobs.
+
+---
+
 ## Verification
 
 ```bash

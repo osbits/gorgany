@@ -358,7 +358,7 @@ v2.4.3, a datasource has no `auth` block, so that check does not exist there.
 | `pkg/middleware` | `core.IMiddleware` implementations | Route registration |
 | `pkg/command` | `core.ICommand` implementations. A command that changes data takes a dry-run flag and runs in a transaction | Logic duplicated from a service or job |
 | `pkg/job` | `core.IJob` implementations, registered as pointers when they inject anything | Jobs nothing registers. Delete them |
-| `pkg/event`, `pkg/subscriber` | Event name constants, one payload type per event with its context accessors; one subscriber per file, and one subscriber per event name | String literals at publish sites |
+| `pkg/event`, `pkg/subscriber` | Event name constants, one payload type per event with its accessor; one subscriber per file | String literals at publish sites |
 | `pkg/adapter/<vendor>` | A client for one external system, with an injectable `http.Client` | Domain rules; package-global client registries |
 | `pkg/<capability>` | A cohesive feature: a pure service, a `Store` interface, its Postgres implementation, its tests. Wired by `pkg/provider/<capability>_provider.go`. The models of a database another system owns live in one too, such as `pkg/legacy` (SQLSERVER.md) | HTTP handlers, wire DTOs |
 | `pkg/grgcompat` | Workarounds for framework defects, each with a canary test | Anything not tied to a named framework defect |
@@ -531,19 +531,15 @@ sibling subdomains; the same-origin check closes that.
 
 **Events.** Put `newEventProvider()`, a `*grgprovider.EventProvider`, in `sharedProviders()` as
 soon as any service publishes. A console command that calls that service needs a bound
-`core.IEventBus` too. Design around four properties of the bus:
+`core.IEventBus` too. Design around three properties of the bus:
 
-- **One subscriber per event name.** A second `RegisterSubscriber` for the same name replaces
-  the first without an error. When one event needs two reactions, register one subscriber
-  that performs both.
-- **The subscriber receives only the context.** `Handle(ctx)` receives nothing but the context,
-  and the `args` passed to `Publish` reach nobody. Carry the payload in the context, under an unexported key
-  in `pkg/event`, with typed accessors: `event.WithNoteCreated(ctx, p)` and
-  `event.NoteCreatedFrom(ctx)`.
+- **Every subscriber of a name runs**, in the order they were registered, and one that panics ends
+  the event for those after it. A subscriber reads what the event was published with through
+  `core.EventArgs(ctx)`. Give each event a payload type with one function that publishes it and one
+  that reads it, both in `pkg/event`, so that the names of its arguments are written once.
 - **Publishing an event with no subscriber is an error.** Check what `Publish` returns.
-- **Async subscribers run on the publisher's context, and only the server's shutdown waits
-  for them.** Publish from a request with `context.WithoutCancel(ctx)`, or the subscriber's
-  queries fail once the response is written. The server waits for them after the requests and
+- **Only the server's shutdown waits for async subscribers.** Their context has the values of the
+  publisher's but does not end with the request. The server waits for them after the requests and
   jobs have drained, within `app.server.timeout.shutdown`. The console does not, so a command
   that publishes calls `bus.WaitAsync()` before it returns.
 
