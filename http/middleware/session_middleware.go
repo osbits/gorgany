@@ -70,6 +70,7 @@ func (thiz SessionMiddleware) Handle(next func(core.HttpMessage)) func(core.Http
 			// live row. Publishing costs nothing when no rotation happened — the scope
 			// already holds this session.
 			grghttp.PublishSession(message, session)
+			thiz.resendCookie(message, session, now)
 
 			session.SetExpiry(now.Add(time.Duration(thiz.SessionStorage.GetSessionLifetime().Seconds()) * time.Second))
 			thiz.markFlashUsed(session)
@@ -156,6 +157,34 @@ func (thiz SessionMiddleware) Handle(next func(core.HttpMessage)) func(core.Http
 
 		next(message)
 	}
+}
+
+// resendCookie sends the session cookie again, about ten times in a session lifetime.
+//
+// The browser drops the cookie when its Max-Age is over, which was counted from the response
+// that created the session. The session itself lives on with every request, so a user was logged
+// out one lifetime after the login, in the middle of their work.
+func (thiz SessionMiddleware) resendCookie(message core.HttpMessage, session core.ISession, now time.Time) {
+	messageContext, ok := message.Context().Value(core.MessageContextKey).(core.IMessageContext)
+	if !ok || messageContext.GetCookieManager() == nil {
+		return
+	}
+	// Only the cookie the client sent. Another strategy may name its sessions some other way,
+	// and the cookie of a session that has just been renewed is on its way already.
+	cookies := messageContext.GetCookieManager()
+	if sent := cookies.GetCookie(auth.SessionCookieName()); sent == nil || sent.Value != session.GetId() {
+		return
+	}
+
+	// Due when a tenth of the lifetime has ended since the last request.
+	lifetime := thiz.SessionStorage.GetSessionLifetime()
+	part := lifetime / 10
+	created := session.GetCreatedAt()
+	if part <= 0 || now.Sub(created)/part <= session.GetLastActivity().Sub(created)/part {
+		return
+	}
+	cookies.SetCookie(auth.NewSessionCookie(
+		session.GetId(), int(lifetime.Seconds()), http.SameSiteLaxMode))
 }
 
 // publishCsrfToken puts the session's current CSRF token on the response, minting one

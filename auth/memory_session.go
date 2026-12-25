@@ -5,9 +5,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/spf13/viper"
-
 	"github.com/osbits/gorgany/v2/app/core"
+	"github.com/osbits/gorgany/v2/internal/setting"
 )
 
 func NewSession(id string, expiry time.Time) *Session {
@@ -129,6 +128,22 @@ func (thiz *Session) SetLastActivity(t time.Time) {
 	thiz.mu.Unlock()
 }
 
+// configuredSessionLimits reads how old a session may get and how long it may be idle before it
+// moves to a new identifier.
+func configuredSessionLimits() (rotationInterval, activityTimeout time.Duration) {
+	rotationInterval = setting.Duration("auth.session.rotationInterval")
+	if rotationInterval <= 0 {
+		rotationInterval = 24 * time.Hour
+	}
+
+	activityTimeout = setting.Duration("auth.session.activityTimeout")
+	if activityTimeout <= 0 {
+		activityTimeout = 30 * time.Minute
+	}
+
+	return rotationInterval, activityTimeout
+}
+
 type MemorySession struct {
 	sessionLifetime time.Duration
 	sessions        map[string]core.ISession
@@ -144,18 +159,14 @@ type MemorySession struct {
 	// object cannot write it back. Guarded by mu. See AddSession.
 	tombstones         map[string]time.Time
 	lastTombstoneSweep time.Time
+
+	// successions lead from the identifier of a session renewed a moment ago to the session
+	// that took its place. Guarded by mu. See sessionRenewalGrace.
+	successions map[string]memorySuccession
 }
 
 func NewMemorySession(sessionLifetime time.Duration) *MemorySession {
-	rotationInterval := viper.GetDuration("auth.session.rotationInterval")
-	if rotationInterval.Minutes() == 0 {
-		rotationInterval = 24 * time.Hour
-	}
-
-	activityTimeout := viper.GetDuration("auth.session.activityTimeout")
-	if activityTimeout.Minutes() == 0 {
-		activityTimeout = 30 * time.Minute
-	}
+	rotationInterval, activityTimeout := configuredSessionLimits()
 
 	return &MemorySession{
 		sessions:                make(map[string]core.ISession),
@@ -288,6 +299,11 @@ func (thiz *MemorySession) sweepTombstonesLocked(now time.Time) {
 			delete(thiz.tombstones, id)
 		}
 	}
+	for id, succession := range thiz.successions {
+		if !succession.until.After(now) {
+			delete(thiz.successions, id)
+		}
+	}
 }
 
 // revokeLocked deletes a session and remembers that it did. The caller holds thiz.mu.
@@ -310,6 +326,10 @@ func (thiz *MemorySession) revokeLocked(id string) bool {
 		}
 		evictOldestLocked(thiz.tombstones, MaxSessionTombstones)
 		thiz.tombstones[id] = now.Add(SessionTombstoneRetention)
+	}
+	if succession, ok := thiz.successions[id]; ok {
+		delete(thiz.successions, id)
+		held = thiz.revokeLocked(succession.id)
 	}
 	thiz.sweepTombstonesLocked(now)
 
@@ -370,7 +390,7 @@ func (thiz *MemorySession) RevokeSession(id string) (bool, error) {
 
 func (thiz *MemorySession) GetSessionById(id string) (core.ISession, error) {
 	thiz.mu.Lock()
-	session := thiz.sessions[id]
+	session := thiz.sessions[thiz.followLocked(id, time.Now())]
 	thiz.mu.Unlock()
 
 	if session == nil {

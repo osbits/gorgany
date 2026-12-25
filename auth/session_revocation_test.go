@@ -150,6 +150,10 @@ func (r *fakeSessionRepo) Save(session *DbSessionEntity) error {
 
 	existing, exists := r.rows[session.GetId()]
 	if !exists && meta.IsLoaded {
+		if _, guarded := guardedVersion(meta); guarded {
+			// orm.UpdateExisting looks for the row when a guarded UPDATE matched none.
+			return fmt.Errorf("%w: sessions where id = %s", orm.ErrRowGone, session.GetId())
+		}
 		// An UPDATE whose WHERE matches nothing. No error, no row.
 		return nil
 	}
@@ -255,6 +259,23 @@ func (r *fakeSessionRepo) DeleteById(id string) (bool, error) {
 	_, existed := r.rows[id]
 	delete(r.rows, id)
 	return existed, nil
+}
+
+func (r *fakeSessionRepo) deleteVersion(id string, version int64) (bool, error) {
+	if r.beforeDelete != nil {
+		r.beforeDelete(id)
+	}
+	if r.deleteErr != nil {
+		return false, r.deleteErr
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	row, existed := r.rows[id]
+	if !existed || row.Version != version {
+		return false, nil
+	}
+	delete(r.rows, id)
+	return true, nil
 }
 
 func (r *fakeSessionRepo) DeleteExpired() error {

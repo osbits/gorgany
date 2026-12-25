@@ -1,0 +1,355 @@
+package auth
+
+import (
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/osbits/gorgany/v2/app/core"
+	"github.com/osbits/gorgany/v2/db/orm"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// renewalSetup is one session store behind one or more application servers.
+type renewalSetup struct {
+	name    string
+	servers []*StandardAuthStrategy
+	repo    *fakeSessionRepo // nil for the memory store
+}
+
+func (s renewalSetup) server(i int) *StandardAuthStrategy { return s.servers[i%len(s.servers)] }
+
+// idleSession stores a session of user u-1 that is due for renewal, and returns its identifier.
+func (s renewalSetup) idleSession(t *testing.T, id string) string {
+	t.Helper()
+	idle := time.Now().Add(-40 * time.Minute)
+	if s.repo != nil {
+		row := liveRow(id, "u-1")
+		row.LastActivity = idle
+		row.Attributes = AttributesMap{core.CSRFSessionKey: "token-" + id}
+		s.repo.put(row)
+		return id
+	}
+	session := NewSession(id, time.Now().Add(time.Hour))
+	session.SetUserId("u-1")
+	session.SetLastActivity(idle)
+	session.SetItem(core.CSRFSessionKey, "token-"+id)
+	require.NoError(t, s.servers[0].sessionManager.AddSession(session))
+	return id
+}
+
+func renewalSetups() []renewalSetup {
+	server := func(storage core.ISessionStorage, factory ISessionFactory) *StandardAuthStrategy {
+		return strategyFor(sessionBackend{storage: storage, factory: factory})
+	}
+	onDatabase := func(repo *fakeSessionRepo) *StandardAuthStrategy {
+		storage := newDbStorage(repo)
+		factory := NewDbSessionFactory()
+		factory.SetMediator(storage.mediator)
+		return server(storage, factory)
+	}
+	one, two := newFakeSessionRepo(), newFakeSessionRepo()
+	return []renewalSetup{
+		{name: "memory", servers: []*StandardAuthStrategy{server(NewMemorySession(time.Hour), NewMemorySessionFactory())}},
+		{name: "database", servers: []*StandardAuthStrategy{onDatabase(one)}, repo: one},
+		{name: "two servers", servers: []*StandardAuthStrategy{onDatabase(two), onDatabase(two)}, repo: two},
+	}
+}
+
+// atOnce runs the functions as simultaneously as goroutines get.
+func atOnce(functions ...func()) {
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, function := range functions {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			function()
+		}()
+	}
+	close(start)
+	wg.Wait()
+}
+
+// TestParallelRequestsSurviveARenewal: a page sends several requests at once. The first one
+// renewed the session and deleted the identifier the others carried, so they were given an
+// anonymous session whose cookie replaced the new one, and the user was logged out.
+func TestParallelRequestsSurviveARenewal(t *testing.T) {
+	for _, setup := range renewalSetups() {
+		t.Run(setup.name, func(t *testing.T) {
+			for round := 0; round < 50; round++ {
+				id := setup.idleSession(t, "old-"+time.Now().Format("150405.000000000"))
+
+				const requests = 6
+				cookies := make([]*stubCookieManager, requests)
+				sessions := make([]core.ISession, requests)
+				request := make([]func(), requests)
+				for i := range request {
+					request[i] = func() {
+						var message *stubMessageContext
+						message, cookies[i] = requestCarrying(id)
+						sessions[i] = setup.server(i).CurrentSession(contextWith(message))
+					}
+				}
+				atOnce(request...)
+
+				renewed := ""
+				for i, session := range sessions {
+					require.NotNil(t, session, "request %d lost its session", i)
+					require.Equal(t, "u-1", session.GetUserId())
+					require.Equal(t, "token-"+id, session.GetItem(core.CSRFSessionKey))
+					require.NotEqual(t, id, session.GetId())
+					if renewed == "" {
+						renewed = session.GetId()
+					}
+					require.Equal(t, renewed, session.GetId(), "every request ends up on one session")
+
+					sent := cookiesNamed(cookies[i], SessionCookieName())
+					require.Len(t, sent, 1)
+					require.Equal(t, renewed, sent[0].Value)
+					require.Equal(t, 3600, sent[0].MaxAge)
+				}
+
+				// A request that was already on its way arrives later, on any server.
+				late, lateCookies := requestCarrying(id)
+				session := setup.server(round + 1).CurrentSession(contextWith(late))
+				require.NotNil(t, session)
+				require.Equal(t, renewed, session.GetId())
+				require.Len(t, cookiesNamed(lateCookies, SessionCookieName()), 1)
+			}
+			if setup.repo != nil {
+				authenticated := 0
+				for _, row := range setup.repo.rows {
+					if row.UserID != "" {
+						authenticated++
+					}
+				}
+				assert.Equal(t, 50, authenticated, "the sessions of the requests that were too late are deleted")
+			}
+		})
+	}
+}
+
+// TestALogoutEndsASessionThatIsBeingRenewed: a logout that arrived during a renewal deleted the
+// old identifier, and the session it had just been moved to stayed alive.
+func TestALogoutEndsASessionThatIsBeingRenewed(t *testing.T) {
+	for _, setup := range renewalSetups() {
+		t.Run(setup.name, func(t *testing.T) {
+			for round := 0; round < 200; round++ {
+				id := setup.idleSession(t, "old-"+time.Now().Format("150405.000000000"))
+				renewing, renewingCookies := requestCarrying(id)
+				leaving, _ := requestCarrying(id)
+
+				var renewed core.ISession
+				atOnce(
+					func() { renewed = setup.server(0).CurrentSession(contextWith(renewing)) },
+					func() { assert.NoError(t, setup.server(1).Logout(contextWith(leaving))) },
+				)
+
+				identifiers := []string{id}
+				if renewed != nil {
+					identifiers = append(identifiers, renewed.GetId())
+				}
+				for _, cookie := range cookiesNamed(renewingCookies, SessionCookieName()) {
+					identifiers = append(identifiers, cookie.Value)
+				}
+				for _, identifier := range identifiers {
+					for i := range setup.servers {
+						session := sessionById(t, setup.server(i).sessionManager, identifier)
+						require.Nil(t, session, "round %d: %s is alive after the logout", round, identifier)
+					}
+				}
+			}
+			if setup.repo != nil {
+				for id, row := range setup.repo.rows {
+					assert.Empty(t, row.UserID, "%s still belongs to the user", id)
+				}
+			}
+		})
+	}
+}
+
+// TestTheRenewedIdentifierLeadsOnForAMinute, and not to whoever holds the cookie afterwards.
+func TestTheRenewedIdentifierLeadsOnForAMinute(t *testing.T) {
+	for _, setup := range renewalSetups() {
+		t.Run(setup.name, func(t *testing.T) {
+			storage := setup.server(0).sessionManager
+			old := sessionById(t, storage, setup.idleSession(t, "old"))
+			next := sessionById(t, storage, setup.idleSession(t, "next"))
+
+			replacer, ok := setup.server(0).replacer()
+			require.True(t, ok)
+			replaced, err := replacer.replaceSession(old, next, time.Now().Add(-time.Second))
+			require.NoError(t, err)
+			require.True(t, replaced)
+
+			assert.Nil(t, sessionById(t, setup.server(1).sessionManager, "old"))
+			assert.NotNil(t, sessionById(t, setup.server(1).sessionManager, "next"))
+
+			replaced, err = replacer.replaceSession(old, next, time.Now().Add(time.Minute))
+			require.NoError(t, err)
+			assert.False(t, replaced, "a session is replaced once")
+		})
+	}
+}
+
+// TestALoginLeavesNoWayFromTheOldIdentifier: whoever chose the identifier a user logged in on
+// must not be led to the session of the user, not for a minute either.
+func TestALoginLeavesNoWayFromTheOldIdentifier(t *testing.T) {
+	for _, setup := range renewalSetups() {
+		t.Run(setup.name, func(t *testing.T) {
+			for _, id := range []string{
+				plantedSession(t, setup.server(0)).GetId(),
+				setup.idleSession(t, "idle"), // renewed on the way to being replaced
+			} {
+				request, _ := requestCarrying(id)
+				session, err := setup.server(0).Login(&stubUser{id: "u-2"}, contextWith(request))
+				require.NoError(t, err)
+				require.Equal(t, "u-2", session.GetUserId())
+				for i := range setup.servers {
+					assert.Nil(t, sessionById(t, setup.server(i).sessionManager, id))
+				}
+			}
+		})
+	}
+}
+
+// TestAStaleWriterDoesNotReviveARenewedSession: a request on another server still holds the old
+// session when it is renewed, and writes to it.
+func TestAStaleWriterDoesNotReviveARenewedSession(t *testing.T) {
+	setup := renewalSetups()[2]
+	id := setup.idleSession(t, "old")
+	stale := sessionById(t, setup.server(1).sessionManager, id)
+
+	request, _ := requestCarrying(id)
+	renewed := setup.server(0).CurrentSession(contextWith(request))
+	require.NotNil(t, renewed)
+
+	stale.SetExpiry(time.Now().Add(24 * time.Hour))
+	stale.ClearItems()
+	stale.SetUserId("u-1")
+	require.ErrorIs(t, setup.server(1).sessionManager.AddSession(stale), orm.ErrRowGone)
+
+	row := storedRow(t, setup.repo, id)
+	assert.Empty(t, row.UserID)
+	successor, until := row.succession()
+	assert.Equal(t, renewed.GetId(), successor)
+	assert.WithinDuration(t, time.Now().Add(time.Minute), until, 5*time.Second, "a later expiry does not prolong it")
+}
+
+// TestARevocationThatCannotSeeTheRowIsOwed: the row may lead to another session, so deleting it
+// unread could leave that one alive for good.
+func TestARevocationThatCannotSeeTheRowIsOwed(t *testing.T) {
+	repo := &unreadableRepo{fakeSessionRepo: newFakeSessionRepo()}
+	storage := newDbStorage(repo)
+	repo.put(liveRow("s", "u-1"))
+
+	repo.err = errors.New("connection lost")
+	_, err := storage.RevokeSession("s")
+	require.ErrorIs(t, err, repo.err)
+	assert.True(t, repo.has("s"))
+	assert.True(t, storage.RevocationPending("s"))
+
+	repo.err = nil
+	withoutRetryBackoff(t)
+	assert.Nil(t, sessionById(t, storage, "s"))
+	assert.False(t, repo.has("s"))
+}
+
+type unreadableRepo struct {
+	*fakeSessionRepo
+	err error
+}
+
+func (r *unreadableRepo) FindById(id string) (*DbSessionEntity, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	return r.fakeSessionRepo.FindById(id)
+}
+
+// TestAFailedRenewalLeavesNoSecondSession: the new session is stored first, so it has to go when
+// the old one cannot be replaced.
+func TestAFailedRenewalLeavesNoSecondSession(t *testing.T) {
+	setup := renewalSetups()[1]
+	id := setup.idleSession(t, "old")
+	setup.repo.beforeSave = func(saved string) {
+		setup.repo.saveErr = nil
+		if saved == id {
+			setup.repo.saveErr = errors.New("connection lost")
+		}
+	}
+
+	request, cookies := requestCarrying(id)
+	assert.Nil(t, setup.server(0).CurrentSession(contextWith(request)))
+	assert.Empty(t, cookiesNamed(cookies, SessionCookieName()))
+	assert.Len(t, setup.repo.rows, 1, "only the old session is left")
+	assert.True(t, setup.repo.has(id))
+}
+
+// TestARenewalDoesNotCarryAUserTheSessionLost: the user id is read before the new session is
+// stored, and the old session may change hands in between.
+func TestARenewalDoesNotCarryAUserTheSessionLost(t *testing.T) {
+	for _, setup := range renewalSetups() {
+		t.Run(setup.name, func(t *testing.T) {
+			storage := setup.server(0).sessionManager
+			old := sessionById(t, storage, setup.idleSession(t, "old"))
+			next := sessionById(t, storage, setup.idleSession(t, "next"))
+			old.SetUserId("")
+
+			replacer, _ := setup.server(0).replacer()
+			replaced, err := replacer.replaceSession(old, next, time.Now().Add(time.Minute))
+			require.NoError(t, err)
+			assert.False(t, replaced)
+			assert.Equal(t, "old", sessionById(t, storage, "old").GetId())
+		})
+	}
+}
+
+// TestAStorageWithItsOwnRevocationIsAskedForIt: it embeds one of ours, and with it the way to
+// replace a session past RevokeSession.
+func TestAStorageWithItsOwnRevocationIsAskedForIt(t *testing.T) {
+	storage := &recordingRevocations{MemorySession: NewMemorySession(time.Hour)}
+	strategy := strategyFor(sessionBackend{storage: storage, factory: NewMemorySessionFactory()})
+	id := renewalSetup{servers: []*StandardAuthStrategy{strategy}}.idleSession(t, "old")
+
+	request, _ := requestCarrying(id)
+	require.NotNil(t, strategy.CurrentSession(contextWith(request)))
+	assert.Equal(t, []string{id}, storage.revoked)
+}
+
+type recordingRevocations struct {
+	*MemorySession
+	revoked []string
+}
+
+func (r *recordingRevocations) RevokeSession(id string) (bool, error) {
+	r.revoked = append(r.revoked, id)
+	return r.MemorySession.RevokeSession(id)
+}
+
+// TestALogoutSeesARenewalOnAnotherServer holds the logout between reading the row and deleting
+// it, and renews the session on the other server meanwhile.
+func TestALogoutSeesARenewalOnAnotherServer(t *testing.T) {
+	setup := renewalSetups()[2]
+	id := setup.idleSession(t, "old")
+
+	var once sync.Once
+	var renewed core.ISession
+	setup.repo.beforeDelete = func(string) {
+		once.Do(func() {
+			request, _ := requestCarrying(id)
+			renewed = setup.server(0).CurrentSession(contextWith(request))
+		})
+	}
+
+	request, _ := requestCarrying(id)
+	require.NoError(t, setup.server(1).Logout(contextWith(request)))
+
+	require.NotNil(t, renewed, "the renewal ran inside the logout")
+	assert.Nil(t, sessionById(t, setup.server(0).sessionManager, renewed.GetId()))
+	assert.Empty(t, setup.repo.rows)
+}

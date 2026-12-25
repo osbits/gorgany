@@ -130,12 +130,7 @@ func (thiz *StandardAuthStrategy) newSessionWithoutUser(
 		return abandon(fmt.Errorf("Ctx is not core.IMessageContext instance"))
 	}
 
-	// MaxAge is set explicitly to match the session lifetime, so the browser drops the cookie
-	// at the same moment the store stops honouring it.
-	return session, NewSessionCookie(
-		session.GetId(),
-		int(thiz.sessionManager.GetSessionLifetime().Seconds()),
-		http.SameSiteLaxMode), nil
+	return session, thiz.cookieFor(session), nil
 }
 
 func (thiz *StandardAuthStrategy) ShouldRotateSession(session core.ISession) bool {
@@ -220,9 +215,7 @@ func (thiz *StandardAuthStrategy) rotateSession(
 		return thiz.newSessionWithoutUser(ctx)
 	}
 
-	userId := oldSession.GetUserId()
-	lastActivity := oldSession.GetLastActivity()
-	csrfToken := oldSession.GetItem(core.CSRFSessionKey)
+	identity := identityOf(oldSession)
 
 	wasLive, err := thiz.revoke(oldSession.GetId())
 	if err != nil {
@@ -234,26 +227,7 @@ func (thiz *StandardAuthStrategy) rotateSession(
 			"session %s was already revoked, so it will not be rotated", oldSession.GetId())
 	}
 
-	newSession, cookie, err := thiz.newSessionWithoutUser(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	newSession.SetUserId(userId)
-	// Copy last activity time to maintain user activity tracking
-	newSession.SetLastActivity(lastActivity)
-
-	// newSessionWithoutUser has already minted a token for the new session; the old one
-	// replaces it so that a token already in a client's hands keeps working.
-	if csrfToken != "" {
-		newSession.SetItem(core.CSRFSessionKey, csrfToken)
-	}
-
-	if err := thiz.sessionManager.AddSession(newSession); err != nil {
-		return nil, nil, fmt.Errorf("could not persist the rotated session: %w", err)
-	}
-
-	return newSession, cookie, nil
+	return thiz.sessionAfter(ctx, identity)
 }
 
 // revoke deletes a session and says whether the store held it.
@@ -510,7 +484,8 @@ func (thiz *StandardAuthStrategy) ResolveSessionId(ctx context.Context) string {
 // rather than swallowed, because "the session store is unreachable" and "this visitor has no
 // cookie" look identical from here and only one of them is normal.
 func (thiz *StandardAuthStrategy) CurrentSession(ctx context.Context) core.ISession {
-	session, err := thiz.sessionManager.GetSessionById(thiz.ResolveSessionId(ctx))
+	presented := thiz.ResolveSessionId(ctx)
+	session, err := thiz.sessionManager.GetSessionById(presented)
 	if err != nil {
 		err2.HandleError(err)
 		return nil
@@ -522,12 +497,21 @@ func (thiz *StandardAuthStrategy) CurrentSession(ctx context.Context) core.ISess
 
 	// Check if session needs rotation
 	if thiz.ShouldRotateSession(session) {
-		newSession, err := thiz.RotateSession(ctx, session)
+		newSession, err := thiz.renewSession(ctx, session)
 		if err != nil {
 			err2.HandleError(err)
 			return nil
 		}
 		return newSession
+	}
+
+	// A parallel request renewed the session this one names. It answers with the new cookie
+	// too: the browser may never see the other response. Another storage may have a reason of
+	// its own to name a session differently from its cookie.
+	if _, ok := thiz.replacer(); ok && session.GetId() != presented {
+		if err := sendCookie(ctx, thiz.cookieFor(session)); err != nil {
+			err2.HandleError(err)
+		}
 	}
 
 	return session

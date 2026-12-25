@@ -225,8 +225,7 @@ func TestAnOwnedDefaultIsNotRefused(t *testing.T) {
 
 	assert.Equal(t, 2, dataSource.opened)
 	assert.Equal(t, 2, dataSource.executor.calls)
-	assert.Equal(t, BatchedExpiredDeleteSQL, dataSource.executor.lastSQL,
-		"the sweep statement is unchanged")
+	assert.Equal(t, expiredBeforeDeleteSQL, dataSource.executor.lastSQL)
 }
 
 // TestAPolicyRefusalIsTheSentinelsText pins the whole message, since it is what an operator

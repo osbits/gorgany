@@ -1,16 +1,16 @@
 package provider
 
 import (
-	"time"
+	"github.com/spf13/viper"
 
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/osbits/gorgany/v2/auth"
 	"github.com/osbits/gorgany/v2/err"
+	"github.com/osbits/gorgany/v2/internal/setting"
 	"github.com/osbits/gorgany/v2/log"
 	"github.com/osbits/gorgany/v2/model"
 	"github.com/osbits/gorgany/v2/service"
 	"github.com/osbits/gorgany/v2/validator"
-	"github.com/spf13/viper"
 )
 
 type AppProvider struct{}
@@ -31,7 +31,7 @@ func (a AppProvider) Register(container core.IContainer) {
 		}))
 
 		err.HandleErrorWithStacktrace(container.SingletonLazy(func() core.ISessionStorage {
-			return auth.NewDbSessionStorage(time.Second * time.Duration(viper.GetInt("auth.session.lifeTime")))
+			return auth.NewDbSessionStorage(setting.Duration("auth.session.lifeTime"))
 		}))
 
 		// Register session factory for database storage with mediator
@@ -43,7 +43,7 @@ func (a AppProvider) Register(container core.IContainer) {
 	} else {
 		// Default to memory storage
 		err.HandleErrorWithStacktrace(container.SingletonLazy(func() core.ISessionStorage {
-			return auth.NewMemorySession(time.Second * time.Duration(viper.GetInt("auth.session.lifeTime")))
+			return auth.NewMemorySession(setting.Duration("auth.session.lifeTime"))
 		}))
 
 		// Register session factory for memory storage

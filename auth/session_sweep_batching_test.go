@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -54,7 +55,7 @@ func (e *countingExecutor) ExecRaw(_ context.Context, sql string, args ...interf
 		return dbCore.QueryResult{Error: e.err}
 	}
 
-	batch := int64(args[0].(int))
+	batch := int64(args[len(args)-1].(int))
 	deleted := batch
 	if e.remaining < batch {
 		deleted = e.remaining
@@ -116,7 +117,12 @@ func TestTheSweepIsNotOneStatement(t *testing.T) {
 	// 10 full batches, then one short batch that ends the loop.
 	assert.Equal(t, 11, executor.calls)
 	assert.Contains(t, executor.lastSQL, "LIMIT ?", "each statement must be bounded")
-	assert.Equal(t, []any{100}, executor.lastArgs, "the bound is passed as a parameter")
+	require.Len(t, executor.lastArgs, 2)
+	assert.Equal(t, 100, executor.lastArgs[1], "the bound is passed as a parameter")
+
+	// Not NOW(): MySQL answers it in the time zone of the server, and expiry has none.
+	assert.NotContains(t, executor.lastSQL, "NOW()")
+	assert.WithinDuration(t, time.Now(), executor.lastArgs[0].(time.Time), time.Minute)
 }
 
 // TestTheSweepStopsOnAShortBatch, rather than needing a second query per iteration to ask
@@ -193,8 +199,8 @@ func TestAnInvalidBatchSizeFallsBack(t *testing.T) {
 	repo, executor := sweepRepository(5, nil)
 	require.NoError(t, repo.DeleteExpired())
 
-	require.NotEmpty(t, executor.lastArgs)
-	assert.Positive(t, executor.lastArgs[0], "LIMIT 0 would never make progress")
+	require.Len(t, executor.lastArgs, 2)
+	assert.Positive(t, executor.lastArgs[1], "LIMIT 0 would never make progress")
 }
 
 // TestAMissingDataSourceIsAnError, not a nil dereference: the sweep now runs on a schedule, so
@@ -326,20 +332,20 @@ func TestTheSweepKeepsThePortableStatementWithoutADialect(t *testing.T) {
 	t.Run("no Dialect method", func(t *testing.T) {
 		repo, executor := sweepRepository(5, nil)
 		require.NoError(t, repo.DeleteExpired())
-		assert.Equal(t, BatchedExpiredDeleteSQL, executor.lastSQL)
+		assert.Equal(t, expiredBeforeDeleteSQL, executor.lastSQL)
 	})
 
 	t.Run("a nil dialect", func(t *testing.T) {
 		repo, executor := sweepRepositoryOn(nil, 5)
 		require.NoError(t, repo.DeleteExpired())
-		assert.Equal(t, BatchedExpiredDeleteSQL, executor.lastSQL)
+		assert.Equal(t, expiredBeforeDeleteSQL, executor.lastSQL)
 	})
 
 	for _, name := range []string{"postgres", "mysql"} {
 		t.Run(name, func(t *testing.T) {
 			repo, executor := sweepRepositoryOn(namedDialect{name: name}, 5)
 			require.NoError(t, repo.DeleteExpired())
-			assert.Equal(t, BatchedExpiredDeleteSQL, executor.lastSQL)
+			assert.Equal(t, expiredBeforeDeleteSQL, executor.lastSQL)
 		})
 	}
 }

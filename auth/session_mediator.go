@@ -136,9 +136,24 @@ func NewDbSessionMediator(sessionRepo ISessionRepository) *DbSessionMediator {
 // shortened stayed long. Adoption replaces that: whatever the row says, the cached object now
 // says, and a change this process has made but not yet written survives as a pending write
 // rather than as a value that outvotes the database.
+//
+// An identifier that was renewed a moment ago leads to the session that took its place; see
+// sessionRenewalGrace.
 func (m *DbSessionMediator) GetSession(id string) (*DbSessionEntity, error) {
+	for hop := 0; hop <= maxSessionSuccessions; hop++ {
+		session, successor, err := m.lookup(id)
+		if err != nil || successor == "" {
+			return session, err
+		}
+		id = successor
+	}
+	return nil, nil
+}
+
+// lookup reads the session of id, or the identifier of the session that took its place.
+func (m *DbSessionMediator) lookup(id string) (session *DbSessionEntity, successor string, err error) {
 	if !validSessionId(id) {
-		return nil, nil
+		return nil, "", nil
 	}
 
 	unlock := m.ids.lock(id)
@@ -151,19 +166,29 @@ func (m *DbSessionMediator) GetSession(id string) (*DbSessionEntity, error) {
 	m.retryPendingRevocation(id)
 
 	if m.isRevoked(id) {
-		return nil, nil
+		return nil, "", nil
 	}
 
 	row, err := m.sessionRepo.FindById(id)
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+
+	if row != nil {
+		var until time.Time
+		if successor, until = row.succession(); successor != "" {
+			row = nil
+			if !until.After(time.Now()) {
+				successor = ""
+			}
+		}
 	}
 
 	if row == nil {
 		m.mu.Lock()
 		delete(m.cache, id)
 		m.mu.Unlock()
-		return nil, nil
+		return nil, successor, nil
 	}
 
 	m.mu.Lock()
@@ -175,12 +200,12 @@ func (m *DbSessionMediator) GetSession(id string) (*DbSessionEntity, error) {
 	m.mu.Unlock()
 
 	if !exists {
-		return row, nil
+		return row, "", nil
 	}
 
 	cached.AdoptPersistedState(row)
 
-	return cached, nil
+	return cached, "", nil
 }
 
 // CreateSession creates a new session and persists it
@@ -294,6 +319,10 @@ func (m *DbSessionMediator) persistReconciling(session *DbSessionEntity) error {
 			return fmt.Errorf("%w: session %s was revoked while it was being written",
 				orm.ErrRowGone, session.GetId())
 		}
+		if successor, _ := row.succession(); successor != "" {
+			return fmt.Errorf("%w: session %s was renewed while it was being written",
+				orm.ErrRowGone, session.GetId())
+		}
 
 		session.AdoptPersistedState(row)
 
@@ -350,7 +379,13 @@ func (m *DbSessionMediator) persist(session *DbSessionEntity) error {
 // and revoked the replacement, the original row stayed authenticated, and a copy of the
 // original cookie kept working on every other replica. Keeping the id in `pending` retains the
 // refusal (isRevoked consults both) *and* the obligation.
+//
+// A session that took the place of this one is revoked with it: see deleteRow.
 func (m *DbSessionMediator) DeleteSession(id string) (bool, error) {
+	return m.deleteSession(id, 0)
+}
+
+func (m *DbSessionMediator) deleteSession(id string, hop int) (bool, error) {
 	if !validSessionId(id) {
 		// Nothing to revoke and nothing worth remembering under a key this long.
 		return false, nil
@@ -363,7 +398,7 @@ func (m *DbSessionMediator) DeleteSession(id string) (bool, error) {
 	// session it protects against rather than a fixed day.
 	retainUntil := m.revocationRetentionFor(id)
 
-	deleted, err := m.sessionRepo.DeleteById(id)
+	deleted, err := m.deleteRow(id, hop)
 
 	now := time.Now()
 	m.mu.Lock()
@@ -489,7 +524,7 @@ func (m *DbSessionMediator) retryPendingRevocation(id string) {
 		return
 	}
 
-	deleted, err := m.sessionRepo.DeleteById(id)
+	deleted, err := m.deleteRow(id, 0)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -20,14 +20,16 @@ import (
 	"time"
 
 	"github.com/joho/godotenv"
+	"github.com/spf13/viper"
+
 	"github.com/osbits/gorgany/v2"
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/osbits/gorgany/v2/command"
 	"github.com/osbits/gorgany/v2/config"
+	"github.com/osbits/gorgany/v2/internal/setting"
 	"github.com/osbits/gorgany/v2/job"
 	"github.com/osbits/gorgany/v2/log"
 	"github.com/osbits/gorgany/v2/service"
-	"github.com/spf13/viper"
 )
 
 var Application core.IApplication
@@ -111,7 +113,7 @@ type ServerTimeouts struct {
 // net/http reads it as no timeout.
 func ConfiguredServerTimeouts() ServerTimeouts {
 	orDefault := func(key string, fallback time.Duration) time.Duration {
-		if configured := viper.GetDuration(key); configured != 0 {
+		if configured := setting.Duration(key); configured != 0 {
 			return configured
 		}
 		return fallback
@@ -141,7 +143,7 @@ func newHTTPServer(addr string, handler http.Handler, timeouts ServerTimeouts) *
 // ShutdownTimeout is the configured ConfigShutdownTimeout, or DefaultShutdownTimeout when
 // that is unset or not positive.
 func ShutdownTimeout() time.Duration {
-	if configured := viper.GetDuration(ConfigShutdownTimeout); configured > 0 {
+	if configured := setting.Duration(ConfigShutdownTimeout); configured > 0 {
 		return configured
 	}
 	return DefaultShutdownTimeout

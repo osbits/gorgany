@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/osbits/gorgany/v2/db/orm"
@@ -160,6 +161,21 @@ func (r *DbSessionRepository) DeleteById(id string) (bool, error) {
 	return deleted, err
 }
 
+// deleteVersion removes the row only while it is the one that was read. See deleteRow.
+func (r *DbSessionRepository) deleteVersion(id string, version int64) (bool, error) {
+	deleted := false
+	err := r.withSession(writesSessions, func(session dbCore.ISession, _ string) error {
+		builder := session.Query().Delete((&DbSessionEntity{}).TableName()).
+			Where(&dbCore.BinaryCondition{Left: SessionColumnID, Operator: "=", Right: id}).
+			Where(&dbCore.BinaryCondition{Left: SessionColumnVersion, Operator: "=", Right: version})
+
+		result := session.Executor().Exec(context.Background(), builder)
+		deleted = result.Error == nil && result.RowsAffected > 0
+		return result.Error
+	})
+	return deleted, err
+}
+
 // SessionSweepBatchSize is how many rows one DELETE removes. See DeleteExpired.
 //
 // A variable rather than a constant so an operator with an unusual table can change it. The
@@ -186,11 +202,19 @@ var SessionSweepMaxBatches = 10_000
 // them, and this is what it returns for every dialect but SQL Server, so an engine the
 // repository cannot name keeps the statement it always ran.
 //
-// It is exported for two reasons: the portability check in e2e has to run this exact
-// statement against live Postgres and MySQL, and an app that prefers to sweep from its own
-// migration or cron can reuse it rather than writing a fourth version of it.
+// It is exported for an app that sweeps from its own migration or cron. DeleteExpired does not
+// run it any more: NOW() is the local time of the database, while MySQL keeps expiry without a
+// time zone, in the one the datasource writes (UTC unless its loc option says otherwise). On a
+// MySQL server ahead of that this statement deletes sessions that are still alive, five hours
+// of them at UTC+5. Use it there only if the two agree, or run the session:gc command.
 const BatchedExpiredDeleteSQL = `DELETE FROM sessions WHERE id IN ` +
 	`(SELECT id FROM (SELECT id FROM sessions WHERE expiry < NOW() LIMIT ?) AS batch)`
+
+// expiredBeforeDeleteSQL is BatchedExpiredDeleteSQL with the cut-off as a parameter, ahead of the
+// batch size. The driver writes it the way it wrote the expiry it is compared with, so neither
+// the time zone of the server nor the type of the column matters.
+const expiredBeforeDeleteSQL = `DELETE FROM sessions WHERE id IN ` +
+	`(SELECT id FROM (SELECT id FROM sessions WHERE expiry < ? LIMIT ?) AS batch)`
 
 // BatchedExpiredDeleteSQLServer is BatchedExpiredDeleteSQL for SQL Server.
 //
@@ -241,9 +265,8 @@ func BatchedExpiredDeleteSQLFor(dialect string) string {
 // enclosing transaction on purpose: the point is that each batch commits on its own, so a
 // sweep interrupted halfway keeps the work it already did.
 //
-// The statement is BatchedExpiredDeleteSQLFor the dialect the default datasource reports, so
-// a SQL Server default gets the T-SQL one. A datasource that does not report a dialect gets
-// the Postgres and MySQL statement, as every datasource did before SQL Server could be one.
+// A default datasource that reports SQL Server's dialect gets BatchedExpiredDeleteSQLServer.
+// Any other gets expiredBeforeDeleteSQL, the one that reports no dialect included.
 //
 // Each batch runs with context.Background(), and neither ISessionRepository nor
 // core.ISessionStorage takes a context, so stopping the scheduler does not interrupt a sweep
@@ -253,15 +276,18 @@ func BatchedExpiredDeleteSQLFor(dialect string) string {
 // which is left for a change of its own rather than added to one of them.
 func (r *DbSessionRepository) DeleteExpired() error {
 	return r.withSession(writesSessions, func(session dbCore.ISession, dialect string) error {
-		statement := BatchedExpiredDeleteSQLFor(dialect)
-
 		batch := SessionSweepBatchSize
 		if batch <= 0 {
 			batch = 1000
 		}
 
+		statement, args := expiredBeforeDeleteSQL, []any{time.Now(), batch}
+		if dialect == sqlServerDialect {
+			statement, args = BatchedExpiredDeleteSQLServer, []any{batch}
+		}
+
 		for i := 0; i < SessionSweepMaxBatches; i++ {
-			result := session.Executor().ExecRaw(context.Background(), statement, batch)
+			result := session.Executor().ExecRaw(context.Background(), statement, args...)
 			if result.Error != nil {
 				return result.Error
 			}

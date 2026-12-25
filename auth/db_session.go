@@ -3,7 +3,6 @@ package auth
 import (
 	"database/sql/driver"
 	"encoding/json"
-	"github.com/spf13/viper"
 	"sync"
 	"time"
 
@@ -655,15 +654,7 @@ type DbSessionStorage struct {
 }
 
 func NewDbSessionStorage(sessionLifetime time.Duration) *DbSessionStorage {
-	rotationInterval := viper.GetDuration("auth.session.rotationInterval")
-	if rotationInterval.Minutes() == 0 {
-		rotationInterval = 24 * time.Hour
-	}
-
-	activityTimeout := viper.GetDuration("auth.session.activityTimeout")
-	if activityTimeout.Minutes() == 0 {
-		activityTimeout = 30 * time.Minute
-	}
+	rotationInterval, activityTimeout := configuredSessionLimits()
 
 	storage := &DbSessionStorage{
 		sessionLifetime:         sessionLifetime,

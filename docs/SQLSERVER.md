@@ -800,8 +800,9 @@ DELETE TOP (?) FROM [sessions] WHERE [expiry] < SYSDATETIMEOFFSET()
 
 `SYSDATETIMEOFFSET()` carries its offset, so the sweep compares instants and the server's time
 zone does not matter. `auth.BatchedExpiredDeleteSQLFor(dialect)` returns the statement for a
-dialect name, for an app that sweeps from a job of its own. Postgres and MySQL keep
-`auth.BatchedExpiredDeleteSQL`.
+dialect name, for an app that sweeps from a job of its own. For Postgres and MySQL
+it is `auth.BatchedExpiredDeleteSQL`, which compares with `NOW()` and is only right on a MySQL
+server whose time zone is the datasource's. The sweep itself passes the time as a parameter there.
 
 Several replicas run every job, the sweep included. DEPLOYMENT.md, "More than one instance",
 gives SQL Server's lock for a job that must run once.
