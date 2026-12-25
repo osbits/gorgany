@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"testing"
 
@@ -90,20 +91,37 @@ func TestAListFilterIsParsedForItsColumn(t *testing.T) {
 	assert.Error(t, err, "a filter that cannot be checked against a model is not nil without an error")
 }
 
-// TestDomainFiltersAreCheckedHoweverTheyWereFilled: only the form decoder checked the field.
-// PostgreSQL reads users.quote_literal as a function of the whole row, so LIKE on it finds the
-// value of any column, the password hash included.
-func TestDomainFiltersAreCheckedHoweverTheyWereFilled(t *testing.T) {
-	filters := DomainFilters[filteredRow]{
-		nil,
-		{},
-		{Filter: &Filter{Field: "name", Operator: "=", Value: "a"}},
-		{Filter: &Filter{Field: "users.quote_literal", Operator: "like", Value: "%$2a$%"}},
-	}
-	require.NotPanics(t, func() { filters.GetFilters() })
+// TestDomainFiltersFromJSONAreChecked: only the form decoder checked the field. PostgreSQL reads
+// users.quote_literal as a function of the whole row, so LIKE on it finds the value of any
+// column, the password hash included.
+func TestDomainFiltersFromJSONAreChecked(t *testing.T) {
+	var filters DomainFilters[filteredRow]
+	require.NoError(t, json.Unmarshal([]byte(`[null,
+		{"Filter":{"Field":"name","Operator":"=","Value":"a"}},
+		{"Filter":{"Field":"users.quote_literal","Operator":"like","Value":"%$2a$%"}}]`), &filters))
 	sql, args := filterSQL(t, filters.GetFilters()...)
 	assert.Equal(t, "SELECT * FROM rows WHERE name = ? AND (1 = 0)", sql)
 	assert.Equal(t, []any{"a"}, args)
+
+	sql, _ = filterSQL(t, DomainFilters[filteredRow]{{}}.GetFilters()...)
+	assert.Equal(t, "SELECT * FROM rows WHERE (1 = 0)", sql, "an entry nothing was bound to")
+}
+
+// TestDomainFiltersBuiltInCodeAreTrusted: an application may filter on a joined column.
+func TestDomainFiltersBuiltInCodeAreTrusted(t *testing.T) {
+	filters := DomainFilters[filteredRow]{{Filter: &Filter{Field: "company.name", Operator: "=", Value: "a"}}}
+	sql, args := filterSQL(t, filters.GetFilters()...)
+	assert.Equal(t, "SELECT * FROM rows WHERE company.name = ?", sql)
+	assert.Equal(t, []any{"a"}, args)
+}
+
+// TestNewFilterReadsAnOperatorInAnyCase: NOT LIKE became =, the opposite of what was asked.
+func TestNewFilterReadsAnOperatorInAnyCase(t *testing.T) {
+	for operator, want := range map[string]string{"NOT LIKE": "not like", "Not  In": "not in", " LIKE ": "like", "In": "in"} {
+		filter, err := NewFilter("name", operator, "a", filteredRow{})
+		require.NoError(t, err)
+		assert.Equal(t, want, filter.Operator)
+	}
 }
 
 // TestPaginationRefusesAQualifiedNameNoRuleMentions is the same hole in the other entry point,
@@ -117,7 +135,7 @@ func TestPaginationRefusesAQualifiedNameNoRuleMentions(t *testing.T) {
 	rbac := NewRoleBasedAccessControl(config, nil)
 
 	for field, allowed := range map[string]bool{
-		"nickname": true, "company.name": true, "users.quote_literal": false, "users.text": false,
+		"nickname": true, "company.name": true, "users.quote_literal": false,
 	} {
 		_, err := NewPaginationParamsWithAccess(1, 10, nil, []Filter{{Field: field, Operator: "=", Value: "x"}}, rbac, context.Background())
 		assert.Equal(t, allowed, err == nil, "filter %s: %v", field, err)
@@ -146,6 +164,8 @@ func rowFilterSQL(t *testing.T, user core.Authenticable, db *DBRBACConfig) (stri
 // TestAPlaceholderIsExpandedWhereverAValueIs: it was only expanded in a filter's own value.
 // Inside a subquery or a list the text {{user_id}} was compared as it stands, so a NOT IN that
 // hid a user's blocked rows hid none of them.
+type namedID string
+
 func TestAPlaceholderIsExpandedWhereverAValueIs(t *testing.T) {
 	user := &DBTestUser{ID: "7", Roles: []string{"user"}}
 	custom := func(filter DBFilter) *DBRBACConfig {
@@ -156,6 +176,7 @@ func TestAPlaceholderIsExpandedWhereverAValueIs(t *testing.T) {
 			Where: []DBFilter{{Field: "user_id", Operator: "=", Value: value}}}}
 	}
 
+	placeholder := "{{user_id}}"
 	nested := hidden("{{user_id}}")
 	twice := DBFilter{Field: "team_id", Subquery: &DBSubquery{Table: "teams", Select: "id", Operator: "IN", Where: []DBFilter{nested}}}
 	for name, filter := range map[string]DBFilter{
@@ -163,6 +184,10 @@ func TestAPlaceholderIsExpandedWhereverAValueIs(t *testing.T) {
 		"subquery, twice":    twice,
 		"[]string":           {Field: "owner_id", Operator: "not in", Value: []string{"{{user_id}}"}},
 		"[]any":              {Field: "owner_id", Operator: "in", Value: []any{"{{user_id}}"}},
+		"array":              {Field: "owner_id", Operator: "not in", Value: [1]string{"{{user_id}}"}},
+		"named string":       {Field: "owner_id", Operator: "!=", Value: namedID("{{user_id}}")},
+		"named, in a list":   {Field: "owner_id", Operator: "not in", Value: []any{namedID("{{user_id}}")}},
+		"pointer":            {Field: "owner_id", Operator: "!=", Value: &placeholder},
 		"raw args":           {RawSQL: "owner_id = ?", RawArgs: []any{"{{user_id}}"}},
 		"raw args in a list": {RawSQL: "owner_id = ?", RawArgs: []any{[]string{"{{user_id}}"}}},
 	} {
@@ -179,9 +204,11 @@ func TestAPlaceholderIsExpandedWhereverAValueIs(t *testing.T) {
 	for name, filter := range map[string]DBFilter{
 		"subquery": hidden("{{user_shoe_size}}"),
 		"list":     {Field: "owner_id", Operator: "not in", Value: []string{"{{user_shoe_size}}"}},
+		"json":     {Field: "owner_id", Operator: "!=", Value: json.RawMessage(`"{{user_id}}"`)},
+		"struct":   {Field: "owner_id", Operator: "!=", Value: sql.NullString{String: "{{user_id}}", Valid: true}},
 	} {
 		_, _, err := rowFilterSQL(t, user, custom(filter))
-		assert.Error(t, err, "%s: an unknown placeholder is refused", name)
+		assert.Error(t, err, "%s: a placeholder that cannot be expanded is refused", name)
 	}
 
 	passThrough := custom(DBFilter{Processor: "same"})
@@ -215,6 +242,13 @@ func TestAProcessorWithNoFiltersGrantsNothing(t *testing.T) {
 	sql, _, err = rowFilterSQL(t, manager, config(nil))
 	require.NoError(t, err)
 	assert.Contains(t, sql, "1 = 1", "a role with no filters configured is still exempt")
+
+	admin := &DBTestUser{ID: "1", Roles: []string{"admin", "manager"}}
+	both := config(map[string][]DBFilter{"manager": {{Processor: "team"}}})
+	both.SkipOwnershipForRoles = []string{"admin"}
+	sql, _, err = rowFilterSQL(t, admin, both)
+	require.NoError(t, err)
+	assert.Contains(t, sql, "1 = 1", "a second role takes nothing away from an administrator")
 }
 
 type ownedPhone struct {

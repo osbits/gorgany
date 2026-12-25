@@ -5,14 +5,66 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"sync"
 	"unsafe"
 
 	"github.com/osbits/gorgany/v2/app/core"
 )
 
-// maxNestedDepth is how deep a DTO may nest. encoding/json starts looking for a pointer cycle
-// at the same depth, so only a value it would refuse as well gets here.
-const maxNestedDepth = 1000
+// untrackedDepth is how deep a value may nest before what it points to is remembered, to find
+// one that contains itself. encoding/json starts at the same depth.
+const untrackedDepth = 1000
+
+// nesting is the way from a value down to the one being looked at.
+type nesting struct {
+	depth int
+	seen  map[nestedValue]struct{}
+}
+
+type nestedValue struct {
+	typ     reflect.Type
+	pointer uintptr
+	length  int
+}
+
+// enter steps into v, and fails when v is already on the way down to itself. The value it
+// returns goes to leave.
+func (n *nesting) enter(v reflect.Value) (nestedValue, error) {
+	n.depth++
+	if n.depth <= untrackedDepth {
+		return nestedValue{}, nil
+	}
+
+	entered := nestedValue{typ: v.Type()}
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Map:
+		entered.pointer = v.Pointer()
+	case reflect.Slice:
+		entered.pointer, entered.length = v.Pointer(), v.Len()
+	case reflect.Struct:
+		if v.CanAddr() {
+			entered.pointer = v.UnsafeAddr()
+		}
+	}
+	if entered.pointer == 0 {
+		return nestedValue{}, nil
+	}
+	if _, again := n.seen[entered]; again {
+		return nestedValue{}, errors.New("dto: a cycle: " + v.Type().String() + " contains itself")
+	}
+	if n.seen == nil {
+		n.seen = make(map[nestedValue]struct{})
+	}
+	n.seen[entered] = struct{}{}
+	return entered, nil
+}
+
+func (n *nesting) leave(entered nestedValue) {
+	n.depth--
+	if entered.pointer != 0 {
+		delete(n.seen, entered)
+	}
+}
 
 var (
 	limitedFieldsType = reflect.TypeFor[core.LimitedFieldsMarshaller]()
@@ -27,26 +79,28 @@ var (
 // v is a copy the caller owns, and must be addressable. What it points to is copied before it
 // is changed, so the application's values are never touched. inPlace says whether encoding/json
 // will find v addressable too; see marshalsItself.
-func restrictChildren(v reflect.Value, inPlace bool, depth int) error {
+func restrictChildren(v reflect.Value, inPlace bool, path *nesting) error {
 	for i := 0; i < v.NumField(); i++ {
 		field := v.Type().Field(i)
 		if !isMarshalled(field) {
 			continue
 		}
-		if err := restrictNested(v.Field(i), inPlace, depth+1); err != nil {
+		if err := restrictNested(v.Field(i), inPlace, path); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func restrictNested(v reflect.Value, inPlace bool, depth int) error {
+func restrictNested(v reflect.Value, inPlace bool, path *nesting) error {
 	if !mayHoldDto(v.Type()) {
 		return nil
 	}
-	if depth > maxNestedDepth {
-		return errNestedTooDeep(v.Type())
+	entered, err := path.enter(v)
+	if err != nil {
+		return err
 	}
+	defer path.leave(entered)
 	v = settable(v)
 
 	switch v.Kind() {
@@ -56,9 +110,11 @@ func restrictNested(v reflect.Value, inPlace bool, depth int) error {
 			return nil
 		}
 		if isLimited(v.Type()) {
-			zeroFieldsNotIn(v, allowedFieldsOf(v))
+			if err := zeroFieldsNotIn(v, allowedFieldsOf(v)); err != nil {
+				return err
+			}
 		}
-		return restrictChildren(v, inPlace, depth)
+		return restrictChildren(v, inPlace, path)
 
 	case reflect.Pointer:
 		if v.IsNil() || marshalsItself(v.Type().Elem(), true) {
@@ -66,7 +122,7 @@ func restrictNested(v reflect.Value, inPlace bool, depth int) error {
 		}
 		copied := reflect.New(v.Type().Elem())
 		copied.Elem().Set(v.Elem())
-		if err := restrictNested(copied.Elem(), true, depth+1); err != nil {
+		if err := restrictNested(copied.Elem(), true, path); err != nil {
 			return err
 		}
 		v.Set(copied.Convert(v.Type()))
@@ -77,7 +133,7 @@ func restrictNested(v reflect.Value, inPlace bool, depth int) error {
 		}
 		copied := reflect.New(v.Elem().Type()).Elem()
 		copied.Set(v.Elem())
-		if err := restrictNested(copied, false, depth+1); err != nil {
+		if err := restrictNested(copied, false, path); err != nil {
 			return err
 		}
 		v.Set(copied)
@@ -89,7 +145,7 @@ func restrictNested(v reflect.Value, inPlace bool, depth int) error {
 		copied := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
 		reflect.Copy(copied, v)
 		for i := 0; i < copied.Len(); i++ {
-			if err := restrictNested(copied.Index(i), true, depth+1); err != nil {
+			if err := restrictNested(copied.Index(i), true, path); err != nil {
 				return err
 			}
 		}
@@ -100,7 +156,7 @@ func restrictNested(v reflect.Value, inPlace bool, depth int) error {
 			return nil
 		}
 		for i := 0; i < v.Len(); i++ {
-			if err := restrictNested(v.Index(i), inPlace, depth+1); err != nil {
+			if err := restrictNested(v.Index(i), inPlace, path); err != nil {
 				return err
 			}
 		}
@@ -113,7 +169,7 @@ func restrictNested(v reflect.Value, inPlace bool, depth int) error {
 		for entries := v.MapRange(); entries.Next(); {
 			value := reflect.New(v.Type().Elem()).Elem()
 			value.Set(entries.Value())
-			if err := restrictNested(value, false, depth+1); err != nil {
+			if err := restrictNested(value, false, path); err != nil {
 				return err
 			}
 			copied.SetMapIndex(entries.Key(), value)
@@ -126,10 +182,10 @@ func restrictNested(v reflect.Value, inPlace bool, depth int) error {
 // zeroFieldsNotIn zeroes the fields of the struct v that allowed does not name, under the
 // envelope's rules (ApiReturnObject): naming an embedded struct admits all of it, a plain
 // embed is otherwise held to the outer list field by field, and an embed with a list of its
-// own answers to that one.
-func zeroFieldsNotIn(v reflect.Value, allowed []string) {
+// own answers to that one. An embed with a name in its json tag is a field like any other.
+func zeroFieldsNotIn(v reflect.Value, allowed []string) error {
 	if allowsEveryField(allowed) {
-		return
+		return nil
 	}
 
 	for i := 0; i < v.NumField(); i++ {
@@ -142,21 +198,66 @@ func zeroFieldsNotIn(v reflect.Value, allowed []string) {
 		if embedded.Kind() == reflect.Pointer {
 			embedded = embedded.Elem()
 		}
-		if field.Anonymous && embedded.Kind() == reflect.Struct && !marshalsItself(embedded, true) {
+		if field.Anonymous && !parseJSONTag(field).HasName &&
+			embedded.Kind() == reflect.Struct && !marshalsItself(embedded, true) {
 			switch {
 			case isLimited(embedded):
 			case value.Kind() == reflect.Struct:
-				zeroFieldsNotIn(value, allowed)
+				if err := zeroFieldsNotIn(value, allowed); err != nil {
+					return err
+				}
 			case !value.IsNil():
 				copied := reflect.New(embedded)
 				copied.Elem().Set(value.Elem())
-				zeroFieldsNotIn(copied.Elem(), allowed)
+				if err := zeroFieldsNotIn(copied.Elem(), allowed); err != nil {
+					return err
+				}
 				value.Set(copied.Convert(value.Type()))
 			}
 			continue
 		}
+		if !zeroIsWritable(field) {
+			return &noZeroValueError{v.Type(), field.Name}
+		}
 		value.SetZero()
 	}
+	return nil
+}
+
+// noZeroValueError is a hidden field that cannot be written as its zero value.
+type noZeroValueError struct {
+	dto   reflect.Type
+	field string
+}
+
+func (e *noZeroValueError) Error() string {
+	return "dto: " + e.dto.String() + " hides " + e.field + ", whose zero value encoding/json cannot write"
+}
+
+type fieldShape struct {
+	typ reflect.Type
+	tag reflect.StructTag
+}
+
+var writableZeros sync.Map // fieldShape to bool
+
+// zeroIsWritable reports whether encoding/json can write a field that holds its zero value. An
+// enum whose MarshalText refuses a value it does not know cannot be.
+func zeroIsWritable(field reflect.StructField) (writable bool) {
+	shape := fieldShape{field.Type, field.Tag}
+	if known, ok := writableZeros.Load(shape); ok {
+		return known.(bool)
+	}
+	defer func() {
+		if recover() != nil {
+			writable = false
+		}
+		writableZeros.Store(shape, writable)
+	}()
+
+	alone := reflect.StructOf([]reflect.StructField{{Name: "Field", Type: field.Type, Tag: field.Tag}})
+	_, err := json.Marshal(reflect.New(alone).Interface())
+	return err == nil
 }
 
 // allowedFieldsOf asks the struct v for its list. A list that cannot be had allows nothing:
@@ -202,14 +303,10 @@ func settable(v reflect.Value) reflect.Value {
 func restricted(v reflect.Value) (any, error) {
 	copied := reflect.New(v.Type()).Elem()
 	copied.Set(v)
-	if err := restrictNested(copied, false, 0); err != nil {
+	if err := restrictNested(copied, false, &nesting{}); err != nil {
 		return nil, err
 	}
 	return copied.Interface(), nil
-}
-
-func errNestedTooDeep(t reflect.Type) error {
-	return errors.New("dto: nested too deeply, or a cycle: " + t.String())
 }
 
 // isMarshalled reports whether encoding/json looks at a field: an exported one, or an embedded

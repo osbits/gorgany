@@ -111,7 +111,7 @@ func marshalReadableFields(dto interface{}, readableFields []string) ([]byte, er
 	copyReadableFields(dto, newDto.Interface(), readableFields)
 
 	// The fields of a DTO nested in this one answer to its own AllowedFields.
-	if err := restrictChildren(newDto.Elem(), true, 0); err != nil {
+	if err := restrictChildren(newDto.Elem(), true, &nesting{}); err != nil {
 		return nil, err
 	}
 

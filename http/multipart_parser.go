@@ -401,7 +401,7 @@ func (p *MultipartParser) setSlice(field reflect.Value, key string, value interf
 		// Create a new element of the correct type
 		rv := reflect.New(elementType).Elem()
 		if err := p.processValue(rv.Addr().Interface(), reflectedValue.Index(i).Interface(), ""); err != nil {
-			return fmt.Errorf("failed to process slice element: %w", err)
+			return sliceElementError(key, err)
 		}
 		newSlice = reflect.Append(newSlice, rv)
 	}

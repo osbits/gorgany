@@ -46,6 +46,24 @@ func fieldParseError(field string, err error) error {
 	return newValidationError(sanitizeFieldName(field), "%s", err.Error())
 }
 
+// sliceElementError is the error of a list one of whose elements could not be bound.
+//
+// Validation errors are returned as they are, under the name of the list when they have none.
+// Catch goes by the type of the error, so wrapped in another one a client's mistake in a JSON
+// body was answered with a 500.
+func sliceElementError(list string, err error) error {
+	var nested *error2.ValidationErrors
+	if !errors.As(err, &nested) || nested == nil {
+		return fmt.Errorf("failed to process slice element: %w", err)
+	}
+	for i := range *nested {
+		if (*nested)[i].Field == "" {
+			(*nested)[i].Field = sanitizeFieldName(list)
+		}
+	}
+	return nested
+}
+
 // isTimeLikeType reports whether t is time.Time or a struct that directly contains/embeds a time.Time field
 func isTimeLikeType(t reflect.Type) (bool, int, bool) {
 	// returns: ok, fieldIndex, directTime
@@ -157,6 +175,12 @@ type objectBinder interface {
 // bindObject hands value to a field that is an objectBinder, and reports whether it was one.
 func bindObject(field reflect.Value, key string, value any) (bool, error) {
 	object, ok := value.(map[string]any)
+	if form, isForm := value.(map[string]string); isForm { // filters[0][field]=…
+		object, ok = make(map[string]any, len(form)), true
+		for name, text := range form {
+			object[name] = text
+		}
+	}
 	if !ok || !field.CanAddr() || !field.Addr().CanInterface() {
 		return false, nil
 	}

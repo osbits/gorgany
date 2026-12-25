@@ -27,6 +27,7 @@ import (
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/osbits/gorgany/v2/decoder"
 	"github.com/osbits/gorgany/v2/model"
+	"github.com/osbits/gorgany/v2/service/dto"
 )
 
 // ResponseWriterWrapper adapts the http.ResponseWriter the server handed us so the framework
@@ -592,10 +593,22 @@ func (s *HTTPResponseScope) Text(b string, c int) {
 	s.W.WriteHeader(c)
 	s.W.Write([]byte(b))
 }
+
+// JSON writes v with the status c. A value that cannot be encoded is logged and answered with a
+// 500: the status used to be sent first and the error dropped, so the client got a success with
+// an empty body.
 func (s *HTTPResponseScope) JSON(v interface{}, c int) {
+	var body bytes.Buffer
+	if err := json.NewEncoder(&body).Encode(v); err != nil {
+		err2.PrintError(fmt.Errorf("cannot encode the JSON response: %w", err))
+		c = core.InternalErrorHttpStatus.Status
+		body.Reset()
+		_ = json.NewEncoder(&body).Encode(
+			dto.ReturnObject(nil, core.InternalErrorHttpStatus, "Oops... Internal error."))
+	}
 	s.SetHeader("Content-Type", "application/json; charset=utf-8")
 	s.W.WriteHeader(c)
-	json.NewEncoder(s.W).Encode(v)
+	_, _ = s.W.Write(body.Bytes())
 }
 func (s *HTTPResponseScope) Bytes(b []byte, c int) {
 	s.W.WriteHeader(c)

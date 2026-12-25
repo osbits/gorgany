@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -20,23 +21,22 @@ import (
 // DomainFilters is used to domain`s filter, it`s validated according fields in domain
 type DomainFilters[T any] []*DomainFilter[T]
 
-// GetFilters returns the filters. A nil entry, which a request can leave in the list, is skipped.
+// GetFilters returns the filters. A null in a request leaves a nil entry in the list, which is
+// skipped. An entry that no filter was bound to comes back empty, and an empty filter matches
+// no row: see Filter.ApplyToQueryBuilder.
 //
-// NewFilter checks a filter's field against the domain, and not everything that fills in this
-// struct goes through it. So the field is checked here as well, and a filter on anything else
-// comes back with no operator, which matches no row: see Filter.ApplyToQueryBuilder.
+// The filters a request sends were checked against the domain when they were bound. One the
+// application adds is its own, and may name the column of a joined table.
 func (thiz DomainFilters[T]) GetFilters() []Filter {
 	filters := make([]Filter, 0)
 	for _, filter := range thiz {
-		if filter == nil || filter.Filter == nil {
-			continue
+		switch {
+		case filter == nil:
+		case filter.Filter == nil:
+			filters = append(filters, Filter{})
+		default:
+			filters = append(filters, *filter.Filter)
 		}
-		checked := *filter.Filter
-		var domain T
-		if sc := cache.GetDomainSchemeCache().ParseDomain(domain); sc == nil || sc.LookUpField(checked.Field) == nil {
-			checked = Filter{Field: checked.Field}
-		}
-		filters = append(filters, checked)
 	}
 	return filters
 }
@@ -80,6 +80,23 @@ func (thiz *DomainFilter[T]) BindRequestObject(object map[string]any) error {
 		return err
 	}
 	thiz.Filter = filter
+	return nil
+}
+
+// UnmarshalJSON checks the field of a filter that is decoded with encoding/json. One on anything
+// but a column of the domain is left without an operator, and matches no row.
+func (thiz *DomainFilter[T]) UnmarshalJSON(data []byte) error {
+	var decoded struct{ Filter *Filter }
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	thiz.Filter = decoded.Filter
+	if thiz.Filter != nil {
+		var domain T
+		if sc := cache.GetDomainSchemeCache().ParseDomain(domain); sc == nil || sc.LookUpField(thiz.Filter.Field) == nil {
+			thiz.Filter = &Filter{Field: thiz.Filter.Field}
+		}
+	}
 	return nil
 }
 
@@ -164,6 +181,7 @@ func newFilter(field string, operator string, value any, domain any) (*Filter, e
 		return nil, fmt.Errorf("Filter: Field is required")
 	}
 
+	operator = strings.ToLower(strings.Join(strings.Fields(operator), " "))
 	if operator == "" || (operator != "=" && operator != "!=" && operator != "like" && operator != "not like" &&
 		operator != "in" && operator != "not in" && operator != ">" && operator != ">=" && operator != "<" && operator != "<=") {
 		operator = "="

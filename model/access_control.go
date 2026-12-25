@@ -1695,14 +1695,12 @@ func (rbac *RoleBasedAccessControl) GenerateDBFilters(ctx context.Context, opera
 
 	// Generate role-based custom filters. A guest's filters come from the guest role's own
 	// bucket and nowhere else — see canUseDBLevelRBAC.
-	hasRoleFilters := false
 	if len(rbac.config.DBRBAC.CustomFilters) > 0 {
 		for _, userRole := range userCache.roles {
 			roleFilters, exists := rbac.customFiltersFor(userRole)
 			if !exists {
 				continue
 			}
-			hasRoleFilters = hasRoleFilters || len(roleFilters) > 0
 			for _, filter := range roleFilters {
 				// A processor is named by Processor. It used to be looked up by Field, which
 				// meant a caller had to put a processor name into the column slot — and every
@@ -1764,23 +1762,20 @@ func (rbac *RoleBasedAccessControl) GenerateDBFilters(ctx context.Context, opera
 	// A guest with no filters configured for it now gets the same answer as anybody else with
 	// none: nothing.
 	if len(filters) == 0 {
+		// Exempt from ownership is not exempt from the role's own filters. A processor that
+		// returned none, for a manager of no team, used to open every team's rows. One that
+		// means "no restriction" says so with RawSQL: "1 = 1". A role that is exempt and has no
+		// filters configured has full access, whatever other roles the user has besides.
 		hasFullAccessRole := false
 		for _, userRole := range userCache.roles {
-			for _, skipRole := range rbac.config.DBRBAC.SkipOwnershipForRoles {
-				if strings.EqualFold(userRole, skipRole) {
-					hasFullAccessRole = true
-					break
-				}
-			}
-			if hasFullAccessRole {
+			roleFilters, _ := rbac.customFiltersFor(userRole)
+			if len(roleFilters) == 0 && containsFold(rbac.config.DBRBAC.SkipOwnershipForRoles, userRole) {
+				hasFullAccessRole = true
 				break
 			}
 		}
 
-		// Exempt from ownership is not exempt from the role's own filters. A processor that
-		// returned none, for a manager of no team, used to open every team's rows. One that
-		// means "no restriction" says so with RawSQL: "1 = 1".
-		if hasFullAccessRole && !hasRoleFilters {
+		if hasFullAccessRole {
 			filters = append(filters, fullAccessDBFilter())
 		} else {
 			filters = append(filters, noAccessDBFilter())
@@ -1895,40 +1890,85 @@ func (rbac *RoleBasedAccessControl) processFilterWithUserContext(
 	return processedFilter, nil
 }
 
-// substituteInValue substitutes the placeholders in a string, or in each string of a list. The
-// list is copied: it belongs to the configuration, which every request shares.
+// substituteInValue substitutes the placeholders in a filter's value: a string of any type, or
+// each one in a list or behind a pointer. What holds them is copied, because it belongs to the
+// configuration, which every request shares.
 func (rbac *RoleBasedAccessControl) substituteInValue(value any, user core.Authenticable) (any, error) {
-	if text, ok := value.(string); ok {
-		return rbac.substituteUserContext(text, user)
+	if value == nil {
+		return nil, nil
 	}
+	substituted, err := rbac.substituteIn(reflect.ValueOf(value), user)
+	if err != nil {
+		return nil, err
+	}
+	return substituted.Interface(), nil
+}
 
-	list := reflect.ValueOf(value)
-	if list.Kind() != reflect.Slice || list.IsNil() ||
-		list.Type().Elem().Kind() != reflect.String && list.Type().Elem().Kind() != reflect.Interface {
-		return value, nil
-	}
-	copied := reflect.MakeSlice(list.Type(), list.Len(), list.Len())
-	reflect.Copy(copied, list)
-	for i := 0; i < copied.Len(); i++ {
-		item := copied.Index(i)
-		if item.Kind() == reflect.String {
-			text, err := rbac.substituteUserContext(item.String(), user)
-			if err != nil {
-				return nil, err
+func (rbac *RoleBasedAccessControl) substituteIn(value reflect.Value, user core.Authenticable) (reflect.Value, error) {
+	switch value.Kind() {
+	case reflect.String:
+		text, err := rbac.substituteUserContext(value.String(), user)
+		if err != nil || text == value.String() {
+			return value, err
+		}
+		copied := reflect.New(value.Type()).Elem()
+		copied.SetString(text)
+		return copied, nil
+
+	case reflect.Interface:
+		if value.IsNil() {
+			return value, nil
+		}
+		return rbac.substituteIn(value.Elem(), user)
+
+	case reflect.Pointer:
+		if value.IsNil() {
+			return value, nil
+		}
+		pointee, err := rbac.substituteIn(value.Elem(), user)
+		if err != nil || value.Type().Elem().Kind() == reflect.Struct { // a *time.Time, say
+			return value, err
+		}
+		copied := reflect.New(value.Type().Elem())
+		copied.Elem().Set(pointee)
+		return copied.Convert(value.Type()), nil
+
+	case reflect.Slice, reflect.Array:
+		switch value.Type().Elem().Kind() {
+		case reflect.String, reflect.Interface, reflect.Pointer, reflect.Slice, reflect.Array, reflect.Struct, reflect.Map:
+		case reflect.Uint8:
+			// Bytes are a value of some format, JSON for one, that an attribute could break
+			// out of. An array of them is an id, which holds no text.
+			if value.Kind() == reflect.Slice && unexpandedPlaceholder.Match(value.Bytes()) {
+				return value, fmt.Errorf("a placeholder cannot be expanded inside a %s; use a string", value.Type())
 			}
-			item.SetString(text)
-			continue
+			return value, nil
+		default:
+			return value, nil
 		}
-		if item.IsNil() {
-			continue
+		if value.Kind() == reflect.Slice && value.IsNil() {
+			return value, nil
 		}
-		substituted, err := rbac.substituteInValue(item.Interface(), user)
-		if err != nil {
-			return nil, err
+
+		copied := reflect.New(value.Type()).Elem()
+		if value.Kind() == reflect.Slice {
+			copied.Set(reflect.MakeSlice(value.Type(), value.Len(), value.Len()))
 		}
-		item.Set(reflect.ValueOf(substituted))
+		for i := 0; i < value.Len(); i++ {
+			item, err := rbac.substituteIn(value.Index(i), user)
+			if err != nil {
+				return value, err
+			}
+			copied.Index(i).Set(item)
+		}
+		return copied, nil
+
+	case reflect.Struct, reflect.Map:
+		if match := unexpandedPlaceholder.FindString(fmt.Sprintf("%+v", value.Interface())); match != "" {
+			return value, fmt.Errorf("%s cannot be expanded inside a %s; use a string", match, value.Type())
+		}
 	}
-	return copied.Interface(), nil
+	return value, nil
 }
 
 // substituteUserContext replaces the placeholders in one value with the caller's attributes.

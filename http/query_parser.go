@@ -159,7 +159,7 @@ func (p *QueryParser) setSlice(field reflect.Value, key string, value interface{
 	for i := 0; i < sliceLen; i++ {
 		rv := reflect.New(elementType).Elem()
 		if err := p.processValue(rv.Addr().Interface(), reflectedValue.Index(i).Interface(), ""); err != nil {
-			return fmt.Errorf("failed to process slice element: %w", err)
+			return sliceElementError(key, err)
 		}
 		newSlice = reflect.Append(newSlice, rv)
 	}

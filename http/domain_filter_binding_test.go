@@ -3,12 +3,14 @@ package http
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	error2 "github.com/osbits/gorgany/v2/err"
 	"github.com/osbits/gorgany/v2/model"
 )
 
@@ -56,10 +58,45 @@ func TestAJSONBodyCannotFilterOnAnythingButAColumn(t *testing.T) {
 		`{}`,
 	} {
 		_, err := parse(body)
-		assert.Error(t, err, body)
+		var refused *error2.ValidationErrors
+		require.IsType(t, refused, err, "%s: Catch goes by the type, and answers anything else with a 500", body)
+		assert.Equal(t, "filters", (*err.(*error2.ValidationErrors))[0].Field, body)
 	}
 
 	dest, err := parse(`null`)
 	require.NoError(t, err)
 	assert.Empty(t, dest.Filters.GetFilters())
+}
+
+// TestAFormFilterIsBound: a form's filters[0][field]=name arrives as a map of strings, which the
+// multipart parser passed over without an error. The filter was gone, and the query matched
+// every row.
+func TestAFormFilterIsBound(t *testing.T) {
+	form := func(field string) map[string]any {
+		return map[string]any{"filters[0][field]": field, "filters[0][operator]": "NOT LIKE", "filters[0][value]": "a%"}
+	}
+	query := func(field string) *http.Request {
+		values := url.Values{}
+		for key, value := range form(field) {
+			values.Set(key, value.(string))
+		}
+		return httptest.NewRequest(http.MethodGet, "/?"+values.Encode(), nil)
+	}
+
+	for name, parse := range map[string]func(field string, dest *searchRows) error{
+		"multipart": func(field string, dest *searchRows) error {
+			message, _ := newTestMessage(t, createMultipartForm(t, form(field), nil))
+			return (&MultipartParser{message: message}).Parse(dest)
+		},
+		"query": func(field string, dest *searchRows) error {
+			message, _ := newTestMessage(t, query(field))
+			return (&QueryParser{message: message}).Parse(dest)
+		},
+	} {
+		var dest searchRows
+		require.NoError(t, parse("name", &dest), name)
+		assert.Equal(t, []model.Filter{{Field: "name", Operator: "not like", Value: "a%"}}, dest.Filters.GetFilters(), name)
+
+		assert.Error(t, parse("users.quote_literal", &searchRows{}), name)
+	}
 }
