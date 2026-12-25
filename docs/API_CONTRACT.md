@@ -130,7 +130,7 @@ What each status means, so that every operation documents it the same way:
 | 404 | `NOT_FOUND` | No such route, or no such entity |
 | 405 | `METHOD_NOT_ALLOWED` | The path exists, but not for this method. The `Allow` header lists the methods it accepts |
 | 422 | `VALIDATION` | The body parsed but failed validation, or a path or query parameter did not convert to the handler's parameter type (a path parameter is reported with the field `GeneralError`). `errors` holds `ValidationError`s ([VALIDATION.md](VALIDATION.md)) |
-| 500 | `INTERNAL_ERROR` | Anything unclassified. Under `MODE=prod`, an error routed to the default handler carries only a generic message. A panic with a non-error value puts that value's text in `errors`, and an error handler that itself panics puts the original error's `Error()` text there. Both happen in every mode, so handlers panic with `error` values only, and error handlers must not panic |
+| 500 | `INTERNAL_ERROR` | Anything unclassified. `errors` carries only a generic message, and the log the error with its stack trace. Under `MODE=dev` the answer holds the text of the error or the panic too. Without `MODE` that was so before v2.10.0, and a panic with a string was answered with that string in every mode before v2.8.1 |
 
 **Filters answer before routing.** Behind a CSRF filter, such as the template's on `/api/**`,
 a POST, PUT, PATCH or DELETE without a valid token gets `403` even when the path does not

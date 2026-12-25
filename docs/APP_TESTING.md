@@ -321,9 +321,8 @@ checks it can make, in `security_test.go` and `platform_test.go`.
   - security headers present;
   - 400 for a body over `http.security.body.maxRequestBytes`: a parse error, never a 500 and
     never a hang. The framework answers 400 here, not 413;
-  - no internal error text in a 500 under `MODE=prod`. This holds only for errors routed to the
-    default handler. A handler that panics with a string puts the string in the response in
-    every mode.
+  - no internal error text in a 500 under `MODE=prod`, for a returned error and for a panic with
+    a string. Before v2.8.1 the string was in the response in every mode.
 
 ## In CI
 

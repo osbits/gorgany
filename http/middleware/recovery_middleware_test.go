@@ -38,6 +38,7 @@ func TestRecoveryTurnsAPanicIntoAResponse(t *testing.T) {
 
 // TestRecoveryEmitsTheStandardEnvelopeForANonError
 func TestRecoveryEmitsTheStandardEnvelopeForANonError(t *testing.T) {
+	t.Setenv("MODE", "dev") // The answer holds the text of the panic in no other mode.
 	withErrorHandlers(t, map[string]core.ErrorHandler{})
 
 	message := newMessage(http.MethodGet, "/boom", nil)
@@ -101,6 +102,7 @@ func TestRecoveryFallsBackToTheDefaultHandlerForAnUnregisteredError(t *testing.T
 // TestRecoverySurvivesAPanickingErrorHandler: a handler blowing up must not take
 // the connection down with it.
 func TestRecoverySurvivesAPanickingErrorHandler(t *testing.T) {
+	t.Setenv("MODE", "dev") // The answer holds the text of the panic in no other mode.
 	withErrorHandlers(t, map[string]core.ErrorHandler{
 		"Default": func(error, core.HttpMessage) { panic("handler is broken too") },
 	})

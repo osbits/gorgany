@@ -23,6 +23,7 @@ func TestAPanicsTextStaysOnTheServerInProduction(t *testing.T) {
 	}{
 		"a string":                 {map[string]core.ErrorHandler{}, "dsn postgres://app:SECRET@db"},
 		"an error, handler panics": {brokenHandler, errors.New("dsn postgres://app:SECRET@db")},
+		"an error":                 {map[string]core.ErrorHandler{}, errors.New("dsn postgres://app:SECRET@db")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			withErrorHandlers(t, test.handlers)
@@ -33,10 +34,11 @@ func TestAPanicsTextStaysOnTheServerInProduction(t *testing.T) {
 				assert.Equal(t, http.StatusInternalServerError, message.recorded.Status)
 				body, err := envelope(message.recorded.Body)
 				require.NoError(t, err)
-				return fmt.Sprintf("%v", body["errors"])
+				return fmt.Sprint(body["errors"], message.recorded.Text)
 			}
 
 			assert.NotContains(t, answer("prod"), "SECRET")
+			assert.NotContains(t, answer(""), "SECRET", "nobody chose a mode")
 			assert.Contains(t, answer("dev"), "SECRET", "development still shows it")
 		})
 	}

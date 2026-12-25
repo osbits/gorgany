@@ -79,7 +79,7 @@ CMD ["/app/app"]
 | The empty `/app/.env` | `app.Run()` panics when `./.env` is missing. godotenv never overrides a variable that is already set, so the orchestrator's environment wins over the file |
 | `scratch`, `USER 65532` | No shell, no package manager, no root. Zone data comes from `time/tzdata` in the binaries; CA certificates are copied in |
 | The two `--chown` copies | Only `resource/temp` (upload temp copies) and `resource/public/storage` are writable. The framework writes a stored upload to `resource/public/<p>`, where `p` is the path the app passes to `File.Write`, so every `p` starts with `storage/`. An empty named volume mounted there takes this owner, so the non-root process can write to it |
-| `ENV MODE=prod` | The framework reads `MODE` from the environment and defaults to `dev`. Dev mode puts the error and a stack trace in every 500 that the default error handler produces. The image fails closed; a developer running it locally sets `MODE=dev` on purpose |
+| `ENV MODE=prod` | The framework reads `MODE` from the environment. Without it, it is `prod` from v2.10.0 on, and was `dev` before. Dev mode puts the error and a stack trace in every 500 that the default error handler produces. With this line the image fails closed on any version; a developer running it locally sets `MODE=dev` on purpose |
 | `HEALTHCHECK … /app/app healthcheck` | `scratch` has no `curl`. `app healthcheck` sends one GET to `/readyz` on the loopback interface and boots nothing |
 | `CMD`, not `ENTRYPOINT` | So a one-off `run --rm app /app/cli db:migrate up` runs the console. With `ENTRYPOINT ["/app/app"]`, those arguments go to the server, which ignores them and starts serving, and the "migration job" never exits |
 

@@ -5203,6 +5203,51 @@ go test ./...
 
 ---
 
+## 58. Upgrading to v2.10.0
+
+v2.10.0 changes one default and fixes logins that were undone at once. It removes no API and needs no
+database/schema migration; coming from a release before v2.9.1, read §57 as well.
+
+### Build and deployment requirements
+
+```bash
+go get github.com/osbits/gorgany/v2@v2.10.0
+go mod tidy
+```
+
+Commit `go.mod` and `go.sum`, then rebuild and redeploy the server, CLI and worker
+binaries/images.
+
+### A server without `MODE` runs in production mode (behaviour)
+
+`MODE` decides what the answer to a failed request holds: the error and a stack trace in `dev`, a
+generic message in `prod`. Without the variable it was `dev`, and is `prod` now. The error and the stack
+trace are in the log in any mode.
+
+- **Production:** nothing to do. If `MODE` was missing there, clients no longer see your errors. If a
+  client reads the text of a 500, it gets "Oops... Internal error." now.
+- **Development and tests:** set `MODE=dev`, in `.env` for example, to keep the details in the answer. A
+  test that compares them needs `t.Setenv("MODE", "dev")`.
+- **Your own code:** `app.GetRunMode()` returns `prod` without the variable. Search for it, and for
+  `os.Getenv("MODE")`, which still returns an empty string.
+- **Your documents:** `docs/configuration.md` of the application template names `dev` as the default.
+
+### A login is no longer undone by a late answer
+
+Nothing to do, unless your application puts a response writer or a cookie manager of its own in place of
+`http.ResponseWriterWrapper` or `http.CookieManager`. Give it a `BeforeHeaders(func(http.Header))` that
+runs the function just before the headers are sent, or it works there as it did in v2.9.1.
+
+### Upgrade checks
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+```
+
+---
+
 ## Verification
 
 ```bash

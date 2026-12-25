@@ -515,8 +515,8 @@ Two more rules that the import graph cannot see:
 **A handler reports an error by panicking with it.** The recovery middleware hands the error to
 the handler registered for its type name. The template's `NoteService.Find` returns a
 `*service.NotFoundError`; `Show` panics with it; `error_provider.go` turns it into a `404` in
-the standard envelope. Panic with `error` values only. A panic with a string puts that string
-in the response in every mode (API_CONTRACT.md).
+the standard envelope. Panic with `error` values only: a panic with a string
+reaches no handler, and is always a `500` (API_CONTRACT.md).
 
 **A handler takes its request DTO by value**, as in `func(message core.HttpMessage, body
 command.CreateNote)`. The framework instantiates DTO parameters with `reflect.New(T)`, so a

@@ -32,7 +32,7 @@ go test -run TestName ./package/...
 
 - **ServerApp** - HTTP web server (`app.ExecType = "server"`)
 - **ConsoleApp** - CLI command runner (`app.ExecType = "cli"`)
-- **RunMode** - `"dev"` or `"prod"` (affects error handling verbosity)
+- **RunMode** - `"dev"` or `"prod"`, from the environment variable `MODE`; `"prod"` without it (affects error handling verbosity)
 
 ### Bootstrap Flow
 

@@ -9,6 +9,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- A server that is started without `MODE` runs in production mode. It ran in development mode, and answered
+  a failed request with the error and a stack trace. They are in the log in any mode, and a line at the
+  start says so. **Upgrade note:** set `MODE=dev` where you develop, if you want to see them in the answer.
+  `app.GetRunMode()` returns `prod` without `MODE` too.
+
 ### Fixed
 
 **Sessions**
@@ -21,6 +28,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   session store for these responses, which wait for it for half a second at most, and none for others.
   They set the cookie once now, however often the handler has asked for the session. A session that an
   application's own storage or strategy renews is not looked at.
+
+**HTTP**
+
+- When a request cannot be handled because the application has not bound what every message needs, a
+  `core.IEngineRenderer` for example, the log says so. The answer was an empty 500, and nothing told why.
 
 ### Added
 

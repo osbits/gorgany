@@ -190,23 +190,22 @@ func limitRequestBodies(next http.Handler, ceiling int64) http.Handler {
 	})
 }
 
-// GetRunMode returns the mode the environment variable MODE names. Without one it is
-// gorgany.Dev, in which the answer to a request that failed holds the error and a stack trace.
+// GetRunMode returns the mode the environment variable MODE names, and gorgany.Prod without one. The
+// answer to a request that failed holds the error and a stack trace in gorgany.Dev, and in no other.
 func GetRunMode() gorgany.RunMode {
 	mode := os.Getenv("MODE")
 	if mode == "" {
-		return gorgany.Dev
+		return gorgany.Prod
 	}
 	return gorgany.RunMode(mode)
 }
 
-// warnOfDevByDefault says so when a server shows its errors only because nobody chose a mode. It
-// is what a production server does whose environment was set up without MODE.
-func warnOfDevByDefault() {
+// tellOfProdByDefault says where the errors went when nobody chose a mode: a developer looks for them
+// in the answer to the request.
+func tellOfProdByDefault() {
 	if os.Getenv("MODE") == "" {
-		log.Log("").Warnf("MODE is not set, so this server runs in development mode and answers a " +
-			"failed request with the error and a stack trace. Set MODE=prod in production, or " +
-			"MODE=dev where that is wanted")
+		log.Log("").Infof("MODE is not set, so this server runs in production mode: what went wrong in " +
+			"a request is in this log only. MODE=dev shows it in the answer too")
 	}
 }
 
@@ -346,7 +345,7 @@ type ServerApp struct {
 
 func (s *ServerApp) Run() {
 	s.app.Run()
-	warnOfDevByDefault()
+	tellOfProdByDefault()
 
 	port := viper.GetInt("app.server.port")
 	if port == 0 {
