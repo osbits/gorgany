@@ -160,8 +160,8 @@ deliberately before running the script.
 
 Back on the host, `push.sh` then:
 
-- renames your local `develop` to `develop-YYMMDDHHMM`;
-- fetches `github`, and recreates `develop` tracking `github/develop`;
+- fetches the published `develop` over HTTPS, which needs no key on the host;
+- renames your local `develop` to `develop-YYMMDDHHMM`, and recreates `develop` tracking `github/develop`;
 - removes the image.
 
 ## 4. After publishing

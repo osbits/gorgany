@@ -100,11 +100,22 @@ if ! (cd "$REPO_DIR" && await_index_lock); then
   exit 1
 fi
 
+# Before the rename, so that develop is still there if this fails. Over HTTPS, because the key that
+# pushed is only in the container, and the repository is public.
+echo "Fetching fresh develop from github"
+if [ -n "$GITHUB_REPO_ENV" ]; then
+  FETCH=(fetch --no-tags "https://github.com/${GITHUB_REPO_ENV}.git" "+refs/heads/develop:refs/remotes/github/develop")
+else
+  FETCH=(fetch github)
+fi
+if ! GIT_TERMINAL_PROMPT=0 git -C "$REPO_DIR" "${FETCH[@]}"; then
+  echo "The release is published, but develop could not be fetched from github. Local develop is as it was." >&2
+  echo "Fetch it later: git ${FETCH[*]}" >&2
+  exit 1
+fi
+
 echo "Renaming local branch develop to ${ARCHIVE_BRANCH}"
 git -C "$REPO_DIR" branch -m develop "${ARCHIVE_BRANCH}"
-
-echo "Fetching fresh develop from github"
-git -C "$REPO_DIR" fetch github
 (
   cd "$REPO_DIR"
   git_locked checkout -b develop --track github/develop
