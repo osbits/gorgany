@@ -34,16 +34,58 @@ var ErrRowConflict = errors.New("orm: the row this entity was loaded from has ch
 
 // Save writes the entity's row, inserting it if it is new and updating it if it was loaded, and
 // what its relations hold: see SaveRelations.
+//
+// An entity that was given another key since it was loaded, by its BeforeSave hook too, names another
+// row. That one is updated if it is there and inserted if it is not. The row it was loaded from stays
+// as it is, but the related rows the entity holds belong to the new one. Where a row is expected there
+// is no INSERT: a model that soft-deletes is answered with ErrRowGone, and EntityMeta.DirtyColumns and
+// UpdateGuard are for an UPDATE.
 func (o *ORM[T]) Save(entity T) error {
 	if isNilValue(entity) {
 		return errors.New("domain cannot be nil")
 	}
 	return o.cascading(func(o *ORM[T]) error {
 		if !metaOf(entity).IsLoaded {
-			return o.createEntity(entity)
+			return o.createEntity(entity, false)
 		}
-		return o.updateEntity(entity, false)
+		s, err := o.saving.schemaOf(entity)
+		if err != nil {
+			return fmt.Errorf("cannot update domain: %w", err)
+		}
+		if meta := metaOf(entity); !meta.snapshot.sameKey(s, structOf(entity)) {
+			// What the hook sets on the meta is not for the original this is a copy of.
+			o.keepNotes(entity)
+			entity.SetMeta(meta.clone())
+		}
+		if err := beforeSave(entity); err != nil {
+			return err
+		}
+		if isNew, err := o.isUnderANewKey(entity, s); err != nil {
+			return err
+		} else if isNew {
+			return o.createEntity(entity, true)
+		}
+		return o.updateEntity(entity, false, true)
 	})
+}
+
+func beforeSave(entity any) error {
+	if hook, ok := entity.(interface{ BeforeSave(*gorm.DB) error }); ok {
+		return hook.BeforeSave(nil)
+	}
+	return nil
+}
+
+// isUnderANewKey reports whether a Save is to insert entity, which was loaded, since it has another
+// key now that no row has.
+func (o *ORM[T]) isUnderANewKey(entity T, s *schema.Schema) (bool, error) {
+	meta := metaOf(entity)
+	if len(meta.DirtyColumns) > 0 || len(meta.UpdateGuard) > 0 || o.softDeleteOf(s) != nil ||
+		meta.snapshot.sameKey(s, structOf(entity)) || rowKey(o.context(), entity, s) == nil {
+		return false, nil // updateEntity reports what is wrong
+	}
+	stored, err := o.isStored(entity, s)
+	return !stored, err
 }
 
 // Create inserts a new domain into the database.
@@ -51,7 +93,7 @@ func (o *ORM[T]) Create(entity T) error {
 	if isNilValue(entity) {
 		return errors.New("domain cannot be nil")
 	}
-	return o.cascading(func(o *ORM[T]) error { return o.createEntity(entity) })
+	return o.cascading(func(o *ORM[T]) error { return o.createEntity(entity, false) })
 }
 
 // Update modifies an existing domain in the database.
@@ -59,7 +101,7 @@ func (o *ORM[T]) Update(entity T) error {
 	if isNilValue(entity) {
 		return errors.New("domain cannot be nil")
 	}
-	return o.cascading(func(o *ORM[T]) error { return o.updateEntity(entity, false) })
+	return o.cascading(func(o *ORM[T]) error { return o.updateEntity(entity, false, false) })
 }
 
 // UpdateExisting modifies an existing domain and fails with ErrRowGone when its row is not
@@ -76,7 +118,7 @@ func (o *ORM[T]) UpdateExisting(entity T) error {
 	if isNilValue(entity) {
 		return errors.New("domain cannot be nil")
 	}
-	return o.cascading(func(o *ORM[T]) error { return o.updateEntity(entity, true) })
+	return o.cascading(func(o *ORM[T]) error { return o.updateEntity(entity, true, false) })
 }
 
 // Delete deletes an domain.
@@ -172,7 +214,9 @@ func (o *ORM[T]) Delete(entity T) error {
 // the table allows it (see TableWithTriggers), and otherwise by insertAndReadBack. Each is
 // matched to its field by exact column name first and then ignoring case, since an engine may
 // report a name folded: Postgres returns RETURNING Id as id.
-func (o *ORM[T]) createEntity(entity T) error {
+//
+// hooked says that the BeforeSave hook has run.
+func (o *ORM[T]) createEntity(entity T, hooked bool) error {
 	meta := metaOf(entity)
 	state := o.saving.visit(entity)
 	state.begun = true
@@ -191,8 +235,8 @@ func (o *ORM[T]) createEntity(entity T) error {
 	}
 
 	// Execute hooks if domain implements them
-	if hook, ok := any(entity).(interface{ BeforeSave(*gorm.DB) error }); ok {
-		if err := hook.BeforeSave(nil); err != nil {
+	if !hooked {
+		if err := beforeSave(entity); err != nil {
 			return err
 		}
 	}
@@ -370,7 +414,9 @@ func (o *ORM[T]) createEntity(entity T) error {
 // guard that matched always reports at least one changed row on every engine. Zero rows under
 // a guard therefore means either the row is gone or the guard lost, and the existence probe
 // below tells them apart.
-func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
+//
+// hooked says that the BeforeSave hook has run.
+func (o *ORM[T]) updateEntity(entity T, requireRow, hooked bool) error {
 	state := o.saving.visit(entity)
 	state.begun, state.exists = true, true
 
@@ -396,8 +442,8 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 	}
 
 	// Execute hooks if domain implements them
-	if hook, ok := any(entity).(interface{ BeforeSave(*gorm.DB) error }); ok {
-		if err := hook.BeforeSave(nil); err != nil {
+	if !hooked {
+		if err := beforeSave(entity); err != nil {
 			return err
 		}
 	}

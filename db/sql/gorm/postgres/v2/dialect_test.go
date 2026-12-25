@@ -225,6 +225,12 @@ func TestPostgresFormatQueryInsertVariants(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "INSERT INTO users VALUES (?)", sql)
 
+	// One row of defaults, which is how the ORM stores a model that is only a generated key.
+	sql, args, err = NewBuilder().Insert("tickets").Columns().Values().Returning("id").ToSQL()
+	require.NoError(t, err)
+	assert.Equal(t, "INSERT INTO tickets DEFAULT VALUES RETURNING id", sql)
+	assert.Empty(t, args)
+
 	// INSERT ... SELECT.
 	src := NewBuilder().Select("id").From("staging").Build()
 	sql, _, err = NewBuilder().Insert("users").Columns("id").FromSelect(src).ToSQL()

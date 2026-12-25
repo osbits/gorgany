@@ -65,6 +65,12 @@ func (c *cascade) visit(entity any) *visit {
 	return c.visits[key]
 }
 
+// hasBegun reports whether entity is being saved, or was.
+func (c *cascade) hasBegun(entity any) bool {
+	seen := c.visits[identityOf(entity)]
+	return seen != nil && seen.begun
+}
+
 func (c *cascade) schemaOf(entity any) (*schema.Schema, error) {
 	return parseSchema(entity, c.schemas)
 }
@@ -313,7 +319,7 @@ func (o *ORM[T]) saveRelated(related EntityWithMeta, reuse bool) (exists bool, e
 	}
 	switch {
 	case !stored:
-		return true, r.createEntity(related)
+		return true, r.createEntity(related, false)
 	case known == ofNoRow:
 		r.noteLinked(related, s)
 		seen.begun, seen.exists, seen.written = true, true, true
@@ -321,7 +327,7 @@ func (o *ORM[T]) saveRelated(related EntityWithMeta, reuse bool) (exists bool, e
 	case hasNews(o.db, related, s):
 		meta := metaOf(related)
 		seen.partial = meta.behind || known == ofAnUncertainRow && !meta.seen.wrote
-		return true, r.updateEntity(related, false)
+		return true, r.updateEntity(related, false, false)
 	case metaOf(related).linked:
 		seen.begun, seen.exists, seen.written = true, true, true
 		return true, r.storeLinks(related, s)
@@ -728,6 +734,8 @@ func joinedKeys(ctx context.Context, rel *schema.Relationship, rows []reflect.Va
 //     relations would be written (see CascadingSaves);
 //   - on any datasource, whether a link would change the key of a row that is there (see link), or
 //     take the key of an entity that was read without it;
+//   - on any datasource, whether the row of a related entity that is to be updated can be addressed
+//     (see pkPredicate);
 //   - on any datasource, whether a many-to-many relation that would be written is linked by a
 //     composite key (see joinReferences), and whether it keeps more related rows than the one DELETE
 //     of the others can bind under the dialect's limit.
@@ -741,7 +749,7 @@ func (o *ORM[T]) checkCascade(entity EntityWithMeta, s *schema.Schema, v reflect
 	if state == nil {
 		state = &cascade{schemas: &sync.Map{}, checked: map[visitedEntity]bool{}}
 	}
-	check := cascadeCheck{ctx: o.context(), db: o.db, cascade: state, isStored: o.forRelated().isStored}
+	check := cascadeCheck{ctx: o.context(), db: o.db, cascade: state, isStored: o.forRelated().isStored, saved: identityOf(entity)}
 	if o.db != nil {
 		check.external = dbCore.IsExternalSchema(o.db.DataSource())
 		check.limit = dbCore.BindParameterLimit(o.dialect())
@@ -756,6 +764,7 @@ type cascadeCheck struct {
 	ctx      context.Context
 	db       dbCore.ISession
 	isStored func(EntityWithMeta, *schema.Schema) (bool, error)
+	saved    visitedEntity // the entity the check is for
 	external bool
 	limit    int
 }
@@ -826,6 +835,9 @@ func (c cascadeCheck) checkKeys(entity EntityWithMeta, s *schema.Schema, rel *sc
 		if err := c.checkKeyParts(entity, item, schemas[i], rel, stored); err != nil {
 			return err
 		}
+		if err := c.checkAddress(entity, s, item, schemas[i], rel, stored); err != nil {
+			return err
+		}
 		if !stored {
 			continue // it takes any key
 		}
@@ -875,13 +887,48 @@ func (c cascadeCheck) checkKeyParts(entity, item EntityWithMeta, s *schema.Schem
 	return nil
 }
 
+// checkAddress refuses an item that holds something its row does not when no UPDATE can address that
+// row. stored says whether the row of entity, which holds it, is there.
+//
+// The entity that is being saved, and one that was before it, are met again where something points back
+// at them. Their rows are not written from here.
+func (c cascadeCheck) checkAddress(entity EntityWithMeta, es *schema.Schema, item EntityWithMeta, s *schema.Schema,
+	rel *schema.Relationship, stored bool) error {
+	known, v, child := standingOf(c.db, item, s), structOf(entity), structOf(item)
+	if known == ofNoRow || identityOf(item) == c.saved || c.hasBegun(item) {
+		return nil
+	}
+	_, keyErr := pkPredicate(c.ctx, s, child)
+	if keyErr == nil {
+		return nil
+	}
+	owned := rel.Type == schema.HasOne || rel.Type == schema.HasMany
+	if owned && !stored && (movedKey(c.ctx, rel, child, v) != nil || !metaOf(item).seen.sameSource(c.db)) {
+		return nil // it is inserted with its new owner: see goesWithANewOwner
+	}
+	if !hasNews(c.db, item, s) && !c.takesAnotherParent(item, s, true) && !(owned && len(unlinked(c.ctx, rel, child, v)) > 0) {
+		return nil
+	}
+	if known == ofAnUncertainRow && len(s.PrimaryFields) > 0 {
+		if there, err := c.isStored(item, s); err != nil || !there {
+			return err // it is inserted
+		}
+	}
+	if !stored && identityOf(entity) != c.saved && !c.hasBegun(entity) {
+		if there, err := c.isStored(entity, es); err != nil || there {
+			return err // only its key was given, to link it, and what it holds is not saved
+		}
+	}
+	return fmt.Errorf("orm: cannot save relation %q: %w", rel.Name, keyErr)
+}
+
 // writes reports whether the cascade would write a row through rel: one of a related entity, or one
 // of the join table. A many-to-many slice that is set but empty, or that was loaded and then set to
 // nil, is how a caller clears the relation, so it is a write.
 func (c cascadeCheck) writes(entity EntityWithMeta, rel *schema.Relationship, v reflect.Value,
 	related []EntityWithMeta, schemas []*schema.Schema) bool {
 	for i, item := range related {
-		if needsWrite(c.db, item, schemas[i]) || c.takesAnotherParent(item, schemas[i]) {
+		if needsWrite(c.db, item, schemas[i]) || c.takesAnotherParent(item, schemas[i], false) {
 			return true
 		}
 		if (rel.Type == schema.HasOne || rel.Type == schema.HasMany) && len(unlinked(c.ctx, rel, structOf(item), v)) > 0 {
@@ -919,8 +966,10 @@ func (c cascadeCheck) writes(entity EntityWithMeta, rel *schema.Relationship, v 
 }
 
 // takesAnotherParent reports whether a foreign key of entity would change for what it belongs to,
-// which writes its row though nothing in it was changed.
-func (c cascadeCheck) takesAnotherParent(entity EntityWithMeta, s *schema.Schema) bool {
+// which writes its row though nothing in it was changed. A parent with a zero in its key may get
+// another one when it is stored. If certain, only one that the database gives a key counts: a zero can
+// be a key like any other, and the parent may have its row already.
+func (c cascadeCheck) takesAnotherParent(entity EntityWithMeta, s *schema.Schema, certain bool) bool {
 	if metaOf(entity).linked {
 		return false
 	}
@@ -934,15 +983,32 @@ func (c cascadeCheck) takesAnotherParent(entity EntityWithMeta, s *schema.Schema
 				return true
 			}
 			for _, ref := range rel.References {
-				if ref.PrimaryKey != nil {
-					if _, zero := ref.PrimaryKey.ValueOf(c.ctx, parent.Elem()); zero {
-						return true // it gets its key when it is stored
-					}
+				if ref.PrimaryKey == nil {
+					continue
+				}
+				if _, zero := ref.PrimaryKey.ValueOf(c.ctx, parent.Elem()); !zero {
+					continue
+				}
+				if !certain || c.getsKey(parent, ref.PrimaryKey) {
+					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+// getsKey reports whether the database gives parent, which has no row, a value for the column field.
+func (c cascadeCheck) getsKey(parent reflect.Value, field *schema.Field) bool {
+	if !field.AutoIncrement && (!field.HasDefaultValue || field.DefaultValueInterface != nil) {
+		return false
+	}
+	entity, ok := parent.Interface().(EntityWithMeta)
+	if !ok {
+		return false
+	}
+	s, err := c.schemaOf(entity)
+	return err == nil && standingOf(c.db, entity, s) == ofNoRow
 }
 
 func (c cascadeCheck) linkedRows(entity EntityWithMeta, rel *schema.Relationship, v reflect.Value) *linkState {

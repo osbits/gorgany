@@ -472,6 +472,23 @@ func TestSaveRelationsOfWhatWasNotLoaded(t *testing.T) {
 // wrapped is a session as a logging layer passes it on.
 type wrapped struct{ dbCore.ISession }
 
+// logged is one whose statements go through an executor of the application's.
+type logged struct{ dbCore.ISession }
+
+type loggingExecutor struct {
+	dbCore.IQueryExecutor
+	seen []string // which makes it a value that cannot be compared
+}
+
+// ExecInsert is what MySQL needs of an executor to report a generated key.
+func (l loggingExecutor) ExecInsert(ctx context.Context, query dbCore.IQueryBuilder) dbCore.InsertResult {
+	return l.IQueryExecutor.(dbCore.LastInsertIDExecutor).ExecInsert(ctx, query)
+}
+
+func (l logged) Executor() dbCore.IQueryExecutor {
+	return loggingExecutor{IQueryExecutor: l.ISession.Executor()}
+}
+
 // joining is one whose Transaction is part of the one that is open.
 type joining struct{ ownTransaction }
 
@@ -539,6 +556,7 @@ func TestATransactionIsRecognised(t *testing.T) {
 		save := func(s dbCore.ISession, order *noteOrder) { require.NoError(t, orm.New[*noteOrder](s).Save(order)) }
 		for name, within := range map[string]func(tx dbCore.ISession, order *noteOrder){
 			"wrapped": func(tx dbCore.ISession, order *noteOrder) { save(wrapped{tx}, order) },
+			"logged":  func(tx dbCore.ISession, order *noteOrder) { save(logged{wrapped{tx}}, order) },
 			"nested": func(tx dbCore.ISession, order *noteOrder) {
 				require.NoError(t, inTransaction(wrapped{tx}, func(tx dbCore.ISession) error { save(tx, order); return nil }))
 			},
@@ -553,6 +571,14 @@ func TestATransactionIsRecognised(t *testing.T) {
 			save(s, order)
 			assert.EqualValues(t, 1, stored(name), name)
 		}
+
+		ownLogged := &noteOrder{Note: "logged, in one of its own", Items: []*noteItem{{Name: "i"}}}
+		save(s, ownLogged)
+		ownLogged.Items[0].Name = "changed"
+		require.ErrorIs(t, inOwnTransaction(s, func(tx dbCore.ISession) error { save(logged{tx}, ownLogged); return errNo }), errNo)
+		save(s, ownLogged)
+		assert.EqualValues(t, 1, scalar[int64](t, g, "SELECT COUNT(*) FROM note_items WHERE order_id = ? AND name = 'changed'", ownLogged.ID),
+			"it cannot know that this one was rolled back, so it writes the item again")
 
 		attempts := 0
 		order := &noteOrder{Note: "again", Items: []*noteItem{{Name: "i"}}}

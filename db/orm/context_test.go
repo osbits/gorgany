@@ -304,3 +304,22 @@ func TestORMContextReachesNestedRelationsAndCascades(t *testing.T) {
 		})
 	}
 }
+
+type queryExecutor = dbCore.IQueryExecutor
+
+// loggingUnderAnAlias embeds the interface by a name of its own, which makes the field unexported.
+type loggingUnderAnAlias struct{ queryExecutor }
+
+type loggedUnderAnAlias struct{ dbCore.ISession }
+
+func (s loggedUnderAnAlias) Executor() dbCore.IQueryExecutor {
+	return loggingUnderAnAlias{s.ISession.Executor()}
+}
+
+// TestAnExecutorThatCannotBeLookedInto is one like any other. Looking for a transaction in it panicked.
+func TestAnExecutorThatCannotBeLookedInto(t *testing.T) {
+	mockDS, sent := answering(t, dbCore.DataSourcePolicy{}, nil)
+	session := loggedUnderAnAlias{mockDS.session}
+	require.NoError(t, New[*savedAuthor](session).Save(&savedAuthor{Name: "a"}))
+	assert.Len(t, *sent, 1)
+}

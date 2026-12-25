@@ -388,6 +388,9 @@ func (d *PostgresDialect) formatInsert(q *dbCore.Query) (string, []interface{}, 
 		sqlBuilder.WriteString(" ")
 		sqlBuilder.WriteString(selectSQL)
 		args = append(args, selectArgs...)
+	} else if len(q.Insert.Values) == 1 && len(q.Insert.Values[0]) == 0 && len(q.Insert.Columns) == 0 {
+		// One row that leaves every column to the server. Postgres has no VALUES ().
+		sqlBuilder.WriteString(" DEFAULT VALUES")
 	} else if len(q.Insert.Values) > 0 {
 		// INSERT ... VALUES ...
 		sqlBuilder.WriteString(" VALUES ")

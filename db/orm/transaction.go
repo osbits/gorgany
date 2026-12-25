@@ -21,7 +21,8 @@ import (
 // and versions the server gave, foreign keys, times. What the caller or a hook set stays.
 //
 // A transaction of the session fn gets is part of this one, and so is one of a session that wraps it
-// and has the same Executor. There are no savepoints for these.
+// and has the same Executor, or one that embeds it. There are no savepoints for these: the Transaction
+// of such a session is not called.
 //
 // It relies on the Transaction of session to do the same. One that joins a transaction of the
 // application's has to roll back what fn did when fn fails, and one that runs fn again, after a
@@ -153,7 +154,7 @@ func openTransactionOf(db dbCore.ISession) *transaction {
 	if session, ok := db.(*transactionSession); ok {
 		return session.open
 	}
-	if tx, ok := db.Executor().(dbCore.IDBTransaction); ok && tx != nil && reflect.ValueOf(tx).Comparable() {
+	if tx := executingTransaction(db); tx != nil && reflect.ValueOf(tx).Comparable() {
 		if open, ok := openTransactions.Load(tx); ok {
 			return open.(*transaction)
 		}
@@ -171,8 +172,39 @@ func transactionOf(db dbCore.ISession) any {
 	if open := openTransactionOf(db); open != nil {
 		return open.lasting()
 	}
-	if tx, ok := db.Executor().(dbCore.IDBTransaction); ok && tx != nil {
+	if tx := executingTransaction(db); tx != nil {
 		return tx
+	}
+	return nil
+}
+
+var executorType = reflect.TypeFor[dbCore.IQueryExecutor]()
+
+// executingTransaction returns the IDBTransaction that runs the statements of db, or nil. An
+// application may put an executor of its own around it, to log the statements say, by embedding it.
+//
+// A transaction around another one is not looked into: it may be a savepoint, with an end of its own.
+func executingTransaction(db dbCore.ISession) dbCore.IDBTransaction {
+	executor := db.Executor()
+	for depth := 0; executor != nil && depth < 16; depth++ {
+		if tx, ok := executor.(dbCore.IDBTransaction); ok {
+			return tx
+		}
+		executor = embeddedExecutor(executor)
+	}
+	return nil
+}
+
+func embeddedExecutor(executor dbCore.IQueryExecutor) dbCore.IQueryExecutor {
+	v := reflect.Indirect(reflect.ValueOf(executor))
+	if v.Kind() != reflect.Struct {
+		return nil
+	}
+	for i := range v.NumField() {
+		if field := v.Type().Field(i); field.Anonymous && field.IsExported() && field.Type == executorType {
+			embedded, _ := v.Field(i).Interface().(dbCore.IQueryExecutor)
+			return embedded
+		}
 	}
 	return nil
 }
