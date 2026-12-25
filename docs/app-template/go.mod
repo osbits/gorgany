@@ -7,7 +7,7 @@ toolchain go1.26.12
 require (
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.14.0
-	github.com/osbits/gorgany/v2 v2.8.1
+	github.com/osbits/gorgany/v2 v2.8.2
 	github.com/spf13/viper v1.21.0
 	gopkg.in/yaml.v3 v3.0.1
 	gorm.io/gorm v1.31.2
