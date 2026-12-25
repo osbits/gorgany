@@ -2,9 +2,12 @@ package decoder
 
 import (
 	"fmt"
+	"maps"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 )
 
 // maxIndex and maxElements bound the lists a request can ask for. The index is the client's, and
@@ -17,95 +20,134 @@ const (
 // indexedKey is items[0][name], one member of one element of a collection.
 var indexedKey = regexp.MustCompile(`(.+)\[(\d+)\]\[(.+)\]`)
 
-// ParseUrlValues turns the values of a query string or a form into text, lists of text, and
-// collections: items[0][name]=a&items[1][name]=b is a list of two maps. An index goes up to 999.
-func ParseUrlValues(params url.Values) (QueryParams, error) {
-	processedParams := QueryParams{}
+// collection is what a request says of one list.
+type collection struct {
+	members []member
+	length  int
+	err     error // why it cannot be read
+}
 
-	type member struct {
-		index int
-		name  string
-		value []string
-	}
-	collections := make(map[string][]member)
-	lengths := make(map[string]int)
-	elements := 0
-	for key, values := range params {
+type member struct {
+	key   string
+	index int
+	name  string
+}
+
+// collectionsOf returns the collections in params by their names, and those names in order.
+func collectionsOf(params url.Values) (map[string]*collection, []string) {
+	collections := map[string]*collection{}
+	for _, key := range slices.Sorted(maps.Keys(params)) {
 		parsed := indexedKey.FindStringSubmatch(key)
 		if parsed == nil {
 			continue
 		}
-		collection := parsed[1]
+		list := collections[parsed[1]]
+		if list == nil {
+			list = &collection{}
+			collections[parsed[1]] = list
+		}
 		index, err := strconv.Atoi(parsed[2])
-		if err != nil || index > maxIndex {
-			return nil, fmt.Errorf("query: the index of parameter %q is over %d", key, maxIndex)
+		switch {
+		case list.err != nil:
+		case err != nil || index > maxIndex:
+			list.err = fmt.Errorf("query: the index of parameter %q is over %d", key, maxIndex)
+		case len(params[key]) != 1:
+			list.err = fmt.Errorf("query: parameter %q must be a string, got %T", key, params[key])
 		}
-		if length := index + 1; length > lengths[collection] {
-			if elements += length - lengths[collection]; elements > maxElements {
-				return nil, fmt.Errorf("query: collections with more than %d elements in all", maxElements)
-			}
-			lengths[collection] = length
-		}
-		collections[collection] = append(collections[collection], member{index, parsed[3], values})
+		list.members = append(list.members, member{key, index, parsed[3]})
+		list.length = max(list.length, index+1)
 	}
 
-	for key, values := range params {
-		if indexedKey.MatchString(key) {
+	names := slices.Sorted(maps.Keys(collections))
+	elements := 0
+	for _, name := range names {
+		list := collections[name]
+		if value, given := params[name]; list.err == nil && given && (len(value) != 1 || value[0] != "") {
+			list.err = fmt.Errorf("query: parameter %q is given as a value, so it cannot also be an indexed collection", name)
+		}
+		if list.err != nil {
 			continue
 		}
-		if len(values) == 1 && values[0] == "" {
+		if elements+list.length > maxElements {
+			list.err = fmt.Errorf("query: collections with more than %d elements in all", maxElements)
 			continue
 		}
-		if _, ok := collections[key]; ok {
-			return nil, fmt.Errorf("query: parameter %q is given as a value, so it cannot also be an indexed collection", key)
-		}
-		if len(values) == 1 {
-			processedParams[key] = values[0]
-		} else {
-			processedParams[key] = values
+		elements += list.length
+	}
+	return collections, names
+}
+
+// ParseUrlValues turns the values of a query string or a form into text, lists of text, and
+// collections: items[0][name]=a&items[1][name]=b is a list of two maps. An index goes up to 999.
+func ParseUrlValues(params url.Values) (QueryParams, error) {
+	collections, names := collectionsOf(params)
+	for _, name := range names {
+		if err := collections[name].err; err != nil {
+			return nil, err
 		}
 	}
+	return paramsOf(params, collections), nil
+}
 
-	for collection, members := range collections {
-		list := make([]map[string]string, lengths[collection])
-		for _, member := range members {
-			if len(member.value) != 1 {
-				return nil, fmt.Errorf("query: parameter %q[%d].%s must be a string, got %T",
-					collection, member.index, member.name, member.value)
+// ReadableUrlValues is ParseUrlValues for a caller that cannot refuse a request. A collection that
+// cannot be read does not take the other parameters along: each of its members is there under its
+// whole name, prices[10452][amount], instead.
+func ReadableUrlValues(params url.Values) QueryParams {
+	collections, _ := collectionsOf(params)
+	return paramsOf(params, collections)
+}
+
+func paramsOf(params url.Values, collections map[string]*collection) QueryParams {
+	processed := QueryParams{}
+	plain := func(key string) {
+		switch values := params[key]; {
+		case len(values) != 1:
+			processed[key] = values
+		case values[0] != "":
+			processed[key] = values[0]
+		}
+	}
+	for key := range params {
+		if !indexedKey.MatchString(key) {
+			plain(key)
+		}
+	}
+	for name, collection := range collections {
+		if collection.err != nil {
+			for _, member := range collection.members {
+				plain(member.key)
 			}
+			continue
+		}
+		list := make([]map[string]string, collection.length)
+		for _, member := range collection.members {
 			if list[member.index] == nil {
 				list[member.index] = make(map[string]string)
 			}
-			if member.value[0] != "" {
-				list[member.index][member.name] = member.value[0]
+			if value := params[member.key][0]; value != "" {
+				list[member.index][member.name] = value
 			}
 		}
-		processedParams[collection] = list
+		processed[name] = list
 	}
-
-	return processedParams, nil
-}
-
-// PlainUrlValues is ParseUrlValues without collections: items[0][name] is the name of a parameter
-// like any other.
-func PlainUrlValues(params url.Values) QueryParams {
-	plain := QueryParams{}
-	for key, values := range params {
-		switch {
-		case len(values) != 1:
-			plain[key] = values
-		case values[0] != "":
-			plain[key] = values[0]
-		}
-	}
-	return plain
+	return processed
 }
 
 type QueryParams map[string]any
 
+// GetString returns the text of a parameter. One member of a collection, items[0][name], is found
+// under its whole name too.
 func (thiz QueryParams) GetString(key string) string {
 	if val, ok := thiz[key].(string); ok {
 		return val
+	}
+	if strings.HasSuffix(key, "]") {
+		if parsed := indexedKey.FindStringSubmatch(key); parsed != nil {
+			list := thiz.GetArrayMap(parsed[1])
+			if index, err := strconv.Atoi(parsed[2]); err == nil && index < len(list) {
+				return list[index][parsed[3]]
+			}
+		}
 	}
 	return ""
 }

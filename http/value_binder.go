@@ -272,26 +272,22 @@ func (b valueBinder) setNullable(field reflect.Value, key string, value any) (bo
 	return true, nil
 }
 
-// namesNullFields reports whether object is {"v": …, "valid": …}, or one of the two, for a NullField
-// that holds a value of type held, and not a value with members of these names.
+// namesNullFields reports whether object is {"v": …, "valid": …}, or has one of the two, for a
+// NullField that holds a value of type held, and is not a value with members of these names. A map
+// can have any, so there it has to be nothing else.
 func (b valueBinder) namesNullFields(object map[string]any, held reflect.Type) bool {
 	_, hasValue := object["v"]
 	valid, hasValid := object["valid"]
-	names := 0
-	for _, has := range []bool{hasValue, hasValid} {
-		if has {
-			names++
-		}
-	}
-	if names == 0 || names != len(object) {
-		return false
-	}
-	if _, err := strconv.ParseBool(textOf(valid)); hasValid && err != nil {
+	if !hasValue && !hasValid {
 		return false
 	}
 	switch util.IndirectType(held).Kind() {
 	case reflect.Map, reflect.Interface:
-		return hasValid // {"v": 1} is as good a map as any
+		if !hasValid || len(object) > 2 || len(object) == 2 && !hasValue {
+			return false
+		}
+		_, err := strconv.ParseBool(textOf(valid))
+		return valid == nil || err == nil
 	case reflect.Struct:
 		fields := getTypeInfo(held, b.tag).fields
 		_, ownValue := fields["v"]

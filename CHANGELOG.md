@@ -16,8 +16,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   field taken from a request could inject SQL. A window with such a field is refused now.
   `WindowDefinition.Validate` tells in advance.
 - A DTO is not bound from a query string or form that asks for more than 10 000 list entries, all
-  lists together, or for an index above 999. `QueryParam` and the like still return the parameters of
-  such a query string, each under its whole name.
+  lists together, or for an index above 999. `QueryParam` and the like still read such a query string.
+  They leave a list that cannot be read under the whole names of its parameters.
 - `Inf` and `NaN` are no numbers, in a query string, a form or a filter.
 
 ### Added
@@ -30,6 +30,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `model.NewSortParamWithAccess` checks a sort field from a request against the model and the access
   rules, and returns it as the name of the column. `NewSortParam` takes any name.
 - `auth.ErrReplacedByLogin` and `core.ConflictHttpStatus` (409).
+- `decoder.ReadableUrlValues` reads what it can of a query string that `ParseUrlValues` refuses.
 - Mail goes over TLS from the first byte when `SMTP_PORT` is 465. `Send` waited there until its time
   was up.
 

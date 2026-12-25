@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/osbits/gorgany/v2/app/core"
@@ -28,7 +29,7 @@ const loginGrace = 10 * time.Second
 var ErrReplacedByLogin = errors.New("the presented session was just replaced by a login")
 
 // loginMarkKey is the attribute of a login mark that says until when it counts, in Unix
-// milliseconds. The expiry of the stored session does not: a request that presents the identifier of
+// milliseconds, and whose it is, since any session can have an attribute. The expiry of the stored session does not: a request that presents the identifier of
 // the mark, which anybody who knows the old one can compute, would move it forward.
 const loginMarkKey = "gorgany.session.login"
 
@@ -45,7 +46,17 @@ func loginMark(id string) string {
 }
 
 // isLoginMark reports whether session is such a note and not a session of a visitor.
-func isLoginMark(session core.ISession) bool { return session.GetItem(loginMarkKey) != "" }
+func isLoginMark(session core.ISession) bool {
+	_, isMark := loginMarkUntil(session)
+	return isMark
+}
+
+// loginMarkUntil returns until when the mark session counts, in Unix milliseconds.
+func loginMarkUntil(session core.ISession) (int64, bool) {
+	text, id, _ := strings.Cut(session.GetItem(loginMarkKey), " ")
+	until, err := strconv.ParseInt(text, 10, 64)
+	return until, err == nil && id == session.GetId()
+}
 
 // markLogin remembers that the sessions named by ids give way to a login. The function it returns
 // takes that back, for a login that fails after all.
@@ -89,7 +100,7 @@ func (thiz *StandardAuthStrategy) setLoginMark(id string, until time.Time) error
 	} else {
 		mark.SetExpiry(kept)
 	}
-	setItems(mark, AttributesMap{loginMarkKey: strconv.FormatInt(until.UnixMilli(), 10)})
+	setItems(mark, AttributesMap{loginMarkKey: fmt.Sprintf("%d %s", until.UnixMilli(), mark.GetId())})
 	return thiz.sessionManager.AddSession(mark)
 }
 
@@ -102,8 +113,8 @@ func (thiz *StandardAuthStrategy) replacedByLogin(id string) (bool, error) {
 	if err != nil || mark == nil {
 		return false, err
 	}
-	until, err := strconv.ParseInt(mark.GetItem(loginMarkKey), 10, 64)
-	return err == nil && time.Now().UnixMilli() < until, nil
+	until, isMark := loginMarkUntil(mark)
+	return isMark && time.Now().UnixMilli() < until, nil
 }
 
 // presentedCookie returns the identifier in the session cookie of the request, which is what the

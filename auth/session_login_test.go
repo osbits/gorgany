@@ -2,7 +2,7 @@ package auth
 
 import (
 	"errors"
-	"strconv"
+	"fmt"
 	"testing"
 	"time"
 
@@ -147,10 +147,15 @@ func TestALoginMarkIsNoSession(t *testing.T) {
 
 			mark := sessionById(t, strategy.sessionManager, loginMark(before))
 			mark.SetExpiry(time.Now().Add(24 * time.Hour))
-			mark.SetItem(loginMarkKey, strconv.FormatInt(time.Now().Add(-time.Second).UnixMilli(), 10))
+			mark.SetItem(loginMarkKey, fmt.Sprintf("%d %s", time.Now().Add(-time.Second).UnixMilli(), mark.GetId()))
 			late, _ := requestCarrying(before)
 			_, err = strategy.NewSessionWithoutUser(contextWith(late))
 			assert.NoError(t, err, "a later expiry does not prolong it")
+
+			visitor := plantedSession(t, strategy)
+			visitor.SetItem(loginMarkKey, mark.GetItem(loginMarkKey))
+			request, _ := requestCarrying(visitor.GetId())
+			assert.NotNil(t, strategy.CurrentSession(contextWith(request)), "an attribute makes no mark")
 		})
 	}
 }

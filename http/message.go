@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
-	"strings"
 
 	"github.com/google/uuid"
 
@@ -140,13 +139,13 @@ const multipartFramingAllowance int64 = 1 * 1024 * 1024
 
 // HTTPRequestScope wraps *http.Request and adds query-parsing & secure file upload.
 type HTTPRequestScope struct {
-	R            *http.Request
-	cachedQuery  *decoder.QueryParams
-	plainQuery   *decoder.QueryParams // instead of cachedQuery when that has an error
-	maxFileBytes int64
-	maxBodyBytes int64
-	allowedMimes []string
-	bodyCapped   bool
+	R             *http.Request
+	cachedQuery   *decoder.QueryParams
+	readableQuery *decoder.QueryParams // instead of cachedQuery when that has an error
+	maxFileBytes  int64
+	maxBodyBytes  int64
+	allowedMimes  []string
+	bodyCapped    bool
 
 	// cachedBody, bodyErr and bodyRead memoise the body so more than one reader can have it.
 	// See Body.
@@ -199,15 +198,10 @@ func (s *HTTPRequestScope) PathParam(name string) string {
 //
 // One member of a collection, items[0][name], is found under its whole name too.
 func (s *HTTPRequestScope) QueryParam(key string) string {
-	query := s.query()
-	if query == nil {
-		return ""
+	if query := s.query(); query != nil {
+		return query.GetString(key)
 	}
-	value := query.GetString(key)
-	if value == "" && strings.HasSuffix(key, "]") {
-		value = decoder.PlainUrlValues(s.R.URL.Query()).GetString(key)
-	}
-	return value
+	return ""
 }
 
 // QueryParams returns []string for key.
@@ -242,23 +236,22 @@ func (s *HTTPRequestScope) Query() core.QueryParams {
 // string that is not one.
 //
 // A collection that cannot be read, such as prices[10452][amount], does not take the other
-// parameters along: each is there under its whole name then. A handler that takes a DTO gets the
-// error.
+// parameters along: see decoder.ReadableUrlValues. A handler that takes a DTO gets the error.
 func (s *HTTPRequestScope) query() *decoder.QueryParams {
 	err := s.parseQuery()
 	if err == nil {
 		return s.cachedQuery
 	}
-	if s.plainQuery == nil {
+	if s.readableQuery == nil {
 		values, malformed := url.ParseQuery(s.R.URL.RawQuery)
 		if malformed != nil {
 			return nil
 		}
 		log.Log().Warnf("a collection in the query string of %q cannot be read: %v", s.R.URL.Path, err)
-		plain := decoder.PlainUrlValues(values)
-		s.plainQuery = &plain
+		readable := decoder.ReadableUrlValues(values)
+		s.readableQuery = &readable
 	}
-	return s.plainQuery
+	return s.readableQuery
 }
 
 // Header gives direct access.

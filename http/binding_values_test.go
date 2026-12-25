@@ -514,7 +514,11 @@ func TestAnObjectIsTheValueOfANullField(t *testing.T) {
 	got, err := bindJSON(t, `{"item":{}}`)
 	require.NoError(t, err)
 	assert.True(t, got.Item.Valid, "an empty object is one")
-	for _, body := range []string{`{"item":null}`, `{"item":{"valid":false}}`, `{"item":{"v":{"name":"a"}}}`} {
+	got, err = bindJSON(t, `{"item":{"v":{"name":"a"},"valid":true,"note":1}}`)
+	require.NoError(t, err)
+	assert.Equal(t, want, got.Item, "a key nobody knows is ignored, as anywhere")
+	for _, body := range []string{`{"item":null}`, `{"item":{"valid":false}}`, `{"item":{"v":{"name":"a"}}}`,
+		`{"item":{"valid":null}}`, `{"item":{"v":null,"valid":null}}`, `{"item":{"v":{"name":"a"},"valid":null}}`} {
 		got, err = bindJSON(t, body)
 		require.NoError(t, err, body)
 		assert.False(t, got.Item.Valid, body)
@@ -552,7 +556,7 @@ func TestAnObjectIsNoText(t *testing.T) {
 	}
 	dest := command{Alias: nullOf("old"), Size: nullOf(3)}
 	require.NoError(t, jsonBinder.initStruct(&dest, map[string]any{
-		"alias": map[string]any{"valid": false}, "size": map[string]any{"valid": false}}))
+		"alias": map[string]any{"valid": false}, "size": map[string]any{"valid": nil}}))
 	assert.False(t, dest.Alias.Valid)
 	assert.False(t, dest.Size.Valid)
 }
@@ -563,7 +567,11 @@ func TestOneListTakesNoOtherParameterAlong(t *testing.T) {
 	read := func(query string) *HTTPRequestScope {
 		return NewHTTPRequestScope(httptest.NewRequest(http.MethodGet, "/?"+query, nil))
 	}
-	scope := read("owner=7&tag=a&tag=b&prices[10452][amount]=5")
+	scope := read("owner=7&tag=a&tag=b&prices[10452][amount]=5&filter[0][field]=tenant&twice[0][a]=1&twice[0][a]=2&x=1&x[0][a]=2")
+	assert.Equal(t, []map[string]string{{"field": "tenant"}}, scope.QueryParamsMap("filter"), "a list that can be read is one")
+	assert.Equal(t, []string{"1", "2"}, scope.QueryParams("twice[0][a]"))
+	assert.Equal(t, "1", scope.QueryParam("x"))
+	assert.Equal(t, "2", scope.QueryParam("x[0][a]"))
 	assert.Equal(t, "7", scope.QueryParam("owner"))
 	assert.Equal(t, "5", scope.QueryParam("prices[10452][amount]"))
 	assert.Equal(t, []string{"a", "b"}, scope.QueryParams("tag"))
@@ -573,6 +581,8 @@ func TestOneListTakesNoOtherParameterAlong(t *testing.T) {
 
 	scope = read("prices[45][amount]=5")
 	assert.Equal(t, "5", scope.QueryParam("prices[45][amount]"))
+	assert.Equal(t, "5", scope.Query().GetString("prices[45][amount]"))
+	assert.Empty(t, scope.QueryParam("prices[46][amount]"))
 	assert.Len(t, scope.QueryParamsMap("prices"), 46)
 	assert.Empty(t, scope.QueryParam("prices[45][nothing]"))
 	assert.Nil(t, read("a=%zz&owner=7").Query(), "that is no query string")

@@ -462,6 +462,29 @@ func TestAChangeDuringARenewalIsKept(t *testing.T) {
 	}
 }
 
+// embeddingSession is a session of an application.
+type embeddingSession struct{ *Session }
+
+type embeddingFactory struct{ ISessionFactory }
+
+func (f embeddingFactory) CreateSession(id string, until time.Time) core.ISession {
+	return embeddingSession{f.ISessionFactory.CreateSession(id, until).(*Session)}
+}
+
+func TestASessionOfTheApplicationsOwnKeepsItsAttributes(t *testing.T) {
+	strategy := strategyFor(sessionBackend{storage: NewMemorySession(time.Hour), factory: embeddingFactory{NewMemorySessionFactory()}})
+	old := strategy.sessionFactory.CreateSession("own", time.Now().Add(time.Hour))
+	old.SetUserId("u-1")
+	old.SetItem("basket", "pears")
+	old.SetLastActivity(time.Now().Add(-40 * time.Minute))
+	require.NoError(t, strategy.sessionManager.AddSession(old))
+	request, _ := requestCarrying("own")
+	renewed := strategy.CurrentSession(contextWith(request))
+	require.NotNil(t, renewed)
+	assert.NotEqual(t, "own", renewed.GetId())
+	assert.Equal(t, "pears", renewed.GetItem("basket"))
+}
+
 // versionOf returns the row version of a session, or 0 for one in memory.
 func versionOf(session core.ISession) int64 {
 	if stored, ok := session.(interface{ GetVersion() int64 }); ok {

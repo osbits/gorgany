@@ -375,6 +375,11 @@ type memorySuccession struct {
 	until time.Time
 }
 
+// sessionInMemory is a Session, or a session of the application's own that embeds one.
+type sessionInMemory interface{ inMemory() *Session }
+
+func (thiz *Session) inMemory() *Session { return thiz }
+
 // replaceSession implements sessionReplacer.
 func (thiz *MemorySession) replaceSession(
 	old core.ISession, _ int64, next core.ISession, until time.Time) (bool, error) {
@@ -388,9 +393,9 @@ func (thiz *MemorySession) replaceSession(
 	if !ok || held.GetUserId() != next.GetUserId() {
 		return false, nil
 	}
-	if held, ok := held.(*Session); ok {
-		if next, ok := next.(*Session); ok {
-			held.handOver(next)
+	if held, ok := held.(sessionInMemory); ok {
+		if next, ok := next.(sessionInMemory); ok {
+			held.inMemory().handOver(next.inMemory())
 		}
 	}
 	thiz.revokeLocked(id)
