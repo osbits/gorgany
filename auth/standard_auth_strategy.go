@@ -50,9 +50,16 @@ func (thiz *StandardAuthStrategy) NewSessionWithoutUser(ctx context.Context) (co
 		return nil, err
 	}
 
-	if err := sendCookieUnless(ctx, cookie, loginsAfter(thiz.sessionManager, presented, seen)); err != nil {
-		return nil, err
+	// Nobody can log in on a session that no request presents.
+	if presented != "" {
+		return session, sendCookieUnless(ctx, cookie, thiz.hasLoggedInAfter(presented, seen))
 	}
+	messageContext, ok := ctx.Value(core.MessageContextKey).(core.IMessageContext)
+	if !ok {
+		return nil, fmt.Errorf("Ctx is not core.IMessageContext instance")
+	}
+	messageContext.GetCookieManager().SetCookie(cookie)
+
 	return session, nil
 }
 
@@ -202,15 +209,17 @@ func (thiz *StandardAuthStrategy) ShouldRotateSession(session core.ISession) boo
 func (thiz *StandardAuthStrategy) RotateSession(
 	ctx context.Context, oldSession core.ISession) (core.ISession, error) {
 
-	loggedIn := watchLogins(ctx, thiz.sessionManager)
 	session, cookie, err := thiz.rotateSession(ctx, oldSession)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := sendCookieUnless(ctx, cookie, loggedIn); err != nil {
-		return nil, err
+	messageContext, ok := ctx.Value(core.MessageContextKey).(core.IMessageContext)
+	if !ok {
+		return nil, fmt.Errorf("Ctx is not core.IMessageContext instance")
 	}
+	messageContext.GetCookieManager().SetCookie(cookie)
+
 	return session, nil
 }
 
@@ -531,7 +540,7 @@ func (thiz *StandardAuthStrategy) CurrentSession(ctx context.Context) core.ISess
 	// too: the browser may never see the other response. Another storage may have a reason of
 	// its own to name a session differently from its cookie.
 	if _, ok := thiz.replacer(); ok && session.GetId() != presented {
-		if err := SendSessionCookie(ctx, thiz.sessionManager, thiz.cookieFor(session)); err != nil {
+		if err := sendCookieUnless(ctx, thiz.cookieFor(session), thiz.isGone(session.GetId())); err != nil {
 			err2.HandleError(err)
 		}
 	}

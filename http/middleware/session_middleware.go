@@ -193,10 +193,8 @@ func (thiz SessionMiddleware) resendCookie(message core.HttpMessage, session cor
 	if part <= 0 || now.Sub(created)/part <= session.GetLastActivity().Sub(created)/part {
 		return
 	}
-	if err := auth.SendSessionCookie(message.Context(), thiz.SessionStorage, auth.NewSessionCookie(
-		session.GetId(), int(lifetime.Seconds()), http.SameSiteLaxMode)); err != nil {
-		err2.HandleError(err)
-	}
+	cookies.SetCookie(auth.NewSessionCookie(
+		session.GetId(), int(lifetime.Seconds()), http.SameSiteLaxMode))
 }
 
 // publishCsrfToken puts the session's current CSRF token on the response, minting one

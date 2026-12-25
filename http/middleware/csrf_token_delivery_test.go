@@ -52,8 +52,6 @@ type fakeSessionStorage struct {
 	addErr  error
 }
 
-func (s *fakeSessionStorage) GetSessionById(string) (core.ISession, error) { return nil, nil }
-
 func (s *fakeSessionStorage) GetSessionLifetime() time.Duration { return time.Hour }
 
 func (s *fakeSessionStorage) AddSession(session core.ISession) error {

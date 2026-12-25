@@ -15,19 +15,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - A visitor who comes back after a break and signs in is no longer signed out by a request that was sent
   before the login and answered after it. That request had renewed the session from before, or been given
-  a new one, and a browser keeps the cookie that arrives last. A session cookie is looked at once more
-  just before the response is sent now, and taken back, with the `X-CSRF-Token` of its session, if a login
-  or a logout has ended the session in the meantime. The same goes for the cookie that is sent again to a
-  user who keeps working. This costs up to two lookups in the session store, and only for a response that
-  renews a session, sends its cookie again, or replaces one the store no longer has.
+  a new one because the store no longer had it, and a browser keeps the cookie that arrives last. Such a
+  cookie is looked at once more just before the response is sent, and taken back, with the `X-CSRF-Token`
+  of its session, if the visitor has logged in or out in the meantime. This is one more lookup in the
+  session store for these responses, which wait for it for half a second at most, and none for others.
+  They set the cookie once now, however often the handler has asked for the session. A session that an
+  application's own storage or strategy renews is not looked at.
 
 ### Added
 
 - `http.ResponseWriterWrapper.BeforeHeaders` and `http.CookieManager.BeforeHeaders` call a function just
   before the headers of a response are sent. If your application puts a response writer or a cookie manager
   of its own in place of these, give it this method, or a late answer can still undo a login there.
-- `auth.SendSessionCookie` sets the cookie of a session in this way, for an authentication strategy of
-  your own.
 
 ## [2.9.1] - 2026-12-25
 

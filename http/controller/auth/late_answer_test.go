@@ -49,7 +49,9 @@ type siteSetup struct {
 	name        string
 	backend     e2eBackend
 	ownStrategy bool
-	ownStorage  bool
+	// renews reports whether the framework renews a session so that the old identifier leads on. Only
+	// then does a late answer that renewed one give way to a login.
+	renews bool
 }
 
 func siteSetups() []siteSetup {
@@ -62,9 +64,9 @@ func siteSetups() []siteSetup {
 		return storage
 	}}
 	return []siteSetup{
-		{name: "memory", backend: backends[0]},
-		{name: "database", backend: backends[1]},
-		{name: "own storage", backend: own, ownStorage: true},
+		{name: "memory", backend: backends[0], renews: true},
+		{name: "database", backend: backends[1], renews: true},
+		{name: "own storage", backend: own},
 		{name: "own strategy", backend: backends[1], ownStrategy: true},
 	}
 }
@@ -260,6 +262,9 @@ func TestAnAnswerThatIsSlowerThanTheLoginDoesNotUndoIt(t *testing.T) {
 			if setup.name == "memory" {
 				paths = append(paths, "/slow/nothing", "/slow/flush", "/slow/file", "/slow/copy", "/slow/string")
 			}
+			if !setup.renews {
+				paths = nil
+			}
 			for _, path := range paths {
 				t.Run(strings.TrimPrefix(path, "/slow/"), func(t *testing.T) {
 					browser := s.comesBack(t)
@@ -283,6 +288,10 @@ func TestAnAnswerThatIsSlowerThanTheLoginDoesNotUndoIt(t *testing.T) {
 				browser.isSignedInAs("victim-42")
 			})
 
+			if !setup.renews {
+				return
+			}
+
 			t.Run("a login that takes the place of another", func(t *testing.T) {
 				browser := &tab{t: t, site: s}
 				browser.load("/me")
@@ -295,9 +304,6 @@ func TestAnAnswerThatIsSlowerThanTheLoginDoesNotUndoIt(t *testing.T) {
 			})
 
 			t.Run("another request brought the cookie first", func(t *testing.T) {
-				if setup.ownStorage || setup.ownStrategy {
-					t.Skip("the two requests are given sessions that know nothing of each other")
-				}
 				browser := s.comesBack(t)
 				first := browser.loadSlowly("/slow/text")
 				second := browser.loadSlowly("/slow/text")
@@ -317,7 +323,7 @@ func TestALateAnswerBringsTheCookieOfASessionThatGoesOn(t *testing.T) {
 		t.Run(setup.name, func(t *testing.T) {
 			s := newSite(t, setup)
 			basket := "|3 pears"
-			if setup.ownStorage || setup.ownStrategy {
+			if !setup.renews {
 				basket = "|" // RotateSession carries nothing over
 			}
 
@@ -355,6 +361,14 @@ func TestALoginMayRotateItsOwnSession(t *testing.T) {
 			s := newSite(t, setup)
 			fresh := &tab{t: t, site: s}
 			fresh.load("/me")
+			sent := &tab{t: t, site: s}
+			sent.load("/me")
+			t.Run("a form sent twice", func(t *testing.T) {
+				first := answerTo(t, sent.request(http.MethodPost, "/login/rotate", ""))
+				sent.receive(answerTo(t, sent.request(http.MethodPost, "/login/rotate", "")))
+				sent.receive(first)
+				sent.isSignedInAs("victim-42")
+			})
 			for name, browser := range map[string]*tab{
 				"an active session": fresh, "one that is due": s.comesBack(t),
 				"none": {t: t, site: s}, "a forgotten one": {t: t, site: s, cookie: "forgotten"}} {
@@ -367,6 +381,39 @@ func TestALoginMayRotateItsOwnSession(t *testing.T) {
 			}
 		})
 	}
+}
+
+// elsewhere is a strategy that keeps its sessions in a store of its own, and leaves the framework's
+// registered.
+type elsewhere struct {
+	*gorganyauth.StandardAuthStrategy
+	sessions *gorganyauth.MemorySession
+}
+
+func (s *elsewhere) CurrentSession(ctx context.Context) core.ISession {
+	session, err := s.sessions.GetSessionById(s.ResolveSessionId(ctx))
+	if err != nil || session == nil {
+		return nil
+	}
+	return session
+}
+
+// TestTheCookieOfASessionKeptElsewhereIsSentAgain: the registered storage does not know it, which does
+// not mean that it is over.
+func TestTheCookieOfASessionKeptElsewhereIsSentAgain(t *testing.T) {
+	s := newSite(t, siteSetups()[1])
+	own := &elsewhere{s.strategy, gorganyauth.NewMemorySession(time.Hour)}
+	s.middleware.AuthContext.RegisterAuthStrategy(core.DefaultKeyInRegistrar, own)
+	session := gorganyauth.NewSession("kept-elsewhere", time.Now().Add(time.Hour))
+	session.SetUserId("victim-42")
+	session.SetLastActivity(session.GetCreatedAt().Add(-20 * time.Minute))
+	require.NoError(t, own.sessions.AddSession(session))
+
+	browser := &tab{t: t, site: s, cookie: "kept-elsewhere"}
+	answer := answerTo(t, browser.request(http.MethodGet, "/me", ""))
+	require.Len(t, answer.Cookies(), 1)
+	assert.Equal(t, "kept-elsewhere", answer.Cookies()[0].Value)
+	assert.NotEmpty(t, answer.Header.Get(core.CSRFTokenHeader))
 }
 
 // TestALateAnswerAfterALogout brings back neither the session nor its cookie.

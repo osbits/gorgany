@@ -3,6 +3,7 @@ package auth
 import (
 	"errors"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -113,4 +114,76 @@ func TestACookieIsSentIfTheStoreCannotSayMore(t *testing.T) {
 	late.header.Set(core.CSRFTokenHeader, "of-the-login")
 	assert.Equal(t, []string{"theme=dark", SessionCookieName() + "=of-a-login"}, late.send())
 	assert.Equal(t, "of-the-login", late.header.Get(core.CSRFTokenHeader))
+}
+
+// blockedRepo answers nothing until it is released, like a database whose last connection the handler
+// holds.
+type blockedRepo struct {
+	*fakeSessionRepo
+	released chan struct{}
+	asked    atomic.Int32
+}
+
+func (r *blockedRepo) FindById(id string) (*DbSessionEntity, error) {
+	r.asked.Add(1)
+	<-r.released
+	return r.fakeSessionRepo.FindById(id)
+}
+
+// TestAResponseDoesNotWaitForTheStore longer than for a moment. The handler may be what the store waits
+// for, and both waited for ever.
+func TestAResponseDoesNotWaitForTheStore(t *testing.T) {
+	for name, id := range map[string]string{"a renewed session": "idle-1", "an unknown one": "unknown-1"} {
+		t.Run(name, func(t *testing.T) {
+			setup := renewalSetups()[1]
+			setup.idleSession(t, "idle-1")
+			message, late := answering(id)
+			strategy := setup.server(0)
+			if strategy.CurrentSession(contextWith(message)) == nil {
+				_, err := strategy.NewSessionWithoutUser(contextWith(message))
+				require.NoError(t, err)
+			}
+			blocked := &blockedRepo{fakeSessionRepo: setup.repo, released: make(chan struct{})}
+			strategy.sessionManager.(*DbSessionStorage).mediator.sessionRepo = blocked
+
+			start := time.Now()
+			assert.Len(t, late.send(), 1)
+			assert.Less(t, time.Since(start), 10*lateCheckLimit)
+			close(blocked.released)
+		})
+	}
+}
+
+// TestAResponseChecksACookieOnce, however often the handler has asked for the session.
+func TestAResponseChecksACookieOnce(t *testing.T) {
+	setup := renewalSetups()[1]
+	message, late := answering(setup.idleSession(t, "idle-1"))
+	late.header.Add("Set-Cookie", "theme=dark")
+	strategy := setup.server(0)
+	for range 5 {
+		require.NotNil(t, strategy.CurrentSession(contextWith(message)))
+	}
+	require.Greater(t, len(late.header["Set-Cookie"]), 2)
+	open := make(chan struct{})
+	close(open)
+	counting := &blockedRepo{fakeSessionRepo: setup.repo, released: open}
+	strategy.sessionManager.(*DbSessionStorage).mediator.sessionRepo = counting
+
+	cookies := late.send()
+	require.Len(t, cookies, 2, "the application's own and one for the session")
+	assert.Equal(t, "theme=dark", cookies[0])
+	assert.EqualValues(t, 1, counting.asked.Load())
+}
+
+type panickingStorage struct{ core.ISessionStorage }
+
+func (panickingStorage) GetSessionById(string) (core.ISession, error) { panic("broken") }
+
+// TestAStoreThatPanicsDoesNotEndTheProcess: the check runs where no middleware recovers it.
+func TestAStoreThatPanicsDoesNotEndTheProcess(t *testing.T) {
+	setup := renewalSetups()[0]
+	message, late := answering(setup.idleSession(t, "idle-1"))
+	require.NotNil(t, setup.server(0).CurrentSession(contextWith(message)))
+	setup.server(0).sessionManager = panickingStorage{}
+	assert.Len(t, late.send(), 1)
 }

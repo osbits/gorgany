@@ -50,11 +50,7 @@ type sessionReplacer interface {
 // RevokeSession, which a renewal has to call. It renews as it did before, and so does every
 // other storage.
 func (thiz *StandardAuthStrategy) replacer() (sessionReplacer, bool) {
-	return replacerOf(thiz.sessionManager)
-}
-
-func replacerOf(storage core.ISessionStorage) (sessionReplacer, bool) {
-	switch storage := storage.(type) {
+	switch storage := thiz.sessionManager.(type) {
 	case *DbSessionStorage:
 		return storage, true
 	case *MemorySession:
@@ -124,7 +120,7 @@ func (thiz *StandardAuthStrategy) renewSession(
 		cookie = thiz.cookieFor(next)
 	}
 
-	if err := SendSessionCookie(ctx, thiz.sessionManager, cookie); err != nil {
+	if err := sendCookieUnless(ctx, cookie, thiz.isGone(next.GetId())); err != nil {
 		return nil, err
 	}
 	return next, nil
