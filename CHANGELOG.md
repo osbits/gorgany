@@ -11,16 +11,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
-- The rate limiter counts an IPv6 client by its network of 64 bits. It counted each address, and as every
-  connection to the internet comes with such a network at least, a client could send each request from
-  another address and was never limited. This concerns every limit without a `KeyFunc`, and
-  `RateLimitMiddleware.ClientIP`, which a `KeyFunc` usually calls: it returns the first address of the
-  network for an IPv6 client. `message.Request().IP()` returns the address itself, as before. Read the
-  [migration guide](MIGRATION_v2.md#59-upgrading-to-v2101) if your code compares what `ClientIP` returns.
+- The rate limiter counts a client with a public IPv6 address by its network of 64 bits. It counted each
+  address, and as a connection to the internet usually comes with such a network at least, a client could
+  send each request from another address and was never limited. This concerns every limit without a
+  `KeyFunc`, and `RateLimitMiddleware.ClientIP`, which a `KeyFunc` usually calls: it returns the first
+  address of the network for such a client. `message.Request().IP()` returns the address itself, as before.
+  Read the [migration guide](MIGRATION_v2.md#59-upgrading-to-v2101) if your code compares what `ClientIP`
+  returns, or if a translator puts your IPv4 clients into a public IPv6 prefix.
 - Errors about a session no longer have its whole identifier, which is the value of the session cookie. Many
   are written to the log, and whoever could read it could take over a session that was still alive. They have
   the first eight characters now, `session 1f0c9a7e...`, and none of an identifier shorter than 32. This
-  includes the errors of the database that the framework's session store passes on. **Upgrade note:** logs
+  includes the errors of the database that the framework's session store passes on. The statement log,
+  `databases.<name>.log`, still has every value; it is off unless you turn it on. **Upgrade note:** logs
   from before still have the identifiers. Keep them from others until those sessions have ended.
 
 ### Internal

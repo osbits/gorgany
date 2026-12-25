@@ -5298,11 +5298,17 @@ binaries/images.
 
 ### Rate limits count an IPv6 network, not an address (behaviour)
 
-Clients whose IPv6 addresses are in one network of 64 bits, such as the devices of an office, share the
+Clients whose public IPv6 addresses are in one network of 64 bits, such as the devices of an office, share the
 buckets of a limiter, as they do behind one IPv4 address. If a limit is tight, check that it is enough for
 them.
 
-`RateLimitMiddleware.ClientIP` returns the first address of that network for an IPv6 client, for example
+If a translator in front of the server puts the IPv4 clients into a public IPv6 prefix of your own (SIIT-DC,
+or NAT64 with its own prefix), all of them are in one such network, and one client can use up the limit of
+the others. Set a `KeyFunc` with `message.Request().IP()` on each limiter then. The CSRF endpoint has no
+`KeyFunc`: set `DisableRateLimit` on `CsrfController`, and put a limiter of your own on the route. The
+prefixes `64:ff9b::/96` and `64:ff9b:1::/48` are not concerned.
+
+`RateLimitMiddleware.ClientIP` returns the first address of that network for such a client, for example
 `2001:db8:1:2::` for `2001:db8:1:2::50`. As a part of a key that is what you want. Code that compares it with
 an address, or stores it as one, has to use `message.Request().IP()`:
 
@@ -5311,13 +5317,19 @@ rg -n '\.ClientIP\(' --glob '*.go' .
 ```
 
 A `KeyFunc` of your own that uses `message.Request().IP()` still has a bucket for each address. Use
-`limiter.ClientIP(message)` there.
+`limiter.ClientIP(message)` there, unless you have such a translator.
 
 ### Session identifiers in the log
 
 An error about a session has only the first eight characters of its identifier. Search for those. The logs
 written before the update may have identifiers of sessions that are still alive: if others can read them,
 delete the entries, or end the sessions.
+
+Lines that your application writes with `session.GetId()` have the whole identifier. So does the statement
+log, `databases.<name>.log`: leave it off in production.
+
+If you have an `ISessionRepository` of your own, an error of it that names the identifier is wrapped now.
+`errors.Is` and `errors.As` find it; a type assertion, `err.(*MyError)`, does not.
 
 ### Upgrade checks
 

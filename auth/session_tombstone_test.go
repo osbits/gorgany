@@ -196,11 +196,11 @@ func withoutRetryBackoff(t *testing.T) {
 func TestAClientWhoseRevocationFailedKeepsTheIdentifierItMustPresentAgain(t *testing.T) {
 	repo := newFakeSessionRepo()
 	storage := newDbStorage(repo)
-	repo.put(liveRow("stuck", "user-1"))
+	repo.put(liveRow(cookieValue, "user-1"))
 
 	require.Error(t, func() error {
 		repo.deleteErr = assert.AnError
-		return storage.DeleteSessionById("stuck")
+		return storage.DeleteSessionById(cookieValue)
 	}())
 
 	strategy := &StandardAuthStrategy{
@@ -214,10 +214,11 @@ func TestAClientWhoseRevocationFailedKeepsTheIdentifierItMustPresentAgain(t *tes
 		userService: &stubUserService{},
 	}
 
-	msgCtx, cookies := requestCarrying("stuck")
+	msgCtx, cookies := requestCarrying(cookieValue)
 	session, err := strategy.NewSessionWithoutUser(contextWith(msgCtx))
 
 	require.ErrorIs(t, err, ErrRevocationPending)
+	assert.NotContains(t, err.Error(), cookieValue, "SessionMiddleware logs this, and the session is still alive")
 	assert.Nil(t, session)
 	assert.Empty(t, cookiesNamed(cookies, SessionCookieName()),
 		"issuing a replacement cookie here destroys the only handle on the live session")

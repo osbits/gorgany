@@ -220,9 +220,9 @@ func (thiz *RateLimitMiddleware) key(message core.HttpMessage) string {
 // port is never part of it: keyed on the port, every connection would get its own bucket,
 // which is the same as no limit at all.
 //
-// An IPv6 client is keyed on its network, 2001:db8:1:2:: for 2001:db8:1:2::50. A connection to
-// the internet comes with a network of 64 bits at least, and whoever has it can send each request
-// from another of its addresses. message.Request().IP() has the address itself.
+// A client with a public IPv6 address is keyed on its network, 2001:db8:1:2:: for 2001:db8:1:2::50.
+// A connection to the internet usually comes with a network of 64 bits at least, and whoever has it
+// can send each request from another of its addresses. message.Request().IP() has the address itself.
 //
 // Exported because a custom KeyFunc almost always wants it — keying on a username alone
 // lets one attacker lock out every account by guessing against each in turn.
@@ -238,21 +238,16 @@ func (thiz *RateLimitMiddleware) ClientIP(message core.HttpMessage) string {
 	return "unknown"
 }
 
-// nat64 is where a translator puts the IPv4 clients of a server that has only IPv6, with their
-// address in the last 32 bits (RFC 6052).
-var nat64 = netip.MustParsePrefix("64:ff9b::/96")
+// publicIPv6 is the part of the IPv6 addresses that the internet uses (RFC 4291, IANA).
+var publicIPv6 = netip.MustParsePrefix("2000::/3")
 
-// networkOf returns the first address of the /64 that ip is in. An IPv4 address, and one that is not
-// reachable from the internet, is returned as it is: a private network has many clients in one /64,
-// and all of link-local is one.
+// networkOf returns the first address of the /64 that ip is in, for a public IPv6 address. Any other is
+// returned as it is. Outside of the public ones a /64 is not one client: a private network has many in
+// it, all of link-local is one, and a translator (64:ff9b::/96, 64:ff9b:1::/48) puts all of IPv4 into one.
 func networkOf(ip string) string {
 	addr, err := netip.ParseAddr(ip)
-	if err != nil || addr.Is4() || addr.IsPrivate() || !addr.IsGlobalUnicast() {
+	if err != nil || !publicIPv6.Contains(addr.WithZone("")) {
 		return ip
-	}
-	if nat64.Contains(addr) {
-		all := addr.As16()
-		return netip.AddrFrom4([4]byte(all[12:])).String()
 	}
 	return netip.PrefixFrom(addr, 64).Masked().Addr().String()
 }

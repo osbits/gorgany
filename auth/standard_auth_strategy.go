@@ -88,7 +88,7 @@ func (thiz *StandardAuthStrategy) newSessionWithoutUser(
 	// keeps presenting the stuck id and GetSession retries the revocation on its behalf.
 	if presented := thiz.ResolveSessionId(ctx); presented != "" &&
 		core.RevocationPending(thiz.sessionManager, presented) {
-		return nil, nil, fmt.Errorf("%w: %s", ErrRevocationPending, presented)
+		return nil, nil, fmt.Errorf("%w: %s", ErrRevocationPending, shortId(presented))
 	}
 
 	uid := uuid.NewString()

@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -42,6 +43,12 @@ func TestWithoutId(t *testing.T) {
 	err := withoutId(fmt.Errorf("%w: sessions where id = %s, twice %s", orm.ErrRowGone, cookieValue, cookieValue), cookieValue)
 	assert.Equal(t, orm.ErrRowGone.Error()+": sessions where id = 01234567..., twice 01234567...", err.Error())
 	assert.ErrorIs(t, err, orm.ErrRowGone)
+
+	assert.EqualError(t, withoutId(errors.New("id = token-of-an-app"), "token-of-an-app"), "id = (id not shown)")
+
+	long := cookieValue + cookieValue
+	assert.EqualError(t, withoutId(errors.New("Duplicate entry '"+long[:64]+"' for key"), long),
+		"Duplicate entry '01234567...' for key", "MySQL shows 64 characters of it")
 }
 
 // TestNoErrorHasTheCookieOfTheUser, whatever the store says of the row it could not write or delete.
@@ -85,6 +92,25 @@ func TestNoErrorHasTheCookieOfTheUser(t *testing.T) {
 	}
 }
 
+// mayBePrinted is what the messages of this package have besides text and shortId. It lists what is allowed, and
+// not what an identifier is called: that list was incomplete once, and the identifier was in the log.
+var mayBePrinted = map[string]bool{
+	// errors
+	"err": true, "findErr": true, "passErr": true, "refusal": true, "revokeErr": true,
+	"errAlreadyRevoked": true, "ErrRevocationPending": true, "orm.ErrRowGone": true,
+	// numbers, and names from the configuration
+	"MinJwtSecretLength": true, "SessionIdMaxLength": true, "SessionSweepMaxBatches": true, "batch": true,
+	"lateCheckLimit": true, "len(distinct)": true, "len(secret)": true, "sessionConflictRetries + 1": true,
+	"stillOwed": true, "ConfigSessionCookieSecure": true, "core.DefaultKeyInRegistrar": true, "name": true,
+	"reason": true, "sessionCookieFormReason()": true, "value": true,
+	// the user, whose identifier opens nothing
+	"user.GetId()": true,
+	// printed with %T
+	"claims[\"username\"]": true, "session": true, "t.Claims": true, "token.Claims": true,
+	// a placeholder that nothing was put in for, "${JWT_SECRET}"
+	"secret": true,
+}
+
 // TestEveryMessageShortensTheId reads the source: a message of a rare failure has no other test.
 func TestEveryMessageShortensTheId(t *testing.T) {
 	files, err := filepath.Glob("*.go")
@@ -104,8 +130,12 @@ func TestEveryMessageShortensTheId(t *testing.T) {
 			}
 			messages++
 			for _, argument := range call.Args {
-				if isSessionId(argument) {
-					t.Errorf("%s: the session id is the value of the cookie; pass shortId of it", set.Position(argument.Pos()))
+				for _, part := range partsOf(argument) {
+					printed := types.ExprString(part)
+					if !strings.HasPrefix(printed, "shortId(") && !strings.HasPrefix(printed, "withoutId(") && !mayBePrinted[printed] {
+						t.Errorf("%s: may %s be in a log? If it is the id of a session, the value of its cookie, "+
+							"pass shortId of it. If not, add it to mayBePrinted", set.Position(part.Pos()), printed)
+					}
 				}
 			}
 			return true
@@ -114,33 +144,36 @@ func TestEveryMessageShortensTheId(t *testing.T) {
 	assert.Greater(t, messages, 30, "nothing was checked")
 }
 
-// writesText is true for fmt.Errorf and the methods of the logger, but not for fmt.Sprintf, which also
-// makes values that are stored.
+// writesText is true for errors and for the methods of the logger, but not for fmt.Sprintf, which also makes
+// values that are stored.
 func writesText(call *ast.CallExpr) bool {
 	function, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
 		return false
 	}
 	switch function.Sel.Name {
-	case "Errorf", "Warnf", "Infof", "Debugf", "Panicf", "Error", "Warn", "Info", "Debug", "Panic":
+	case "Errorf", "Warnf", "Infof", "Debugf", "Panicf", "Warn", "Info", "Debug", "Panic":
 		return true
+	case "Error":
+		return len(call.Args) > 0
+	case "New":
+		return types.ExprString(function.X) == "errors"
 	}
 	return false
 }
 
-func isSessionId(argument ast.Expr) bool {
+// partsOf returns what a text is put together from, without the literals.
+func partsOf(argument ast.Expr) []ast.Expr {
 	switch e := argument.(type) {
-	case *ast.Ident:
-		return e.Name == "id" || e.Name == "sessionId"
-	case *ast.SelectorExpr:
-		return e.Sel.Name == "ID"
-	case *ast.CallExpr:
-		method, ok := e.Fun.(*ast.SelectorExpr)
-		if !ok || method.Sel.Name != "GetId" {
-			return false
+	case *ast.BasicLit:
+		return nil
+	case *ast.BinaryExpr:
+		if left, right := partsOf(e.X), partsOf(e.Y); len(left) == 0 || len(right) == 0 {
+			if number, ok := e.Y.(*ast.BasicLit); ok && number.Kind != token.STRING {
+				return []ast.Expr{e}
+			}
+			return append(left, right...)
 		}
-		owner, ok := method.X.(*ast.Ident)
-		return !ok || owner.Name != "user"
 	}
-	return false
+	return []ast.Expr{argument}
 }

@@ -625,7 +625,9 @@ row each time.
   collect both streams. A log file inside a container disappears with the container.
 - **Structured logs.** For JSON, rebind `core.Logger` in `AppProvider.Register`, with an adapter in
   `pkg/adapter/<sink>`, for example over `log/slog`'s `JSONHandler`. Never log a request body, a
-  token, a cookie or a password; log IDs.
+  token, a cookie or a password; log IDs, except that of a session, which is the value of its cookie.
+  Leave `databases.<name>.log` off in production: it writes each statement with its values, and so
+  the ID of every session that is looked up.
 - **Metrics.** The framework exports none. Add a filter in `pkg/middleware` that records the
   route name (never the raw path, which is unbounded), the method, the status and the duration.
   Serve `/metrics` excluded from the session filter, like the probes, and block it at the

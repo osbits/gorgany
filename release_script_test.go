@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -19,7 +20,11 @@ func TestTheReleaseScriptLeavesDevelopOnThePublishedCommit(t *testing.T) {
 	}
 	home := t.TempDir()
 	repository, published := filepath.Join(home, "repository"), filepath.Join(home, "github", "osbits", "gorgany.git")
-	environment := append(os.Environ(),
+	// Without git's own variables: in a hook or a rebase they name the repository of the developer.
+	environment := slices.DeleteFunc(os.Environ(), func(variable string) bool {
+		return strings.HasPrefix(variable, "GIT_")
+	})
+	environment = append(environment,
 		"PATH="+home+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+filepath.Join(home, "gitconfig"), "GIT_SSH_COMMAND=false",
 		"ID_OSBITS_KEY_PATH="+filepath.Join(home, "key"))

@@ -58,13 +58,21 @@ Two details of the route half that matter:
   `/widgets/{id}`, and `/en/login` and `/de/login` that of `/{lang}/login`. Keyed on the path,
   walking the values of a parameter would bypass the limit entirely.
 
-An IPv6 client is its network of 64 bits, not its address. Every connection to the internet comes
-with such a network at least, so one client has more addresses than it could ever use up, and a
-bucket for each would be no limit. `limiter.ClientIP(message)` returns the first address of the
-network, `2001:db8:1:2::` for `2001:db8:1:2::50`; for the address itself, call
-`message.Request().IP()`. An office or a household whose devices are in one network shares its
-buckets, as it does behind one IPv4 address. Addresses that are not on the internet, such as
-`fd00::/8` and `::1`, are not grouped.
+A client with a public IPv6 address (`2000::/3`) is its network of 64 bits, not its address. A
+connection to the internet usually comes with such a network at least, so one client has more
+addresses than it could ever use up, and a bucket for each would be no limit.
+`limiter.ClientIP(message)` returns the first address of the network, `2001:db8:1:2::` for
+`2001:db8:1:2::50`; for the address itself, call `message.Request().IP()`. Other addresses, such as
+`fd00::/8`, `::1` and those of a translator in `64:ff9b::/96`, are not grouped. Know the limits of
+this:
+
+- An office or a household whose devices are in one network shares its buckets, as it does behind
+  one IPv4 address. So do the customers of a hosting provider that puts them into one network.
+- Many connections come with more than one network: a `/56` has 256 of them, a `/48` has 65,536.
+  Limit the attempts for each account as well, where guessing is worth it, such as on a login.
+- If a translator in front of the server puts the IPv4 clients into a public prefix of your own
+  (SIIT-DC, or NAT64 with its own prefix), they are all in one network and share the buckets. Set a
+  `KeyFunc` that uses `message.Request().IP()` then, and adds the route if each is to have its own.
 
 Requests that match no route share one bucket per client. A limiter registered as a filter sees
 the path before later filters rewrite it, so register it after `CaseSensitiveMiddleware` and

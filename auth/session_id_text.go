@@ -17,11 +17,21 @@ func shortId(id string) string {
 // withoutId returns err with id shortened in its text. The ORM names the key of a row it did not
 // find, and a driver may name one that is there already.
 func withoutId(err error, id string) error {
-	const tooShortToTell = 16 // a "7" may be anything in the text
-	if err == nil || len(id) < tooShortToTell || !strings.Contains(err.Error(), id) {
+	const (
+		tooShortToTell = 8  // a "7" may be anything in the text
+		shownByMySQL   = 64 // characters of a duplicate key; it leaves out the others
+	)
+	if err == nil || len(id) < tooShortToTell {
 		return err
 	}
-	return &errorWithoutId{text: strings.ReplaceAll(err.Error(), id, shortId(id)), err: err}
+	text := strings.ReplaceAll(err.Error(), id, shortId(id))
+	if len(id) > shownByMySQL {
+		text = strings.ReplaceAll(text, id[:shownByMySQL], shortId(id))
+	}
+	if text == err.Error() {
+		return err
+	}
+	return &errorWithoutId{text: text, err: err}
 }
 
 type errorWithoutId struct {

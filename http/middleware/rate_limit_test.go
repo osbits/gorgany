@@ -743,8 +743,10 @@ func TestNetworkOf(t *testing.T) {
 		"2a00::1":              "2a00::",
 		"203.0.113.9":          "203.0.113.9",
 		"10.0.0.7":             "10.0.0.7",
-		"64:ff9b::cb00:7109":   "203.0.113.9", // an IPv4 client behind a translator
-		"64:ff9b::cb00:710a":   "203.0.113.10",
+		"2001:db8:1:2::7%eth0": "2001:db8:1:2::",
+		"64:ff9b::cb00:7109":   "64:ff9b::cb00:7109", // IPv4 clients behind a translator
+		"64:ff9b:1::cb00:7109": "64:ff9b:1::cb00:7109",
+		"::ffff:0:cb00:7109":   "::ffff:0:cb00:7109",
 		"fd00:1:2:3::7":        "fd00:1:2:3::7", // a private network
 		"fe80::7":              "fe80::7",
 		"::1":                  "::1",
