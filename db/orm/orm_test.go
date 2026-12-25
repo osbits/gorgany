@@ -650,67 +650,6 @@ func TestSaveRelationsManyToManyUsesExistingRelatedEntity(t *testing.T) {
 	}
 }
 
-func TestSaveManyToManyRelatedEntitySetsReflectablePrimaryKey(t *testing.T) {
-	mockDS := NewMockDataSource()
-	mockDS.session.executor.countRawFunc = func(ctx context.Context, sql string, args ...interface{}) (int64, error) {
-		if !strings.Contains(sql, "FROM test_many_to_many_roles") {
-			t.Fatalf("unexpected existence check SQL: %s", sql)
-		}
-		return 1, nil
-	}
-	mockDS.session.executor.execFunc = func(ctx context.Context, q dbCore.IQueryBuilder) dbCore.QueryResult {
-		return dbCore.QueryResult{RowsAffected: 1}
-	}
-
-	orm := New[*TestManyToManyUser](mockDS.session)
-	role := &TestManyToManyRole{ID: 10, Name: "admin"}
-
-	if err := orm.saveManyToManyRelatedEntity(role); err != nil {
-		t.Fatalf("expected no error, got: %v", err)
-	}
-
-	if role.GetMeta().PrimaryKey != "ID" {
-		t.Fatalf("expected reflectable primary key field name, got: %q", role.GetMeta().PrimaryKey)
-	}
-
-	roleORM := New[*TestManyToManyRole](mockDS.session)
-	if pk := roleORM.getPrimaryKeyValue(role); pk != 10 {
-		t.Fatalf("expected getPrimaryKeyValue to return 10, got: %#v", pk)
-	}
-}
-
-func TestSaveManyToManyRelatedEntityUsesSchemaPrimaryKeyWhenMetaAlreadySet(t *testing.T) {
-	mockDS := NewMockDataSource()
-	mockDS.session.executor.countRawFunc = func(ctx context.Context, sql string, args ...interface{}) (int64, error) {
-		if !strings.Contains(sql, "FROM test_many_to_many_roles") {
-			t.Fatalf("unexpected existence check SQL: %s", sql)
-		}
-		if len(args) != 1 || args[0] != 10 {
-			t.Fatalf("expected schema primary key value 10, got args: %v", args)
-		}
-		return 1, nil
-	}
-	mockDS.session.executor.execFunc = func(ctx context.Context, q dbCore.IQueryBuilder) dbCore.QueryResult {
-		return dbCore.QueryResult{RowsAffected: 1}
-	}
-
-	orm := New[*TestManyToManyUser](mockDS.session)
-	role := &TestManyToManyRole{ID: 10, Name: "admin"}
-	role.SetMeta(&EntityMeta{
-		PrimaryKey:    "ID",
-		LoadedColumns: make(map[string]bool),
-		RelationMeta:  make(map[string]*RelationMeta),
-	})
-
-	if err := orm.saveManyToManyRelatedEntity(role); err != nil {
-		t.Fatalf("expected no error, got: %v", err)
-	}
-
-	if !role.GetMeta().IsLoaded {
-		t.Fatalf("expected existing related entity to be marked as loaded")
-	}
-}
-
 // TestRawQuery tests the RawQuery method
 // TestRawQuery verifies that Finder interface's RawQuery method executes a raw SQL query and returns the first result.
 func TestRawQuery(t *testing.T) {

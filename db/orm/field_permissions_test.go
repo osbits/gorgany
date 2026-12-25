@@ -53,30 +53,23 @@ func (assignedKeyEntity) TableName() string { return "assigned_keys" }
 // insertColumns and updateColumns are the column lists the ORM's walks produce for entity.
 func insertColumns(t *testing.T, entity EntityWithMeta) []string {
 	t.Helper()
-	columns, _ := extractFieldsForInsert(reflect.Indirect(reflect.ValueOf(entity)), primedMeta(t, entity))
+	s, err := keySchema(entity)
+	require.NoError(t, err)
+	columns, _ := insertedColumns(context.Background(), s, structOf(entity))
 	return columns
 }
 
 func updateColumns(t *testing.T, entity EntityWithMeta) []string {
 	t.Helper()
-	fields := extractFieldsForUpdate(reflect.Indirect(reflect.ValueOf(entity)), primedMeta(t, entity))
+	s, err := keySchema(entity)
+	require.NoError(t, err)
+	fields := updatedColumns(context.Background(), s, structOf(entity), entity.GetMeta())
 	columns := make([]string, 0, len(fields))
 	for column := range fields {
 		columns = append(columns, column)
 	}
 	sort.Strings(columns)
 	return columns
-}
-
-// primedMeta returns entity's meta with its key column set, as createEntity and updateEntity
-// set it before they walk the fields.
-func primedMeta(t *testing.T, entity EntityWithMeta) *EntityMeta {
-	t.Helper()
-	meta := entity.GetMeta()
-	if s, err := keySchema(entity); err == nil && len(s.PrimaryFieldDBNames) > 0 {
-		meta.PrimaryKey = s.PrimaryFieldDBNames[0]
-	}
-	return meta
 }
 
 // createdSQL runs Create against Postgres and returns the INSERT it sent.
@@ -155,26 +148,6 @@ func TestAutoIncrementFalseIsInserted(t *testing.T) {
 		"every part of a composite key the caller assigns")
 }
 
-// TestInsertWithoutASchemaSkipsTheReadOnlyTagSegment: without a schema only the tag is there to
-// read, and "->" is the one permission read from it.
-func TestInsertWithoutASchemaSkipsTheReadOnlyTagSegment(t *testing.T) {
-	var columns []string
-	var values []any
-	entity := permissionEntity{Name: "n", Version: []byte{1}, Hidden: "h", CreatedBy: "c"}
-	extractFieldsFromStructSkipRelations(reflect.ValueOf(entity), &EntityMeta{PrimaryKey: "id"}, &columns, &values,
-		map[string]bool{}, false, nil, false, map[string]struct{}{})
-	assert.NotContains(t, columns, "version")
-	assert.NotContains(t, columns, "hidden")
-	assert.Contains(t, columns, "created_by", "the other permissions are gorm's to parse")
-	assert.Contains(t, columns, "name")
-
-	update := map[string]interface{}{}
-	extractUpdateFieldsFromStruct(reflect.ValueOf(entity), &EntityMeta{PrimaryKey: "id"}, map[string]bool{"id": true},
-		update, map[string]bool{}, map[string]struct{}{}, nil, false)
-	assert.NotContains(t, update, "version")
-	assert.Contains(t, update, "name")
-}
-
 // TestExistingFixturesKeepTheirColumnLists pins, for every model this package's tests use, the
 // INSERT and UPDATE column lists the walks produced before they read gorm's permissions. None of
 // these models has a permission tag, and gorm makes an untagged field creatable and updatable,
@@ -213,12 +186,6 @@ func TestExistingFixturesKeepTheirColumnLists(t *testing.T) {
 		{&TestManyToManyRole{}, &TestManyToManyRole{ID: 7}, []string{"name"}, []string{"id", "name"}, []string{"name"}},
 		{&TestManyToManyUser{}, &TestManyToManyUser{ID: 7}, []string{"name"}, []string{"id", "name"}, []string{"name"}},
 		{&TestRelatedEntity{}, &TestRelatedEntity{ID: 7}, []string{"test_id", "category"}, []string{"id", "test_id", "category"}, []string{"category", "test_id"}},
-		// gorm cannot parse this one (NestedStruct is neither a relation nor a Valuer), so the
-		// walks fall back to the tags, as they always did.
-		{&TestEntityWithEmbedded{}, &TestEntityWithEmbedded{ID: 7},
-			[]string{"ID", "name", "description", "status", "NestedStruct", "status_override"},
-			[]string{"ID", "name", "description", "status", "NestedStruct", "status_override"},
-			[]string{"ID", "NestedStruct", "description", "name", "status", "status_override"}},
 	} {
 		name := reflect.TypeOf(tc.zero).Elem().Name()
 		t.Run(name, func(t *testing.T) {

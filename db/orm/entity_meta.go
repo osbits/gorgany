@@ -1,6 +1,9 @@
 package orm
 
 import (
+	"maps"
+	"reflect"
+	"slices"
 	"time"
 
 	dbCore "github.com/osbits/gorgany/v2/db/sql/core"
@@ -14,6 +17,10 @@ type RelationMeta struct {
 	LoadedAt   time.Time
 	Count      int
 	Extra      map[string]interface{}
+
+	// linked holds the keys of the join rows a many-to-many relation was loaded through, so that a
+	// Save writes the difference. It is nil when the ORM did not load the relation.
+	linked map[string]any
 }
 
 // EntityMeta stores metadata about an domain
@@ -57,6 +64,50 @@ type EntityMeta struct {
 	// ErrRowConflict — a different answer from ErrRowGone, and callers act on them
 	// differently: gone means fail closed, conflict means re-read and reconcile.
 	UpdateGuard []dbCore.Condition `json:"-" scheme:"-"`
+
+	// snapshot is what the row held when the entity was loaded with a relation or saved, and
+	// parents what its belongs-to relations did.
+	snapshot snapshot
+	parents  map[string]heldParent
+}
+
+// clone returns a copy for another entity that holds the same row.
+func (e *EntityMeta) clone() *EntityMeta {
+	copied := *e
+	copied.LoadedColumns = maps.Clone(e.LoadedColumns)
+	copied.RelationMeta = maps.Clone(e.RelationMeta)
+	copied.DirtyColumns = maps.Clone(e.DirtyColumns)
+	copied.snapshot = slices.Clone(e.snapshot)
+	copied.parents = maps.Clone(e.parents)
+	return &copied
+}
+
+// metaOf returns entity's meta, and gives it one when it has none.
+func metaOf(entity EntityWithMeta) *EntityMeta {
+	meta := entity.GetMeta()
+	if meta == nil {
+		meta = &EntityMeta{
+			PrimaryKey:    "id",
+			LoadedColumns: make(map[string]bool),
+			RelationMeta:  make(map[string]*RelationMeta),
+		}
+		entity.SetMeta(meta)
+	}
+	return meta
+}
+
+// structOf returns the struct entity is or points to.
+func structOf(entity any) reflect.Value {
+	return reflect.Indirect(reflect.ValueOf(entity))
+}
+
+// tableNameOf returns the table entity's row is in.
+func tableNameOf(entity EntityWithMeta) string {
+	meta := metaOf(entity)
+	if meta.TableName == "" {
+		meta.TableName = GetTableName(entity)
+	}
+	return meta.TableName
 }
 
 // isDirtyColumn reports whether an UPDATE should carry this column.

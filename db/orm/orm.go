@@ -17,6 +17,11 @@ import (
 type ORM[T EntityWithMeta] struct {
 	db  dbCore.ISession `container:"inject"`
 	ctx context.Context
+
+	// unscoped treats soft-deleted rows like any others (see Unscoped).
+	unscoped bool
+	// saving is the cascade a Save belongs to, nil outside of one.
+	saving *cascade
 }
 
 // New creates a new ORM instance for the given domain type
@@ -149,7 +154,7 @@ func (o *ORM[T]) Find(id interface{}) (T, error) {
 		meta.PrimaryKey = primaryKey
 	}
 
-	sql, args, err := builder.From(tableName).Eq(primaryKey, id).Limit(1).ToSQL()
+	sql, args, err := whereAll(builder.From(tableName).Eq(primaryKey, id), o.aliveOnly(entitySchema, "")).Limit(1).ToSQL()
 	if err != nil {
 		return entity, fmt.Errorf("failed to render Find query in ORM for %s: %w", indirectEntityType.Name(), err)
 	}
@@ -198,6 +203,9 @@ func (o *ORM[T]) All() ([]T, error) {
 	builder := o.db.Query()
 	if tableName != "" {
 		builder = builder.From(tableName)
+	}
+	if modelSchema, err := keySchema(sample); err == nil {
+		builder = whereAll(builder, o.aliveOnly(modelSchema, ""))
 	}
 
 	// Convert to SQL
@@ -378,6 +386,10 @@ func (o *ORM[T]) Count() (int64, error) {
 	if tableName != "" {
 		builder = builder.From(tableName)
 	}
+	var sample T
+	if modelSchema, err := keySchema(sample); err == nil {
+		builder = whereAll(builder, o.aliveOnly(modelSchema, ""))
+	}
 
 	sql, args, err := builder.Select("COUNT(*)").ToSQL()
 	if err != nil {
@@ -437,7 +449,7 @@ func (o *ORM[T]) Refresh(entity T) error {
 		return fmt.Errorf("cannot refresh domain: %w", err)
 	}
 
-	sql, args, err := whereAll(o.newBuilder().From(tableName), key).Limit(1).ToSQL()
+	sql, args, err := whereAll(whereAll(o.newBuilder().From(tableName), key), o.aliveOnly(entitySchema, "")).Limit(1).ToSQL()
 	if err != nil {
 		return fmt.Errorf("failed to render Refresh query in ORM for %s: %w", entitySchema.Name, err)
 	}
@@ -461,7 +473,16 @@ func (o *ORM[T]) Refresh(entity T) error {
 	// the fresh copy holds nil there. Copying that nil over a loaded relation, while the meta
 	// still records the relation as loaded, reads to SaveRelations as "loaded and then
 	// cleared", and the next Save deleted every join row of a many-to-many relation. The
-	// relations the caller loaded stay as they were.
+	// relations the caller loaded stay as they were, those of an embedded struct too, which is
+	// copied whole and gets them back afterwards.
+	held := map[*schema.Relationship]reflect.Value{}
+	for _, rel := range sortedRelations(entitySchema) {
+		if field, ok := fieldAt(entityVal, rel.Field); ok {
+			kept := reflect.New(field.Type()).Elem()
+			kept.Set(field)
+			held[rel] = kept
+		}
+	}
 	for i := 0; i < refreshedVal.NumField(); i++ {
 		field := refreshedVal.Type().Field(i)
 		if field.Name == "Meta" || field.Name == "BaseEntity" {
@@ -476,13 +497,38 @@ func (o *ORM[T]) Refresh(entity T) error {
 		}
 		target.Set(refreshedVal.Field(i))
 	}
+	for rel, kept := range held {
+		if field, ok := fieldAt(entityVal, rel.Field); ok && field.CanSet() {
+			field.Set(kept)
+		}
+	}
 
 	// Update metadata
 	meta.IsLoaded = true
 	meta.IsDirty = false
 	meta.DataSource = o.db.DataSource()
+	meta.snapshot = takeSnapshot(o.context(), entitySchema, entityVal)
 
 	return nil
+}
+
+// modelQuery completes a caller's query for the model of s: it reads the model's table, and only
+// its rows that are not soft-deleted.
+//
+// A query that joins other tables and names no columns selects those of the model's table. It used
+// to select *, and a column of the joined table with the same name, id above all, was scanned over
+// the model's own: the entity then carried another row's key into the next Save.
+func (o *ORM[T]) modelQuery(qb dbCore.IQueryBuilder, s *schema.Schema, tableName string) dbCore.IQueryBuilder {
+	qb = qb.From(tableName)
+	query := qb.Build()
+	qualifier := ""
+	if len(query.Joins) > 0 {
+		qualifier = tableName
+		if query.Select == nil || len(query.Select.Fields) == 0 {
+			qb = qb.Select(tableName + ".*")
+		}
+	}
+	return whereAll(qb, o.aliveOnly(s, qualifier))
 }
 
 // AllByQuery executes the given query builder and returns all results
@@ -507,8 +553,7 @@ func (o *ORM[T]) AllByQuery(qb dbCore.IQueryBuilder) ([]T, error) {
 		tableName = GetTableName(indirectEntityType)
 	}
 
-	qb = qb.From(tableName)
-	sql, args, err := qb.ToSQL()
+	sql, args, err := o.modelQuery(qb, entitySchema, tableName).ToSQL()
 	if err != nil {
 		return entities, fmt.Errorf("failed to render AllByQuery in ORM: %w", err)
 	}
@@ -568,8 +613,7 @@ func (o *ORM[T]) FirstByQuery(qb dbCore.IQueryBuilder) (T, error) {
 		tableName = GetTableName(entity)
 	}
 
-	qb = qb.Limit(1).From(tableName)
-	sql, args, err := qb.ToSQL()
+	sql, args, err := o.modelQuery(qb.Limit(1), entitySchema, tableName).ToSQL()
 	if err != nil {
 		return entity, fmt.Errorf("failed to render FirstByQuery in ORM: %w", err)
 	}
@@ -635,6 +679,19 @@ func (o *ORM[T]) CountByQuery(qb dbCore.IQueryBuilder) (int64, error) {
 	tableName := entitySchema.Table
 	if tableName == "" {
 		tableName = GetTableName(entity)
+	}
+
+	// A FROM the caller chose is another source, whose rows are not this model's.
+	source := qb.Build()
+	if source == nil || source.From == nil || (!source.From.IsSubquery && source.From.Table == tableName) {
+		qualifier := ""
+		if source != nil && len(source.Joins) > 0 {
+			qualifier = tableName
+			if source.From != nil && source.From.Alias != "" {
+				qualifier = source.From.Alias
+			}
+		}
+		qb = whereAll(qb, o.aliveOnly(entitySchema, qualifier))
 	}
 
 	query, err := countQuery(qb.Build(), tableName)

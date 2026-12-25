@@ -80,6 +80,21 @@ type findRecorder struct {
 	query []*dbCore.Query
 }
 
+// preload loads relation for owners as a PreloadBuilder does for the entities it read.
+func preload[T EntityWithMeta](t *testing.T, mockDS *MockDataSource, owners []T, relation string, condition any) {
+	t.Helper()
+	builder := New[T](mockDS.session).Preload().WithCondition(relation, condition)
+	require.NoError(t, builder.load(owners))
+}
+
+func chunkParents(ids ...int64) []*chunkParent {
+	parents := make([]*chunkParent, len(ids))
+	for i, id := range ids {
+		parents[i] = &chunkParent{ID: id}
+	}
+	return parents
+}
+
 func recordFinds(t *testing.T, mockDS *MockDataSource, answer func(args []any, dest interface{})) *findRecorder {
 	t.Helper()
 	recorder := &findRecorder{}
@@ -144,13 +159,11 @@ func TestManyToManyJoinUsesRelatedPrimaryKeyColumn(t *testing.T) {
 	t.Run("the batch load", func(t *testing.T) {
 		mockDS := NewMockDataSource()
 		recorder := recordFinds(t, mockDS, nil)
-		o := New[*chunkParent](mockDS.session)
-		parents := map[interface{}]*chunkParent{int64(1): {ID: 1}}
-		require.NoError(t, o.batchLoadRelation(parents, []any{int64(1)}, "Badges", nil))
-		require.Len(t, recorder.sql, 1)
-		assert.Equal(t, "SELECT chunk_badges.*, chunk_parent_badges.chunk_parent_id as _join_fk FROM chunk_badges "+
+		preload(t, mockDS, chunkParents(1, 2), "Badges", nil)
+		require.Len(t, recorder.sql, 1, "no badge, so no join row is read")
+		assert.Equal(t, "SELECT chunk_badges.* FROM chunk_badges "+
 			"INNER JOIN chunk_parent_badges ON (chunk_badges.code = chunk_parent_badges.chunk_badge_code) "+
-			"WHERE chunk_parent_badges.chunk_parent_id IN (?)", recorder.sql[0])
+			"WHERE chunk_parent_badges.chunk_parent_id IN (?, ?)", recorder.sql[0])
 	})
 }
 
@@ -229,41 +242,22 @@ func TestManyToManyJoinKeepsNamesThatAreNotSimple(t *testing.T) {
 	}
 }
 
-// TestManyToManySelectListIsSplit: the batch load's select list is two items. As one string,
-// "t.*, j.c as _join_fk", it is an expression a dialect that quotes names can only emit as
-// written; as two, each is a name it recognises. Postgres joins them as it joined the one.
-func TestManyToManySelectListIsSplit(t *testing.T) {
-	mockDS := NewMockDataSource()
-	recorder := recordFinds(t, mockDS, nil)
-	o := New[*chunkParent](mockDS.session)
-	require.NoError(t, o.batchLoadRelation(map[interface{}]*chunkParent{int64(1): {ID: 1}}, []any{int64(1)}, "Badges", nil))
-	require.Len(t, recorder.query, 1)
-	assert.Equal(t, []string{"chunk_badges.*", "chunk_parent_badges.chunk_parent_id as _join_fk"},
-		recorder.query[0].Select.Fields)
-}
-
 // TestInListChunkingRespectsDialectLimit runs each IN site against a dialect that allows three
 // bind parameters per statement.
 func TestInListChunkingRespectsDialectLimit(t *testing.T) {
-	keys := []any{int64(1), int64(2), int64(3), int64(4), int64(5)}
-
 	t.Run("has many", func(t *testing.T) {
 		mockDS := NewMockDataSource()
 		mockDS.session.queryFn = limitedBuilder(3)
 		recorder := recordFinds(t, mockDS, func(args []any, dest interface{}) {
 			// One child per parent named in this query's IN; the last arg is the condition's.
-			loaded := dest.(*[]interface{})
+			loaded := dest.(*[]*chunkChild)
 			for _, arg := range args[:len(args)-1] {
 				*loaded = append(*loaded, &chunkChild{ID: arg.(int64) * 10, ParentID: arg.(int64)})
 			}
 		})
 
-		parents := map[interface{}]*chunkParent{}
-		for _, key := range keys {
-			parents[key] = &chunkParent{ID: key.(int64)}
-		}
-		o := New[*chunkParent](mockDS.session)
-		require.NoError(t, o.batchLoadRelation(parents, keys, "Children", map[string]interface{}{"kind": "toy"}))
+		parents := chunkParents(1, 2, 3, 4, 5)
+		preload(t, mockDS, parents, "Children", map[string]interface{}{"kind": "toy"})
 
 		// One condition value leaves two per IN list.
 		require.Len(t, recorder.sql, 3)
@@ -281,18 +275,17 @@ func TestInListChunkingRespectsDialectLimit(t *testing.T) {
 		mockDS := NewMockDataSource()
 		mockDS.session.queryFn = limitedBuilder(3)
 		recorder := recordFinds(t, mockDS, func(args []any, dest interface{}) {
-			loaded := dest.(*[]interface{})
+			loaded := dest.(*[]*chunkOwner)
 			for _, arg := range args {
 				*loaded = append(*loaded, &chunkOwner{ID: arg.(int64)})
 			}
 		})
 
-		pets := map[interface{}]*chunkPet{}
-		for _, key := range keys {
-			pets[key] = &chunkPet{ID: key.(int64), OwnerID: key.(int64) + 100}
+		var pets []*chunkPet
+		for id := range int64(5) {
+			pets = append(pets, &chunkPet{ID: id, OwnerID: id + 100})
 		}
-		o := New[*chunkPet](mockDS.session)
-		require.NoError(t, o.batchLoadRelation(pets, keys, "Owner", nil))
+		preload(t, mockDS, pets, "Owner", nil)
 
 		require.Len(t, recorder.sql, 2, "three owner keys per query")
 		total := 0
@@ -312,12 +305,7 @@ func TestInListChunkingRespectsDialectLimit(t *testing.T) {
 		mockDS.session.queryFn = limitedBuilder(3)
 		recorder := recordFinds(t, mockDS, nil)
 
-		o := New[*chunkParent](mockDS.session)
-		parents := map[interface{}]*chunkParent{}
-		for _, key := range keys {
-			parents[key] = &chunkParent{ID: key.(int64)}
-		}
-		require.NoError(t, o.batchLoadRelation(parents, keys, "Badges", nil))
+		preload(t, mockDS, chunkParents(1, 2, 3, 4, 5), "Badges", nil)
 		assert.Equal(t, [][]any{{int64(1), int64(2), int64(3)}, {int64(4), int64(5)}}, recorder.args)
 	})
 
@@ -363,16 +351,14 @@ func TestInListChunkingRespectsDialectLimit(t *testing.T) {
 // TestNoChunkingWithoutLimit: Postgres and MySQL declare no limit, so a load is the one query
 // it always was, however many keys it names.
 func TestNoChunkingWithoutLimit(t *testing.T) {
-	keys := make([]any, 5000)
-	parents := map[interface{}]*chunkParent{}
-	for i := range keys {
-		keys[i] = int64(i + 1)
-		parents[keys[i]] = &chunkParent{ID: int64(i + 1)}
+	ids := make([]int64, 5000)
+	for i := range ids {
+		ids[i] = int64(i + 1)
 	}
 
 	mockDS := NewMockDataSource()
 	recorder := recordFinds(t, mockDS, nil)
-	require.NoError(t, New[*chunkParent](mockDS.session).batchLoadRelation(parents, keys, "Children", nil))
+	preload(t, mockDS, chunkParents(ids...), "Children", nil)
 	require.Len(t, recorder.sql, 1)
 	assert.Len(t, recorder.args[0], 5000)
 }

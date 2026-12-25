@@ -19,7 +19,12 @@ import (
 // guessed at: the fallback these paths used to share assumed a single column called "id",
 // and a WHERE that leaves out a key column matches every row that shares the rest.
 func keySchema(entity any) (*schema.Schema, error) {
-	entitySchema, err := schema.Parse(entity, &sync.Map{}, schema.NamingStrategy{})
+	return parseSchema(entity, &sync.Map{})
+}
+
+// parseSchema is keySchema with a cache, for a caller that asks for many entities of a few types.
+func parseSchema(entity any, cache *sync.Map) (*schema.Schema, error) {
+	entitySchema, err := schema.Parse(entity, cache, schema.NamingStrategy{})
 	if err != nil {
 		return nil, fmt.Errorf("orm: cannot read the primary key of %T: %w", entity, err)
 	}

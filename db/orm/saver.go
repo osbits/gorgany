@@ -30,24 +30,18 @@ var ErrRowGone = errors.New("orm: the row this entity was loaded from no longer 
 // look like a revocation.
 var ErrRowConflict = errors.New("orm: the row this entity was loaded from has changed since it was read")
 
-// Save saves an domain (creates if new, updates if existing)
+// Save writes the entity's row, inserting it if it is new and updating it if it was loaded, and
+// what its relations hold: see SaveRelations.
 func (o *ORM[T]) Save(entity T) error {
 	if isNilValue(entity) {
 		return errors.New("domain cannot be nil")
 	}
-	meta := entity.GetMeta()
-	if meta == nil {
-		meta = &EntityMeta{
-			PrimaryKey:    "id",
-			LoadedColumns: make(map[string]bool),
-			RelationMeta:  make(map[string]*RelationMeta),
+	return o.cascading(func(o *ORM[T]) error {
+		if !metaOf(entity).IsLoaded {
+			return o.createEntity(entity)
 		}
-		entity.SetMeta(meta)
-	}
-	if !meta.IsLoaded {
-		return o.createEntity(entity)
-	}
-	return o.updateEntity(entity, false)
+		return o.updateEntity(entity, false)
+	})
 }
 
 // Create inserts a new domain into the database.
@@ -55,7 +49,7 @@ func (o *ORM[T]) Create(entity T) error {
 	if isNilValue(entity) {
 		return errors.New("domain cannot be nil")
 	}
-	return o.createEntity(entity)
+	return o.cascading(func(o *ORM[T]) error { return o.createEntity(entity) })
 }
 
 // Update modifies an existing domain in the database.
@@ -63,7 +57,7 @@ func (o *ORM[T]) Update(entity T) error {
 	if isNilValue(entity) {
 		return errors.New("domain cannot be nil")
 	}
-	return o.updateEntity(entity, false)
+	return o.cascading(func(o *ORM[T]) error { return o.updateEntity(entity, false) })
 }
 
 // UpdateExisting modifies an existing domain and fails with ErrRowGone when its row is not
@@ -80,7 +74,7 @@ func (o *ORM[T]) UpdateExisting(entity T) error {
 	if isNilValue(entity) {
 		return errors.New("domain cannot be nil")
 	}
-	return o.updateEntity(entity, true)
+	return o.cascading(func(o *ORM[T]) error { return o.updateEntity(entity, true) })
 }
 
 // Delete deletes an domain.
@@ -89,6 +83,9 @@ func (o *ORM[T]) UpdateExisting(entity T) error {
 // used to be addressed by the first key's Go field name, which it also wrote into
 // meta.PrimaryKey, so `UserID` reached the server as the column name and a composite key
 // deleted every row that shared its first part.
+//
+// The row of a model with a gorm.DeletedAt field is marked as deleted instead of removed, and the
+// field is set. Reads leave it out from then on: see Unscoped.
 func (o *ORM[T]) Delete(entity T) error {
 	if isNilValue(entity) {
 		return errors.New("domain cannot be nil")
@@ -131,12 +128,24 @@ func (o *ORM[T]) Delete(entity T) error {
 		return fmt.Errorf("cannot delete domain: %w", err)
 	}
 
-	builder := whereAll(o.db.Query().Delete(tableName), key)
+	builder := o.db.Query().Delete(tableName)
+	soft, now := o.softDeleteOf(entitySchema), clock()
+	if soft != nil {
+		builder = o.db.Query().Update(tableName).Set(soft.field.DBName, now)
+	}
+	builder = whereAll(whereAll(builder, key), o.aliveOnly(entitySchema, ""))
 
 	// Execute the query
 	queryRes := o.db.Executor().Exec(o.context(), builder)
 	if queryRes.Error != nil {
 		return fmt.Errorf("failed to delete domain: %w", queryRes.Error)
+	}
+	if entityVal := structOf(entity); soft != nil && queryRes.RowsAffected > 0 && entityVal.CanAddr() {
+		if err := soft.field.Set(o.context(), entityVal, now); err != nil {
+			return fmt.Errorf("orm: the row of %s was marked as deleted, but %s could not be set on the entity: %w",
+				tableName, soft.field.DBName, err)
+		}
+		meta.snapshot.renew(o.context(), entitySchema, entityVal, []string{soft.field.DBName})
 	}
 
 	// Execute after hooks
@@ -162,18 +171,11 @@ func (o *ORM[T]) Delete(entity T) error {
 // matched to its field by exact column name first and then ignoring case, since an engine may
 // report a name folded: Postgres returns RETURNING Id as id.
 func (o *ORM[T]) createEntity(entity T) error {
-	meta := entity.GetMeta()
-	if meta == nil {
-		meta = &EntityMeta{
-			PrimaryKey:    "id",
-			LoadedColumns: make(map[string]bool),
-			RelationMeta:  make(map[string]*RelationMeta),
-			IsLoaded:      false,
-		}
-		entity.SetMeta(meta)
-	}
+	meta := metaOf(entity)
+	state := o.saving.visit(entity)
+	state.begun = true
 
-	entitySchema, err := keySchema(entity)
+	entitySchema, err := o.saving.schemaOf(entity)
 	if err != nil {
 		return fmt.Errorf("cannot create domain: %w", err)
 	}
@@ -220,14 +222,18 @@ func (o *ORM[T]) createEntity(entity T) error {
 		return err
 	}
 
+	// What the entity belongs to comes first: its key goes into this row.
+	if err := o.saveParents(entity, entitySchema); err != nil {
+		return fmt.Errorf("failed to auto-save relations: %w", err)
+	}
+
 	// After the hooks, so a time one of them set is kept, and before the columns are read,
 	// so the INSERT carries the time (see stampCreateTimes).
 	if err := stampCreateTimes(o.context(), entitySchema, val); err != nil {
 		return err
 	}
 
-	// Extract field values using our new function that supports embedded structs
-	columns, values := extractFieldsForInsert(val, meta)
+	columns, values := insertedColumns(o.context(), entitySchema, val)
 	inserted := make(map[string]bool, len(columns))
 	for _, column := range columns {
 		inserted[column] = true
@@ -312,6 +318,8 @@ func (o *ORM[T]) createEntity(entity T) error {
 	meta.IsLoaded = true
 	meta.IsDirty = false
 	meta.DataSource = o.db.DataSource()
+	meta.snapshot = takeSnapshot(o.context(), entitySchema, val)
+	state.exists, state.written, state.linked = true, true, nil
 
 	// Execute after hooks
 	if hook, ok := any(entity).(interface{ AfterCreate(*gorm.DB) error }); ok {
@@ -327,7 +335,7 @@ func (o *ORM[T]) createEntity(entity T) error {
 	}
 
 	// Auto-save relations after creating the main domain
-	if err := o.SaveRelations(entity); err != nil {
+	if err := o.saveChildren(entity, entitySchema); err != nil {
 		return fmt.Errorf("failed to auto-save relations: %w", err)
 	}
 
@@ -356,19 +364,13 @@ func (o *ORM[T]) createEntity(entity T) error {
 // a guard therefore means either the row is gone or the guard lost, and the existence probe
 // below tells them apart.
 func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
-	meta := entity.GetMeta()
-	if meta == nil {
-		meta = &EntityMeta{
-			PrimaryKey:    "id",
-			LoadedColumns: make(map[string]bool),
-			RelationMeta:  make(map[string]*RelationMeta),
-		}
-		entity.SetMeta(meta)
-	}
+	meta := metaOf(entity)
+	state := o.saving.visit(entity)
+	state.begun, state.exists = true, true
 
 	// The key columns come from the schema. A schema gorm cannot parse is refused (see
 	// keySchema) rather than addressed through a guessed "id" column.
-	entitySchema, err := keySchema(entity)
+	entitySchema, err := o.saving.schemaOf(entity)
 	if err != nil {
 		return fmt.Errorf("cannot update domain: %w", err)
 	}
@@ -415,8 +417,26 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 		return err
 	}
 
-	// Extract field values using our new function that supports embedded structs
-	updateFields := extractFieldsForUpdate(val, meta)
+	// Refused before a statement is sent, so a Save whose cascade is refused writes nothing at
+	// all rather than the entity's own row and then an error (see checkCascade).
+	if err := o.checkCascade(entity, entitySchema, val); err != nil {
+		return err
+	}
+
+	// What the entity belongs to comes first: its key goes into this row, whatever DirtyColumns
+	// names.
+	if err := o.saveParents(entity, entitySchema); err != nil {
+		return fmt.Errorf("failed to auto-save relations: %w", err)
+	}
+	updateFields := updatedColumns(o.context(), entitySchema, val, meta)
+	for _, column := range state.linked {
+		value, _ := entitySchema.FieldsByDBName[column].ValueOf(o.context(), val)
+		updateFields[column] = value
+	}
+
+	// A row that was soft-deleted since is as gone as one that was removed. Without this, writing
+	// back a copy read before that would have cleared the mark.
+	key = append(key, o.aliveOnly(entitySchema, "")...)
 
 	// A DirtyColumns set that named nothing writable leaves no SET clause, and so does a model
 	// whose every column is a key column, such as a join row. An UPDATE with no SET is a syntax
@@ -434,13 +454,11 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 		}
 		meta.IsDirty = false
 		meta.IsLoaded = true
+		state.written = true
+		if err := o.saveChildren(entity, entitySchema); err != nil {
+			return fmt.Errorf("failed to auto-save relations: %w", err)
+		}
 		return nil
-	}
-
-	// Refused before the statement is sent, so a Save whose cascade is refused writes nothing
-	// at all rather than the entity's own row and then an error (see checkCascade).
-	if err := o.checkCascade(entity, entitySchema, val); err != nil {
-		return err
 	}
 
 	// Only now that the statement is going to be sent: an update with nothing to write does
@@ -518,6 +536,10 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 	// Update metadata
 	meta.IsDirty = false
 	meta.IsLoaded = true
+	if len(meta.DirtyColumns) == 0 {
+		meta.snapshot = takeSnapshot(o.context(), entitySchema, val)
+	}
+	state.written, state.linked = true, nil
 
 	// Execute after hooks
 	if hook, ok := any(entity).(interface{ AfterUpdate(*gorm.DB) error }); ok {
@@ -533,7 +555,7 @@ func (o *ORM[T]) updateEntity(entity T, requireRow bool) error {
 	}
 
 	// Auto-save relations after updating the main domain
-	if err := o.SaveRelations(entity); err != nil {
+	if err := o.saveChildren(entity, entitySchema); err != nil {
 		return fmt.Errorf("failed to auto-save relations: %w", err)
 	}
 
