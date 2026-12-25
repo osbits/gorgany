@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"os"
 	"testing"
 
@@ -276,7 +277,7 @@ func TestDownIsNoLongerAStub(t *testing.T) {
 	assert.PanicsWithError(t,
 		`datasource "default" is not configured; check the `+"`databases`"+
 			` config key and the --datasource flag`,
-		func() { cmd.down(nil) },
+		func() { cmd.down(context.Background()) },
 		"down must report a missing datasource, not silently succeed")
 }
 
@@ -285,7 +286,7 @@ func TestDownRejectsABadStepsFlagBeforeTouchingTheDatabase(t *testing.T) {
 	withArgs(t, "db:migrate", "down", "--steps=0")
 
 	cmd := MigrateCommand{dataContext: &stubDataContext{}, dbContext: &fakeDBContext{}}
-	assert.Panics(t, func() { cmd.down(nil) })
+	assert.Panics(t, func() { cmd.down(context.Background()) })
 }
 
 // TestExecuteRejectsAnUnknownSubcommandAndSaysHow
@@ -300,7 +301,7 @@ func TestExecuteRejectsAnUnknownSubcommandAndSaysHow(t *testing.T) {
 		assert.Contains(t, r.(string), "--datasource")
 		assert.Contains(t, r.(string), "--steps")
 	}()
-	cmd.Execute(nil)
+	cmd.Execute(context.Background())
 }
 
 func TestExecuteRequiresASubcommand(t *testing.T) {
@@ -313,7 +314,7 @@ func TestExecuteRequiresASubcommand(t *testing.T) {
 		require.NotNil(t, r)
 		assert.Contains(t, r.(string), "db:migrate up")
 	}()
-	cmd.Execute(nil)
+	cmd.Execute(context.Background())
 }
 
 type stubDataContext struct {

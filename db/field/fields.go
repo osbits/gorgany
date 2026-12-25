@@ -37,7 +37,7 @@ func (thiz *NullField[T]) SetValue(v any) {
 		thiz.V = emptyValue
 		thiz.Valid = false
 		return
-	} else if rv.Kind() != reflect.Ptr {
+	} else if rv.Kind() != reflect.Pointer {
 		thiz.V = v.(T)
 		thiz.Valid = true
 		return
@@ -47,7 +47,7 @@ func (thiz *NullField[T]) SetValue(v any) {
 		return
 	}
 
-	if rtEmptyValue.Kind() != reflect.Ptr {
+	if rtEmptyValue.Kind() != reflect.Pointer {
 		v = rv.Elem().Interface()
 	}
 	thiz.V = v.(T)

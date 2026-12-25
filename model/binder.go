@@ -17,7 +17,7 @@ type FieldBinder struct {
 
 func (thiz FieldBinder) BindField(model any, field string, value any) error {
 	rvModel := reflect.ValueOf(model)
-	if rvModel.Kind() != reflect.Ptr {
+	if rvModel.Kind() != reflect.Pointer {
 		return fmt.Errorf("LimitedFieldsBinder: Model must be a pointer")
 	}
 	rvModel = util.IndirectValue(rvModel)
@@ -68,7 +68,7 @@ func (thiz FieldBinder) BindField(model any, field string, value any) error {
 
 func (thiz FieldBinder) BindProtectedField(model any, field string, value any) error {
 	rvModel := reflect.ValueOf(model)
-	if rvModel.Kind() != reflect.Ptr {
+	if rvModel.Kind() != reflect.Pointer {
 		return fmt.Errorf("LimitedFieldsBinder: Model must be a pointer")
 	}
 	rvModel = util.IndirectValue(rvModel)
@@ -82,7 +82,7 @@ func (thiz FieldBinder) BindProtectedField(model any, field string, value any) e
 
 	if protectedFieldsModel, ok := model.(core.LimitedFieldsMarshaller); ok {
 		isProtectedAllowed := util.InArrayFunc(protectedFieldsModel.AllowedProtectedFields(), func(el string) bool {
-			return strings.ToLower(field) == strings.ToLower(el)
+			return strings.EqualFold(field, el)
 		})
 
 		if !isProtectedAllowed {
@@ -126,7 +126,7 @@ func (thiz FieldBinder) BindProtectedField(model any, field string, value any) e
 
 func (thiz FieldBinder) BindFieldClosure(model any, field string, closure any) error {
 	rvModel := reflect.ValueOf(model)
-	if rvModel.Kind() != reflect.Ptr {
+	if rvModel.Kind() != reflect.Pointer {
 		return fmt.Errorf("LimitedFieldsBinder: Model must be a pointer")
 	}
 
@@ -188,7 +188,7 @@ func (thiz FieldBinder) BindFieldClosure(model any, field string, closure any) e
 func (thiz FieldBinder) BindFields(model any, donor any, fields []string) error {
 	rvDonor := reflect.ValueOf(donor)
 
-	if rvDonor.Kind() != reflect.Ptr {
+	if rvDonor.Kind() != reflect.Pointer {
 		return fmt.Errorf("LimitedFieldsBinder: Model must be a pointer")
 	}
 
@@ -215,7 +215,7 @@ func (thiz FieldBinder) BindFields(model any, donor any, fields []string) error 
 }
 
 func (thiz FieldBinder) isPublicFieldAllowed(field string, model any) bool {
-	allowedFields := make([]string, 0)
+	var allowedFields []string
 	if limitedFields, ok := model.(core.LimitedFieldsMarshaller); ok {
 		allowedFields = limitedFields.AllowedFields()
 	} else {
@@ -249,9 +249,5 @@ func (thiz FieldBinder) matchFieldName(structFieldName, requestedField string) b
 	// 3. Original camelCase conversion logic (for backward compatibility)
 	structCamel := strings.ToLower(strcase.ToLowerCamel(strings.ToLower(structFieldName)))
 	requestedCamel := strings.ToLower(strcase.ToLowerCamel(requestedField))
-	if structCamel == requestedCamel {
-		return true
-	}
-
-	return false
+	return structCamel == requestedCamel
 }

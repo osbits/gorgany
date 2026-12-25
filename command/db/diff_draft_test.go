@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"reflect"
 	"regexp"
@@ -247,7 +248,7 @@ func TestTheDatasourceBindsArgumentsAgainAfterADiff(t *testing.T) {
 	require.True(t, ok)
 	require.NoError(t, gormDb.Exec("SELECT 1 WHERE 1 = ?", 1).Error, "before the diff")
 
-	printed(t, func() { require.NotPanics(t, func() { cmd.Execute(nil) }) })
+	printed(t, func() { require.NotPanics(t, func() { cmd.Execute(context.Background()) }) })
 
 	assert.NoError(t, gormDb.Exec("SELECT 1 WHERE 1 = ?", 1).Error, "after the diff")
 	assert.NoError(t, gormDb.Exec("SELECT 1 WHERE ? < ?", time.Now(), true).Error)

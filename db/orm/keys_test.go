@@ -54,7 +54,6 @@ type statementRecorder struct {
 	rendered   []string
 	args       [][]any
 	raw        []string
-	rawArgs    [][]any
 }
 
 func recordStatements(t *testing.T, mockDS *MockDataSource) *statementRecorder {

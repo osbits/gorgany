@@ -1,0 +1,22 @@
+package provider
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/osbits/gorgany/v2/app/core"
+	"github.com/osbits/gorgany/v2/service"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// TestAnErrorAtBootIsLogged: a provider of the application whose binding fails left the framework's
+// without what it needs, and nothing told.
+func TestAnErrorAtBootIsLogged(t *testing.T) {
+	c := service.NewContainer()
+	require.NoError(t, c.SingletonLazy(func() (core.Ii18nManager, error) { return nil, errors.New("no texts") }))
+
+	log := captureProviderLog(t)
+	NewI18nProvider().Boot(c)
+	assert.Contains(t, log.text(), "no texts")
+}

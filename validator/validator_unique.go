@@ -15,7 +15,7 @@ import (
 
 func validateUnique(fieldLevel goValidator.FieldLevel) bool {
 	reflectParent := fieldLevel.Parent()
-	if reflectParent.Type().Kind() != reflect.Ptr {
+	if reflectParent.Type().Kind() != reflect.Pointer {
 		reflectParent = reflect.NewAt(reflectParent.Type(), unsafe.Pointer(reflectParent.UnsafeAddr()))
 	}
 	parent := reflectParent.Interface()

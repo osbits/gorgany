@@ -17,7 +17,7 @@ import (
 // types hold them: a *int64 foreign key and the int key it points at, say. It returns false for a
 // value it cannot judge, such as a struct that is not a driver.Valuer.
 func digest(value any) (string, bool) {
-	if pointer := reflect.ValueOf(value); pointer.Kind() == reflect.Ptr && pointer.IsNil() {
+	if pointer := reflect.ValueOf(value); pointer.Kind() == reflect.Pointer && pointer.IsNil() {
 		return "null", true
 	}
 	if valuer, ok := value.(driver.Valuer); ok { // a nil slice or map can have a value
@@ -36,7 +36,7 @@ func digest(value any) (string, bool) {
 
 	v := reflect.ValueOf(value)
 	switch v.Kind() {
-	case reflect.Ptr:
+	case reflect.Pointer:
 		if v.IsNil() {
 			return "null", true // of a type that a Valuer returned
 		}
@@ -135,7 +135,7 @@ func hashValue(h *maphash.Hash, v reflect.Value, depth int) bool {
 	case reflect.String:
 		number(uint64(v.Len()))
 		h.WriteString(v.String())
-	case reflect.Ptr, reflect.Interface:
+	case reflect.Pointer, reflect.Interface:
 		if v.IsNil() {
 			number(0)
 			return true

@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -228,16 +229,16 @@ func TestEveryDbCommandKeepsTheUnknownDatasourceMessage(t *testing.T) {
 		run  func()
 	}{
 		{[]string{"db:migrate", "up", "--datasource=legacy"}, func() {
-			MigrateCommand{dataContext: &stubDataContext{}, dbContext: &fakeDBContext{}}.Execute(nil)
+			MigrateCommand{dataContext: &stubDataContext{}, dbContext: &fakeDBContext{}}.Execute(context.Background())
 		}},
 		{[]string{"db:migrate", "down", "--datasource=legacy"}, func() {
-			MigrateCommand{dataContext: &stubDataContext{}, dbContext: &fakeDBContext{}}.Execute(nil)
+			MigrateCommand{dataContext: &stubDataContext{}, dbContext: &fakeDBContext{}}.Execute(context.Background())
 		}},
 		{[]string{"db:seed", "--datasource=legacy"}, func() {
-			SeedCommand{dataContext: &stubDataContext{}, dbContext: &fakeDBContext{}}.Execute(nil)
+			SeedCommand{dataContext: &stubDataContext{}, dbContext: &fakeDBContext{}}.Execute(context.Background())
 		}},
 		{[]string{"db:diff", "--datasource=legacy"}, func() {
-			DiffCommand{dbContext: &fakeDBContext{}}.Execute(nil)
+			DiffCommand{dbContext: &fakeDBContext{}}.Execute(context.Background())
 		}},
 	}
 
@@ -267,7 +268,7 @@ func TestMigrateRefusesAnUnownedDatasourceBeforeAnySQL(t *testing.T) {
 					dbContext: recordedContext(t, r, p.policy),
 				}
 
-				err := panicError(t, func() { cmd.Execute(nil) })
+				err := panicError(t, func() { cmd.Execute(context.Background()) })
 
 				require.ErrorIs(t, err, p.sentinel)
 				assert.Contains(t, err.Error(), `db:migrate refuses datasource "legacy"`)
@@ -295,7 +296,7 @@ func TestAMigrationTargetingAnUnownedDatasourceIsAnError(t *testing.T) {
 					dbContext: recordedContext(t, r, p.policy),
 				}
 
-				err := panicError(t, func() { cmd.Execute(nil) })
+				err := panicError(t, func() { cmd.Execute(context.Background()) })
 
 				require.ErrorIs(t, err, p.sentinel)
 				assert.EqualError(t, err, `migration "legacy_orders"`+p.targetRefusal)
@@ -325,7 +326,7 @@ func TestMigrateUpWithNothingToRunTouchesNothing(t *testing.T) {
 			}
 
 			logged := captureCommandLog(t)
-			require.NotPanics(t, func() { cmd.Execute(nil) })
+			require.NotPanics(t, func() { cmd.Execute(context.Background()) })
 			assert.Empty(t, r.log)
 			assert.Contains(t, logged.lines(), `No migrations target datasource "default"`)
 			assert.NotContains(t, logged.text(), "Migrating datasource")
@@ -345,7 +346,7 @@ func TestMigrateUpCreatesTheTableWhenAMigrationMatches(t *testing.T) {
 		dbContext: recordedContext(t, r, dbCore.DataSourcePolicy{}),
 	}
 
-	require.NotPanics(t, func() { cmd.Execute(nil) })
+	require.NotPanics(t, func() { cmd.Execute(context.Background()) })
 
 	writes := withoutReads(r.log)
 	require.NotEmpty(t, writes)
@@ -371,7 +372,7 @@ func TestMigrateDownWithNothingMatchingTouchesNothing(t *testing.T) {
 	}
 
 	logged := captureCommandLog(t)
-	require.NotPanics(t, func() { cmd.Execute(nil) })
+	require.NotPanics(t, func() { cmd.Execute(context.Background()) })
 	assert.Empty(t, r.log)
 	assert.Contains(t, logged.lines(), `Nothing to roll back on datasource "default": no migrations target it`)
 }
@@ -390,7 +391,7 @@ func TestMigrateDownWithoutTheTableIsANoOp(t *testing.T) {
 	}
 
 	logged := captureCommandLog(t)
-	require.NotPanics(t, func() { cmd.Execute(nil) })
+	require.NotPanics(t, func() { cmd.Execute(context.Background()) })
 	require.Len(t, r.log, 1, "only the table lookup may run: %v", r.log)
 	assert.Contains(t, r.log[0], "information_schema.tables")
 	assert.Contains(t, logged.lines(), "Nothing to roll back on datasource \"default\": it has no `migrations` table")
@@ -411,7 +412,7 @@ func TestMigrateDownReportsAFailedTableLookup(t *testing.T) {
 	}
 	logged := captureCommandLog(t)
 
-	err := panicError(t, func() { cmd.Execute(nil) })
+	err := panicError(t, func() { cmd.Execute(context.Background()) })
 
 	require.ErrorIs(t, err, errInjected)
 	assert.EqualError(t, err, "cannot tell whether datasource \"default\" has a `migrations` table: "+errInjected.Error())
@@ -456,7 +457,7 @@ func TestOnOwnedDefaultIsLeftOutWhereDefaultCannotTakeIt(t *testing.T) {
 			}
 			logged := captureCommandLog(t)
 
-			require.NotPanics(t, func() { cmd.Execute(nil) })
+			require.NotPanics(t, func() { cmd.Execute(context.Background()) })
 
 			assert.Contains(t, logged.lines(), "Skipping migration create_sessions_table: "+c.reason)
 			assert.Contains(t, logged.lines(), `Migrating datasource "reports"`, "the rest still run")
@@ -479,7 +480,7 @@ func TestOnOwnedDefaultRunsOnAnOwnedDefault(t *testing.T) {
 	}
 	logged := captureCommandLog(t)
 
-	require.NotPanics(t, func() { cmd.Execute(nil) })
+	require.NotPanics(t, func() { cmd.Execute(context.Background()) })
 
 	assert.Equal(t, []string{"BEGIN", "tx: CREATE TABLE sessions (id int)", recordSQL, "COMMIT"},
 		withoutReads(r.log)[len(withoutReads(r.log))-4:])
@@ -489,7 +490,7 @@ func TestOnOwnedDefaultRunsOnAnOwnedDefault(t *testing.T) {
 	withArgs(t, "db:migrate", "up", "--datasource=legacy")
 	logged = captureCommandLog(t)
 	cmd.dbContext = recordedContext(t, &recording{}, dbCore.DataSourcePolicy{})
-	require.NotPanics(t, func() { cmd.Execute(nil) })
+	require.NotPanics(t, func() { cmd.Execute(context.Background()) })
 	assert.Contains(t, logged.lines(),
 		`Skipping migration create_sessions_table: it targets datasource "default", not "legacy"`)
 }
@@ -508,7 +509,7 @@ func TestSeedRefusesAnUnownedDatasourceBeforeAnySQL(t *testing.T) {
 				dbContext: recordedContext(t, r, p.policy),
 			}
 
-			err := panicError(t, func() { cmd.Execute(nil) })
+			err := panicError(t, func() { cmd.Execute(context.Background()) })
 
 			require.ErrorIs(t, err, p.sentinel)
 			assert.Contains(t, err.Error(), `db:seed refuses datasource "legacy"`)
@@ -530,7 +531,7 @@ func TestASeederTargetingAnUnownedDatasourceIsAnError(t *testing.T) {
 				dbContext: recordedContext(t, r, p.policy),
 			}
 
-			err := panicError(t, func() { cmd.Execute(nil) })
+			err := panicError(t, func() { cmd.Execute(context.Background()) })
 
 			require.ErrorIs(t, err, p.sentinel)
 			assert.EqualError(t, err, `seeder "legacy_rows"`+p.targetRefusal)
@@ -556,7 +557,7 @@ func TestSeedWithNothingToRunTouchesNothing(t *testing.T) {
 	}
 
 	logged := captureCommandLog(t)
-	require.NotPanics(t, func() { cmd.Execute(nil) })
+	require.NotPanics(t, func() { cmd.Execute(context.Background()) })
 	assert.Empty(t, r.log)
 	assert.Contains(t, logged.lines(), `No seeders target datasource "default"`)
 	assert.NotContains(t, logged.text(), "Seeding datasource")
@@ -570,7 +571,7 @@ func TestSeedCreatesTheTableWhenASeederMatches(t *testing.T) {
 		dbContext:   recordedContext(t, r, dbCore.DataSourcePolicy{}),
 	}
 
-	require.NotPanics(t, func() { cmd.Execute(nil) })
+	require.NotPanics(t, func() { cmd.Execute(context.Background()) })
 
 	writes := withoutReads(r.log)
 	require.NotEmpty(t, writes)
@@ -594,7 +595,7 @@ func TestDiffRefusesAnUnownedDatasourceBeforeAnySQL(t *testing.T) {
 			r := &recording{}
 			cmd := DiffCommand{dbContext: recordedContext(t, r, p.policy)}
 
-			err := panicError(t, func() { cmd.Execute(nil) })
+			err := panicError(t, func() { cmd.Execute(context.Background()) })
 
 			require.ErrorIs(t, err, p.sentinel)
 			assert.Contains(t, err.Error(), `db:diff refuses datasource "legacy"`)
@@ -614,7 +615,7 @@ func TestDiffsPolicyRefusalWinsOverTheTransactionalDDLRefusal(t *testing.T) {
 				"legacy": &fakeDataSource{driver: gormWithDialector(mysql.New(mysql.Config{})), policy: p.policy},
 			}}}
 
-			err := panicError(t, func() { cmd.Execute(nil) })
+			err := panicError(t, func() { cmd.Execute(context.Background()) })
 
 			require.ErrorIs(t, err, p.sentinel)
 			assert.NotContains(t, err.Error(), "commits DDL immediately")
@@ -650,7 +651,7 @@ func TestDiffDiffsOnlyTheSelectedDatasourcesDomains(t *testing.T) {
 	}}
 	cmd := DiffCommand{domainContext: domains, dbContext: recordedContext(t, r, externalSchema)}
 
-	output := printed(t, func() { require.NotPanics(t, func() { cmd.Execute(nil) }) })
+	output := printed(t, func() { require.NotPanics(t, func() { cmd.Execute(context.Background()) }) })
 
 	joined := strings.Join(r.log, "\n")
 	assert.Contains(t, joined, `CREATE TABLE "diff_widgets"`)
@@ -809,7 +810,7 @@ func TestDiffDraftsNothingOnAnotherDatasourcesTable(t *testing.T) {
 				dbContext: recordedDiffContext(t, r),
 			}
 
-			output := printed(t, func() { require.NotPanics(t, func() { cmd.Execute(nil) }) })
+			output := printed(t, func() { require.NotPanics(t, func() { cmd.Execute(context.Background()) }) })
 
 			assert.NotContains(t, strings.Join(r.log, "\n"), c.table, "no statement may name it")
 			drafted := draftedStatements(t, dir)
@@ -844,7 +845,7 @@ func TestDiffStillDraftsConstraintsWithinTheDatasource(t *testing.T) {
 		dbContext: recordedDiffContext(t, r),
 	}
 
-	output := printed(t, func() { require.NotPanics(t, func() { cmd.Execute(nil) }) })
+	output := printed(t, func() { require.NotPanics(t, func() { cmd.Execute(context.Background()) }) })
 
 	assert.Contains(t, draftedStatements(t, dir),
 		`ALTER TABLE "cross_owned_entries" ADD CONSTRAINT "fk_cross_owned_entries_cross_owned_account" `+

@@ -44,7 +44,7 @@ func (thiz Resolver) ResolveCommand(commandName string) core.ICommand {
 		log.Log("").Panicf("Command %s does not exist", commandName)
 	}
 	rvCommand := reflect.ValueOf(command)
-	if rvCommand.Kind() == reflect.Ptr {
+	if rvCommand.Kind() == reflect.Pointer {
 		rvCommand = rvCommand.Elem()
 	}
 

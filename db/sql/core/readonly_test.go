@@ -1017,8 +1017,8 @@ func TestGuardExternalSchemaFoldsProcedureNames(t *testing.T) {
 		{"EXEC [sp_réname] 'legacy', 'legacy_old'", "sp_rename"},
 		{"EXEC \"sp_réname\" 'legacy', 'legacy_old'", "sp_rename"},
 		{"EXEC [ſp_rename] 'legacy', 'legacy_old'", "sp_rename"},       // a long s
-		{"EXEC [sp_rena­me] 'legacy', 'legacy_old'", "sp_rename"},      // a soft hyphen, which weighs nothing
-		{"EXEC [sp_rena​me] 'legacy', 'legacy_old'", "sp_rename"},      // a zero-width space, likewise
+		{"EXEC [sp_rena\u00adme] 'legacy', 'legacy_old'", "sp_rename"}, // a soft hyphen, which weighs nothing
+		{"EXEC [sp_rena\u200bme] 'legacy', 'legacy_old'", "sp_rename"}, // a zero-width space, likewise
 		{"EXEC [sys].[sp_ｒｅｎａｍｅ] 'legacy', 'legacy_old'", "sp_rename"}, // only the last part counts
 		{"[ｓｐ＿ｒｅｎａｍｅ] 'legacy', 'legacy_old'", "sp_rename"},            // a batch's first statement needs no EXEC
 		{"EXEC [sp_addéxtendedproperty] 'MS_Description', 'x'", "sp_addextendedproperty"},

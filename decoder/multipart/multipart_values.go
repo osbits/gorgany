@@ -158,7 +158,7 @@ func (thiz ValuesDecoder) Decode(dst interface{}, src map[string][]string) error
 			continue
 		}
 
-		if reflectedField.Type().Kind() != reflect.Ptr {
+		if reflectedField.Type().Kind() != reflect.Pointer {
 			continue
 		}
 
@@ -178,7 +178,7 @@ func (thiz ValuesDecoder) Decode(dst interface{}, src map[string][]string) error
 }
 
 func (thiz ValuesDecoder) mapInitiatorImplementation(value reflect.Value, params map[string]string) (core.MapInitiator, error) {
-	if value.Kind() != reflect.Ptr {
+	if value.Kind() != reflect.Pointer {
 		value = reflect.NewAt(value.Type(), unsafe.Pointer(value.UnsafeAddr()))
 	}
 

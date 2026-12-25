@@ -113,9 +113,9 @@ func TestSecFetchSiteDecidesBeforeOriginDoes(t *testing.T) {
 		fetchSite string
 		refused   bool
 	}{
-		"same-origin is allowed":        {"same-origin", false},
-		"none is allowed":               {"none", false},
-		"cross-site is refused":         {"cross-site", true},
+		"same-origin is allowed":          {"same-origin", false},
+		"none is allowed":                 {"none", false},
+		"cross-site is refused":           {"cross-site", true},
 		"same-site is refused by default": {"same-site", true},
 	}
 

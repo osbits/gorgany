@@ -12,8 +12,8 @@ type IController interface {
 type Controllers []IController
 
 // AddController adds a new controller to the collection
-func (thiz Controllers) AddController(controller IController) {
-	thiz = append(thiz, controller)
+func (thiz *Controllers) AddController(controller IController) {
+	*thiz = append(*thiz, controller)
 }
 
 // IMiddlewareConfig defines the interface for middleware configuration

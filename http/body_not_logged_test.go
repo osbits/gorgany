@@ -96,8 +96,8 @@ func secretBody(suffix string) string {
 		secretPassword, secretToken, suffix)
 }
 
-// parseWithCapture runs the JSON parser over body and returns the error and the log.
-func parseWithCapture(t *testing.T, body string) (error, string) {
+// parseWithCapture runs the JSON parser over body and returns the log and the error.
+func parseWithCapture(t *testing.T, body string) (string, error) {
 	t.Helper()
 
 	log := captureTheLog(t)
@@ -109,7 +109,7 @@ func parseWithCapture(t *testing.T, body string) (error, string) {
 	parser := &JsonParser{message: &jsonMockHttpMessage{req: req}}
 	parseErr := parser.Parse(&JSONTestStruct{})
 
-	return parseErr, log.text()
+	return log.text(), parseErr
 }
 
 // postMessage builds a POST message, since negotiationMessageFor in
@@ -160,7 +160,7 @@ func TestNoConstructionPathPutsTheBodyInTheErrorString(t *testing.T) {
 
 	for name, body := range bodies {
 		t.Run(name, func(t *testing.T) {
-			err, _ := parseWithCapture(t, body)
+			_, err := parseWithCapture(t, body)
 			require.Error(t, err)
 
 			assertNoSecretIn(t, "Error()", err.Error())
@@ -180,7 +180,7 @@ func TestNoConstructionPathPutsTheBodyInTheErrorString(t *testing.T) {
 func TestTheHandlerDoesNotLogTheBody(t *testing.T) {
 	body := secretBody("")
 
-	err, _ := parseWithCapture(t, body)
+	_, err := parseWithCapture(t, body)
 	require.Error(t, err)
 
 	log := captureTheLog(t)
@@ -193,7 +193,7 @@ func TestTheHandlerDoesNotLogTheBody(t *testing.T) {
 // TestTheHandlerDoesNotPutTheBodyInTheResponse — already true before F2, pinned so it
 // stays true.
 func TestTheHandlerDoesNotPutTheBodyInTheResponse(t *testing.T) {
-	err, _ := parseWithCapture(t, secretBody(""))
+	_, err := parseWithCapture(t, secretBody(""))
 	require.Error(t, err)
 
 	for _, headers := range []map[string]string{jsonHeaders, browserHeaders} {
@@ -211,7 +211,7 @@ func TestTheHandlerDoesNotPutTheBodyInTheResponse(t *testing.T) {
 // TestTheLogStillIdentifiesTheRequest. Removing the body must not leave an entry saying
 // only that *something* sent bad JSON — that is not enough to find the caller.
 func TestTheLogStillIdentifiesTheRequest(t *testing.T) {
-	err, _ := parseWithCapture(t, secretBody(""))
+	_, err := parseWithCapture(t, secretBody(""))
 	require.Error(t, err)
 
 	log := captureTheLog(t)
@@ -226,7 +226,7 @@ func TestTheLogStillIdentifiesTheRequest(t *testing.T) {
 // TestTheQueryStringIsNotLogged: a query string is caller-supplied and routinely carries a
 // token, so requestLine uses URL.Path rather than RequestURI.
 func TestTheQueryStringIsNotLogged(t *testing.T) {
-	err, _ := parseWithCapture(t, secretBody(""))
+	_, err := parseWithCapture(t, secretBody(""))
 	require.Error(t, err)
 
 	log := captureTheLog(t)

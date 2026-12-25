@@ -11,7 +11,7 @@ import (
 func GetStacktrace() string {
 	buf := make([]byte, 1<<16)
 	runtime.Stack(buf, false)
-	stack := fmt.Sprintf("%s", buf)
+	stack := string(buf)
 	splitStack := strings.Split(stack, "\n")
 	return strings.Join(splitStack[0:len(splitStack)-1], "\n")
 }

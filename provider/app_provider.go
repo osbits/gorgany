@@ -93,13 +93,13 @@ func (a AppProvider) Boot(container core.IContainer) {
 		log.Log().Panicf("gorgany: refusing to boot: %v", jwtConfigErr)
 	}
 
-	container.Invoke(func(authContext core.IAuthContext) {
+	err.HandleErrorWithStacktrace(container.Invoke(func(authContext core.IAuthContext) {
 		stast := &auth.StandardAuthStrategy{}
-		container.Make(stast)
+		err.HandleErrorWithStacktrace(container.Make(stast))
 		authContext.RegisterAuthStrategy(core.DefaultKeyInRegistrar, stast)
 
 		jwtast := &auth.JwtAuthStrategy{}
-		container.Make(jwtast)
+		err.HandleErrorWithStacktrace(container.Make(jwtast))
 		authContext.RegisterAuthStrategy("api", jwtast)
-	})
+	}))
 }

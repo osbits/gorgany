@@ -52,9 +52,9 @@ func (p *JobProvider) Register(c core.IContainer) {
 	p.scheduler = job.NewScheduler()
 
 	scheduler := p.scheduler
-	c.SingletonLazy(func() *job.Scheduler {
+	grgerr.HandleErrorWithStacktrace(c.SingletonLazy(func() *job.Scheduler {
 		return scheduler
-	})
+	}))
 }
 
 // Boot registers every job on the provider's own scheduler and starts it.
@@ -164,7 +164,7 @@ func (p *JobProvider) addSessionGc(ctors []func() core.IJob) []func() core.IJob 
 // and passed the error to HandleError, which logged and returned — so a
 // value-registered job silently stopped the whole Boot loop after the first one.
 func injectJobDependencies(c core.IContainer, instance core.IJob) error {
-	if reflect.ValueOf(instance).Kind() == reflect.Ptr {
+	if reflect.ValueOf(instance).Kind() == reflect.Pointer {
 		if err := c.Make(instance); err != nil {
 			return fmt.Errorf("cannot make job %T: %w", instance, err)
 		}

@@ -249,7 +249,7 @@ func (o *ORM[T]) createEntity(entity T, hooked bool) error {
 
 	// Extract domain information using reflection
 	val := reflect.ValueOf(entity)
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
 
@@ -456,7 +456,7 @@ func (o *ORM[T]) updateEntity(entity T, requireRow, hooked bool) error {
 
 	// Extract domain information using reflection
 	val := reflect.ValueOf(entity)
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
 
@@ -923,7 +923,7 @@ func readBackKey(
 				return nil, fmt.Errorf("the entity's value for primary key column %q cannot be read", f.DBName)
 			}
 			held, _ := f.ValueOf(ctx, entityVal)
-			if pointer := reflect.ValueOf(held); pointer.Kind() == reflect.Ptr {
+			if pointer := reflect.ValueOf(held); pointer.Kind() == reflect.Pointer {
 				if pointer.IsNil() {
 					return nil, fmt.Errorf("the INSERT wrote NULL for primary key column %q", f.DBName)
 				}

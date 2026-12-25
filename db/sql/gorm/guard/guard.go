@@ -229,7 +229,7 @@ func refuseWrites(op string) func(*gorm.DB) {
 	refusal := fmt.Errorf("%w: gorm %s refused", dbCore.ErrReadOnly, op)
 	return func(db *gorm.DB) {
 		if db.Error == nil {
-			db.AddError(refusal)
+			_ = db.AddError(refusal)
 		}
 	}
 }
@@ -246,7 +246,7 @@ func guardReads(lex dbCore.SQLLexicon) func(*gorm.DB) {
 			check = dbCore.GuardReadOnlyShape
 		}
 		if err := check(sql, lex); err != nil {
-			db.AddError(err)
+			_ = db.AddError(err)
 		}
 	}
 }
@@ -256,7 +256,7 @@ func guardSchema(lex dbCore.SQLLexicon) func(*gorm.DB) {
 	return func(db *gorm.DB) {
 		if sql := presetSQL(db); sql != "" {
 			if err := dbCore.GuardExternalSchemaSQL(sql, lex); err != nil {
-				db.AddError(err)
+				_ = db.AddError(err)
 			}
 		}
 	}

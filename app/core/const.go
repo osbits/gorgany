@@ -65,6 +65,10 @@ const OneTimeSessionAttributeKey = "_GORGANY_ONE_TIME_PARAMS"
 
 const DefaultKeyInRegistrar = "default"
 
+// OriginalURLPathKey was meant for the path before CaseSensitiveMiddleware changes it, and nothing ever
+// stored that path under it.
+//
+// Deprecated: the path as the client sent it is in the RequestURI of the raw request.
 const OriginalURLPathKey = "originalPath"
 
 // Error

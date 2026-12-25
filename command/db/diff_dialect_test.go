@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"reflect"
 	"testing"
 
@@ -43,7 +44,7 @@ func TestDiffRefusesADialectThatCommitsDDL(t *testing.T) {
 		assert.Contains(t, err.Error(), "commits DDL immediately")
 		assert.Contains(t, err.Error(), "by hand")
 	}()
-	cmd.Execute(nil)
+	cmd.Execute(context.Background())
 }
 
 func TestRequireTransactionalDDL(t *testing.T) {

@@ -25,10 +25,7 @@ func (thiz FieldParamsList) Len() int {
 }
 
 func (thiz FieldParamsList) Less(i, j int) bool {
-	if thiz[i].Index < thiz[j].Index {
-		return true
-	}
-	return false
+	return thiz[i].Index < thiz[j].Index
 }
 
 func (thiz FieldParamsList) Swap(i, j int) {

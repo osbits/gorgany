@@ -69,11 +69,9 @@ func (b *Builder) cloneQuery() *dbCore.Query {
 		}
 		if len(b.query.Where.Conditions) > 0 {
 			newWhere.Conditions = make([]dbCore.Condition, len(b.query.Where.Conditions))
-			for i, condition := range b.query.Where.Conditions {
-				// For simplicity, we're not deep copying conditions
-				// This is a limitation of the current implementation
-				newWhere.Conditions[i] = condition
-			}
+			// For simplicity, we're not deep copying conditions
+			// This is a limitation of the current implementation
+			copy(newWhere.Conditions, b.query.Where.Conditions)
 		}
 		newQuery.Where = newWhere
 	}

@@ -47,7 +47,7 @@ type visitedEntity struct {
 
 func identityOf(entity any) visitedEntity {
 	v := reflect.ValueOf(entity)
-	if v.Kind() != reflect.Ptr {
+	if v.Kind() != reflect.Pointer {
 		return visitedEntity{}
 	}
 	return visitedEntity{v.Type(), v.Pointer()}
@@ -1060,7 +1060,7 @@ func parentOf(ctx context.Context, owner EntityWithMeta, rel *schema.Relationshi
 	values, _ := keyValues(ctx, v, foreign)
 	held.foreignKey, _ = digestAll(values)
 	for _, parent := range heldBy(ctx, v, rel) {
-		if rel.Field.FieldType.Kind() == reflect.Ptr {
+		if rel.Field.FieldType.Kind() == reflect.Pointer {
 			held.entity = parent.Interface()
 		}
 		values, _ := keyValues(ctx, parent.Elem(), primary)
@@ -1131,7 +1131,7 @@ func heldBy(ctx context.Context, v reflect.Value, rel *schema.Relationship) []re
 	}
 	pointer := func(item reflect.Value) (reflect.Value, bool) {
 		switch item.Kind() {
-		case reflect.Ptr:
+		case reflect.Pointer:
 			return item, !item.IsNil() && item.Elem().Kind() == reflect.Struct
 		case reflect.Struct:
 			if item.CanAddr() {

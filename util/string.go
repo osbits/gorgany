@@ -19,11 +19,7 @@ func HashWithSalt(rawText string) (string, error) {
 }
 
 func CompareSaltedHash(hashedPassword, rawPassword string) bool {
-	res := bcrypt.CompareHashAndPassword([]byte(hashedPassword), []byte(rawPassword))
-	if res != nil {
-		return false
-	}
-	return true
+	return bcrypt.CompareHashAndPassword([]byte(hashedPassword), []byte(rawPassword)) == nil
 }
 
 func FindValueInTagValues(searchValue, values, separator string) (string, bool) {

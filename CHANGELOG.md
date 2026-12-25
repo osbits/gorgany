@@ -44,11 +44,28 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - When a request cannot be handled because the application has not bound what every message needs, a
   `core.IEngineRenderer` for example, the log says so. The answer was an empty 500, and nothing told why.
 
+**Start of an application**
+
+- An error in the framework's providers while the application starts is in the log. Those from a binding
+  that cannot be registered or resolved were dropped, and the application failed later, somewhere else.
+- `core.Controllers.AddController` adds the controller. It added it to a copy. It needs a variable now:
+  `Controllers{}.AddController(c)`, which did nothing, no longer compiles.
+
+### Deprecated
+
+- `core.OriginalURLPathKey`. Nothing ever stored a path under it. The path as the client sent it is in the
+  `RequestURI` of the raw request.
+
 ### Added
 
 - `http.ResponseWriterWrapper.BeforeHeaders` and `http.CookieManager.BeforeHeaders` call a function just
   before the headers of a response are sent. If your application puts a response writer or a cookie manager
   of its own in place of these, give it this method, or a late answer can still undo a login there.
+
+### Internal
+
+- golangci-lint runs in CI, and reports nothing. `.golangci.yml` says which rules are off, and why.
+- `golang.org/x/exp` is no longer a dependency.
 
 ## [2.9.1] - 2026-12-25
 

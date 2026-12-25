@@ -112,7 +112,7 @@ func BuildParams(domain any, isIndexAction ...bool) (*DomainParams, error) {
 
 	if isIndex {
 		fieldParams = util.FindAll(fieldParams, func(el *FieldParams) bool {
-			return el.showInList == true
+			return el.showInList
 		})
 
 		if len(fieldParams) == 0 {
@@ -122,7 +122,7 @@ func BuildParams(domain any, isIndexAction ...bool) (*DomainParams, error) {
 		}
 	} else {
 		fieldParams = util.FindAll(fieldParams, func(el *FieldParams) bool {
-			return el.showInEdit == true
+			return el.showInEdit
 		})
 
 		if len(fieldParams) == 0 {

@@ -73,7 +73,7 @@ func (thiz BulkController) Parallel(message core.HttpMessage, cmd command.BulkCo
 					return dto.ReturnObject(nil, core.InternalErrorHttpStatus, err)
 				}
 				var anyMap any
-				json.Unmarshal(body, &anyMap)
+				_ = json.Unmarshal(body, &anyMap) // stays nil for a body that is not JSON
 				return dto.ReturnObject(anyMap, core.SuccessHttpStatus, nil)
 			},
 		})

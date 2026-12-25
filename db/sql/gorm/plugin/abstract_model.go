@@ -45,16 +45,16 @@ func (thiz ExtendedModelProcessor) AddModelTypeAfterInsert(db *gorm.DB) {
 	if rValue.Kind() == reflect.Slice {
 		for i := 0; i < rValue.Len(); i++ {
 			elem := rValue.Index(i)
-			if elem.Kind() == reflect.Ptr {
+			if elem.Kind() == reflect.Pointer {
 				elem = elem.Elem()
 			}
 
 			elem = reflect.NewAt(elem.Type(), unsafe.Pointer(elem.UnsafeAddr()))
-			values = append(values, elem.Interface().(any))
+			values = append(values, elem.Interface())
 		}
 	} else {
 		rValue := reflect.NewAt(rValue.Type(), unsafe.Pointer(rValue.UnsafeAddr()))
-		values = append(values, rValue.Interface().(any))
+		values = append(values, rValue.Interface())
 	}
 
 	for _, value := range values {
@@ -117,11 +117,7 @@ func (thiz ExtendedModelProcessor) AddModelTypeToWhere(db *gorm.DB) {
 func (thiz ExtendedModelProcessor) hasAbstractModel(model any) bool {
 	rModel := util.IndirectType(reflect.TypeOf(model))
 
-	if thiz.findParentStruct(rModel) == nil {
-		return false
-	}
-
-	return true
+	return thiz.findParentStruct(rModel) != nil
 }
 
 func (thiz ExtendedModelProcessor) value(value interface{}) string {

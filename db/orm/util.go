@@ -54,7 +54,7 @@ func GetTableName(entity interface{}) string {
 	val := reflect.ValueOf(entity)
 	entityType := util.IndirectType(val.Type())
 
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		if !val.IsNil() {
 			// The pointer's method set holds both value and pointer receivers.
 			if tableName := tableNameMethod(val); tableName != "" {

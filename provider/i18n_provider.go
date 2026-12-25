@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/osbits/gorgany/v2/app/core"
+	"github.com/osbits/gorgany/v2/err"
 	"github.com/osbits/gorgany/v2/i18n"
 	"github.com/osbits/gorgany/v2/log"
 	"github.com/spf13/viper"
@@ -16,7 +17,7 @@ func NewI18nProvider() *I18nProvider {
 }
 
 func (p *I18nProvider) Register(c core.IContainer) {
-	c.SingletonLazy(func() core.Ii18nManager {
+	err.HandleErrorWithStacktrace(c.SingletonLazy(func() core.Ii18nManager {
 		available := viper.GetStringSlice("i18n.lang.available")
 		defaultLang := viper.GetString("i18n.lang.default")
 
@@ -72,11 +73,11 @@ func (p *I18nProvider) Register(c core.IContainer) {
 		}
 
 		return mgr
-	})
+	}))
 }
 
 func (p *I18nProvider) Boot(c core.IContainer) {
-	c.Invoke(func(m core.Ii18nManager) {
+	err.HandleErrorWithStacktrace(c.Invoke(func(m core.Ii18nManager) {
 		i18n.SetManager(m)
-	})
+	}))
 }

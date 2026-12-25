@@ -2,6 +2,7 @@ package provider
 
 import (
 	"github.com/osbits/gorgany/v2/app/core"
+	"github.com/osbits/gorgany/v2/err"
 	logpkg "github.com/osbits/gorgany/v2/log"
 )
 
@@ -12,9 +13,9 @@ func NewLoggerProvider() *LoggerProvider {
 }
 
 func (p *LoggerProvider) Register(c core.IContainer) {
-	c.SingletonLazy(func() core.Logger {
+	err.HandleErrorWithStacktrace(c.SingletonLazy(func() core.Logger {
 		return &logpkg.DefaultLogger{}
-	})
+	}))
 
 	logpkg.SetLoggerFactory(func(key string) core.Logger {
 		var logger core.Logger

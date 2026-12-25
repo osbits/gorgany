@@ -94,7 +94,7 @@ func TestDBFilterFieldRejectsSQL(t *testing.T) {
 		"id /* comment */",
 		"1=1",
 		"id OR 1=1",
-		"id’",   // a unicode quote
+		"id’",        // a unicode quote
 		"id\nOR 1=1", // a newline
 		"",
 	}
@@ -212,7 +212,7 @@ func TestAnUnknownUserContextFieldIsAnError(t *testing.T) {
 		"the diagnostic should name the misconfiguration, not silently use the user id")
 }
 
-// TestAnEmptyScopingAttributeIsRefused. `tenant_id = ''` is not "this caller's tenant".
+// TestAnEmptyScopingAttributeIsRefused. `tenant_id = ”` is not "this caller's tenant".
 func TestAnEmptyScopingAttributeIsRefused(t *testing.T) {
 	config := NewAccessControlConfig()
 	config.DBRBAC = &DBRBACConfig{

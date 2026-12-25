@@ -477,7 +477,7 @@ type logged struct{ dbCore.ISession }
 
 type loggingExecutor struct {
 	dbCore.IQueryExecutor
-	seen []string // which makes it a value that cannot be compared
+	seen []string //nolint:unused // which makes it a value that cannot be compared
 }
 
 // ExecInsert is what MySQL needs of an executor to report a generated key.

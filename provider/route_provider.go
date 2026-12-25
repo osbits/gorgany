@@ -86,17 +86,17 @@ func (p *RouteProvider) SetNotFoundHandler(h core.HandlerFunc) {
 }
 
 func (p *RouteProvider) Register(c core.IContainer) {
-	c.SingletonLazy(func() core.IWebContext {
+	err2.HandleErrorWithStacktrace(c.SingletonLazy(func() core.IWebContext {
 		return &http.WebContext{}
-	})
+	}))
 
-	c.SingletonLazy(func() core.Router {
+	err2.HandleErrorWithStacktrace(c.SingletonLazy(func() core.Router {
 		return &router.ChiRouterAdapter{}
-	})
+	}))
 
-	c.SingletonLazy(func(r core.Router) core.RouteLinker {
+	err2.HandleErrorWithStacktrace(c.SingletonLazy(func(r core.Router) core.RouteLinker {
 		return r
-	})
+	}))
 }
 
 // standardMiddlewares returns the app's middlewares with the framework defaults

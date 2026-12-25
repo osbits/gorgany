@@ -3,14 +3,12 @@ package orm
 import (
 	"context"
 	"strings"
-	"sync"
 	"testing"
 
 	dbCore "github.com/osbits/gorgany/v2/db/sql/core"
 	v2 "github.com/osbits/gorgany/v2/db/sql/gorm/postgres/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm/schema"
 )
 
 // The relation loads join a many-to-many table on the related table's referenced column, and
@@ -60,16 +58,6 @@ type chunkPet struct {
 type chunkOwner struct {
 	BaseEntity
 	ID int64 `gorm:"primaryKey"`
-}
-
-// relationOf returns the relationship name of model's schema.
-func relationOf(t *testing.T, model any, name string) *schema.Relationship {
-	t.Helper()
-	s, err := schema.Parse(model, &sync.Map{}, schema.NamingStrategy{})
-	require.NoError(t, err)
-	rel, ok := s.Relationships.Relations[name]
-	require.True(t, ok, "relation %s", name)
-	return rel
 }
 
 // findRecorder records every builder query the mock executor's Find is handed, and answers each

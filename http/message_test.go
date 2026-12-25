@@ -372,7 +372,8 @@ func TestHTTPRequestScope_FormFile(t *testing.T) {
 	writer := multipart.NewWriter(body)
 	part, err := writer.CreateFormFile("file", "test.txt")
 	assert.NoError(t, err)
-	part.Write([]byte("test content"))
+	_, err = part.Write([]byte("test content"))
+	assert.NoError(t, err)
 	writer.Close()
 
 	req := httptest.NewRequest("POST", "/", body)

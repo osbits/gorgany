@@ -28,13 +28,13 @@ func (p *ViewProvider) SetExt(ext string) {
 }
 
 func (p *ViewProvider) Register(c core.IContainer) {
-	c.SingletonLazy(func() core.IViewEngine {
+	grgerr.HandleErrorWithStacktrace(c.SingletonLazy(func() core.IViewEngine {
 		return view.NewNativeEngine(p.dir, p.ext)
-	})
+	}))
 
-	c.SingletonLazy(func() core.IEngineRenderer {
+	grgerr.HandleErrorWithStacktrace(c.SingletonLazy(func() core.IEngineRenderer {
 		return &view.EngineRenderer{}
-	})
+	}))
 }
 
 func (p *ViewProvider) Boot(c core.IContainer) {

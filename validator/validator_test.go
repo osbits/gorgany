@@ -450,7 +450,7 @@ func TestNonStructInputIsLeftToStructExcept(t *testing.T) {
 func TestUnexportedFieldsAreSkipped(t *testing.T) {
 	type withUnexported struct {
 		Name   string `json:"name" validate:"required"`
-		hidden string
+		hidden string //nolint:unused // the test is about it
 	}
 
 	v := newValidator(t)

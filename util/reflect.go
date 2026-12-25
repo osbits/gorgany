@@ -27,7 +27,7 @@ func ConvertReflectedValue(vf reflect.Value) any {
 		}
 	case reflect.Array, reflect.Slice:
 		panic("Slice type is not supported yet!")
-	case reflect.Ptr:
+	case reflect.Pointer:
 		panic("Pointer type is not supported yet!")
 	default:
 		return ""
@@ -35,7 +35,7 @@ func ConvertReflectedValue(vf reflect.Value) any {
 }
 
 func IndirectValue(v reflect.Value) reflect.Value {
-	if v.Kind() == reflect.Ptr {
+	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
 	}
 	if v.Kind() == reflect.Interface && v.IsValid() {
@@ -49,7 +49,7 @@ func IndirectValue(v reflect.Value) reflect.Value {
 }
 
 func IndirectType(v reflect.Type) reflect.Type {
-	if v.Kind() == reflect.Ptr {
+	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
 	}
 	return v
@@ -114,7 +114,7 @@ func InitializeStruct(t reflect.Type, v reflect.Value) {
 			f.Set(reflect.MakeChan(ft.Type, 0))
 		case reflect.Struct:
 			InitializeStruct(ft.Type, f)
-		case reflect.Ptr:
+		case reflect.Pointer:
 			fv := reflect.New(ft.Type.Elem())
 			InitializeStruct(ft.Type.Elem(), fv.Elem())
 			f.Set(fv)
@@ -381,7 +381,7 @@ func InterfaceSlice(slice interface{}) []interface{} {
 
 	for i := 0; i < s.Len(); i++ {
 		val := s.Index(i)
-		if s.Index(i).Kind() == reflect.Ptr {
+		if s.Index(i).Kind() == reflect.Pointer {
 			val = reflect.Indirect(s.Index(i))
 		}
 		ret[i] = val.Interface()
@@ -441,7 +441,7 @@ func FindFieldByTag(s reflect.Value, tag, tagValue string, allowSearchByCamelNam
 	}
 
 	structField, found := rtS.FieldByNameFunc(func(name string) bool {
-		return strings.ToLower(name) == strings.ToLower(tagValue)
+		return strings.EqualFold(name, tagValue)
 	})
 
 	if !found {

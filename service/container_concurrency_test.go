@@ -91,7 +91,7 @@ func TestContainerSingletonWaitsForInjectionAndInit(t *testing.T) {
 			}
 			unblock()
 			one := receiveSingletonResolution(t, first)
-			two := singletonResolution{}
+			var two singletonResolution
 			if early != nil {
 				two = *early
 			} else {

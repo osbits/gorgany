@@ -354,8 +354,8 @@ type everyShape struct {
 }
 
 type selfEmbedding struct {
-	X int
-	*selfEmbedding
+	X              int
+	*selfEmbedding //nolint:unused // the test is about it
 }
 
 // TestTheWriterAgreesWithEncodingJSON: what stands around a DTO must not change its shape

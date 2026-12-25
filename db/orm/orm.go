@@ -386,7 +386,7 @@ func (o *ORM[T]) Count() (int64, error) {
 	// The builder is copy-on-write: every clause method returns a new builder and
 	// leaves the receiver untouched. The FROM used to be applied with its result
 	// discarded, so Count() emitted "SELECT COUNT(*)" with no FROM clause at all.
-	var builder dbCore.IQueryBuilder = o.newBuilder()
+	builder := o.newBuilder()
 	if tableName != "" {
 		builder = builder.From(tableName)
 	}

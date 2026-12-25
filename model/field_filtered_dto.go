@@ -101,7 +101,7 @@ func asLimited(dto interface{}) (core.LimitedFieldsMarshaller, bool) {
 // original is not modified and a field left out ships as its zero value.
 func marshalReadableFields(dto interface{}, readableFields []string) ([]byte, error) {
 	dtoValue := reflect.ValueOf(dto)
-	if dtoValue.Kind() == reflect.Ptr {
+	if dtoValue.Kind() == reflect.Pointer {
 		if dtoValue.IsNil() {
 			return []byte("null"), nil
 		}
@@ -154,10 +154,10 @@ func copyReadableFields(source, dest interface{}, readableFields []string) {
 	sourceValue := reflect.ValueOf(source)
 	destValue := reflect.ValueOf(dest)
 
-	if sourceValue.Kind() == reflect.Ptr {
+	if sourceValue.Kind() == reflect.Pointer {
 		sourceValue = sourceValue.Elem()
 	}
-	if destValue.Kind() == reflect.Ptr {
+	if destValue.Kind() == reflect.Pointer {
 		destValue = destValue.Elem()
 	}
 

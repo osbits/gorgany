@@ -68,7 +68,7 @@ func checkParamLimit(db *gorm.DB) {
 		return
 	}
 	if n := len(db.Statement.Vars); n > MaxBindParameters {
-		db.AddError(tooManyParameters(n))
+		_ = db.AddError(tooManyParameters(n))
 	}
 }
 

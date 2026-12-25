@@ -136,7 +136,7 @@ func TestNonSQLAuthIsRefused(t *testing.T) {
 
 			_, err := NewDataSourceWithConfig(cfg)
 
-			requireUnsupported(t, err, tt.construct)
+			_ = requireUnsupported(t, err, tt.construct)
 			assert.NotContains(t, err.Error(), secret)
 		})
 	}
@@ -150,7 +150,7 @@ func TestNonSQLAuthIsRefused(t *testing.T) {
 			"auth":   map[string]any{"method": "managed_identity"},
 		})
 
-		requireUnsupported(t, err, `auth method "managed_identity"`)
+		_ = requireUnsupported(t, err, `auth method "managed_identity"`)
 	})
 }
 

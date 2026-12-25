@@ -53,6 +53,7 @@ Then run the checks:
 go build ./... && go vet ./... && go test ./... -count=1
 go vet -tags=livedb ./e2e/tests ./testsupport
 go vet -tags=azuresql ./db/sql/driver/sqlserver/azuread
+golangci-lint run ./...   # the version in .github/workflows/ci.yml
 govulncheck ./...
 (cd docs/app-template && go test ./... && govulncheck ./...)
 E2E_REQUIRE_LIVE=1 E2E_REQUIRE_SQLSERVER=1 sh e2e/run.sh

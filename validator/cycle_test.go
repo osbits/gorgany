@@ -205,7 +205,7 @@ func TestALongListIsNotACycle(t *testing.T) {
 
 type plainItem struct {
 	Name string
-	at   *plainItem
+	at   *plainItem //nolint:unused // the test is about it
 }
 
 type plainOrder struct {

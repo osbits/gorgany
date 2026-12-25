@@ -154,18 +154,3 @@ func (thiz *CSRFMiddleware) getTokenFromRequest(message core.HttpMessage) string
 
 	return ""
 }
-
-func matches(pattern, path string) bool {
-	if pattern == "" {
-		return false
-	}
-
-	if pattern == "/**" {
-		return true
-	}
-
-	if len(pattern) > 2 && strings.HasSuffix(pattern, "**") {
-		return strings.HasPrefix(path, pattern[:len(pattern)-2])
-	}
-	return pattern == path
-}

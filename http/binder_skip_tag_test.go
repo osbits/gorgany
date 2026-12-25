@@ -170,8 +170,8 @@ func TestBinderFieldMapsAreCachedPerTag(t *testing.T) {
 // A struct that embeds a pointer to its own type must not send the field-map walk into
 // unbounded recursion.
 type bindSkipSelfEmbedding struct {
-	Name string `json:"name"`
-	*bindSkipSelfEmbedding
+	Name                   string `json:"name"`
+	*bindSkipSelfEmbedding        //nolint:unused // the test is about it
 }
 
 func TestBinderSelfEmbeddingTerminates(t *testing.T) {

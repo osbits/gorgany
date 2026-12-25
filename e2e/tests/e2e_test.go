@@ -925,15 +925,6 @@ func multipartBody(t *testing.T, fields map[string]string, fileField, fileName s
 	return buf.Bytes(), writer.FormDataContentType()
 }
 
-func cookieByName(cookies []*http.Cookie, name string) *http.Cookie {
-	for _, cookie := range cookies {
-		if cookie.Name == name {
-			return cookie
-		}
-	}
-	return nil
-}
-
 // sessionCookieFrom picks the session cookie out of a response, whichever of its two names is
 // in use — the name carries a `__Host-` prefix unless the app opted out of it.
 //

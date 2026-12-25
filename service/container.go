@@ -181,8 +181,8 @@ func (c *Container) bind(resolver interface{}, name string, isSingleton, isLazy 
 		return err
 	}
 	instType := fnType.Out(0)
-	if instType.Kind() != reflect.Ptr && instType.Kind() != reflect.Interface {
-		instType = reflect.PtrTo(instType)
+	if instType.Kind() != reflect.Pointer && instType.Kind() != reflect.Interface {
+		instType = reflect.PointerTo(instType)
 	}
 	var preInst interface{}
 	if !isLazy {
@@ -308,7 +308,7 @@ func (c *Container) validateResolver(fnType reflect.Type) error {
 // Make injects fields into ptr-to-struct or ptr-to-interface
 func (c *Container) Make(target interface{}, overrides ...map[string]interface{}) error {
 	v := reflect.ValueOf(target)
-	if v.Kind() != reflect.Ptr {
+	if v.Kind() != reflect.Pointer {
 		return errors.New("container: Make requires a pointer")
 	}
 	if v.Elem().Kind() == reflect.Struct {
@@ -366,7 +366,7 @@ func (c *Container) Invoke(fn interface{}) error {
 
 func (c *Container) namedResolveInternal(abstraction interface{}, name string) error {
 	rv := reflect.ValueOf(abstraction)
-	if rv.Kind() != reflect.Ptr || rv.Elem().Kind() == reflect.Struct {
+	if rv.Kind() != reflect.Pointer || rv.Elem().Kind() == reflect.Struct {
 		return errors.New("container: abstraction must be pointer to interface")
 	}
 	et := rv.Elem().Type()
@@ -416,7 +416,7 @@ func (c *Container) resolve(t reflect.Type, name string, state *resolutionState)
 		bindings := make([]*binding, 0)
 		// Collect all potential bindings first to minimize lock time
 		for keyType, m := range c.bindings {
-			if keyType.Implements(t) || (keyType.Kind() == reflect.Ptr && keyType.Elem().Implements(t)) {
+			if keyType.Implements(t) || (keyType.Kind() == reflect.Pointer && keyType.Elem().Implements(t)) {
 				if b, found := m[name]; found {
 					bindings = append(bindings, b)
 				}
@@ -437,7 +437,7 @@ func (c *Container) resolve(t reflect.Type, name string, state *resolutionState)
 	}
 
 	// pointer-to-struct auto-register
-	if t.Kind() == reflect.Ptr && t.Elem().Kind() == reflect.Struct {
+	if t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Struct {
 		var autoBinding *binding
 		c.mu.Lock()
 		if _, ok := c.bindings[t]; !ok {
@@ -593,8 +593,8 @@ func (c *Container) buildArgs(fn interface{}, state *resolutionState) ([]reflect
 	for i := 0; i < fnType.NumIn(); i++ {
 		dep := fnType.In(i)
 		if dep.Kind() != reflect.Interface {
-			if dep.Kind() != reflect.Ptr {
-				dep = reflect.PtrTo(dep)
+			if dep.Kind() != reflect.Pointer {
+				dep = reflect.PointerTo(dep)
 			}
 		}
 		inst, err := c.resolve(dep, "", state)
@@ -617,7 +617,7 @@ func (c *Container) buildArgs(fn interface{}, state *resolutionState) ([]reflect
 
 func (c *Container) fill(target interface{}, state *resolutionState) error {
 	v := reflect.ValueOf(target)
-	if v.Kind() != reflect.Ptr || v.Elem().Kind() != reflect.Struct {
+	if v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Struct {
 		return nil
 	}
 
@@ -627,7 +627,7 @@ func (c *Container) fill(target interface{}, state *resolutionState) error {
 		field := rt.Field(i)
 		if field.Anonymous {
 			fType := field.Type
-			if fType.Kind() == reflect.Ptr {
+			if fType.Kind() == reflect.Pointer {
 				if err := c.fill(s.Field(i).Interface(), state); err != nil {
 					return err
 				}
@@ -661,10 +661,10 @@ func (c *Container) fill(target interface{}, state *resolutionState) error {
 		ftype := field.Type
 		var keyType reflect.Type
 		switch ftype.Kind() {
-		case reflect.Ptr:
+		case reflect.Pointer:
 			keyType = ftype
 		case reflect.Struct:
-			keyType = reflect.PtrTo(ftype)
+			keyType = reflect.PointerTo(ftype)
 		case reflect.Interface:
 			keyType = ftype
 		default:
@@ -692,7 +692,7 @@ func (c *Container) fill(target interface{}, state *resolutionState) error {
 			}
 		} else {
 			var toSet reflect.Value
-			if ftype.Kind() == reflect.Ptr {
+			if ftype.Kind() == reflect.Pointer {
 				toSet = val
 			} else {
 				toSet = val.Elem()

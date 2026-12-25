@@ -1,8 +1,8 @@
 package util
 
 import (
+	"cmp"
 	"fmt"
-	"golang.org/x/exp/constraints"
 	"reflect"
 	"slices"
 )
@@ -116,7 +116,7 @@ func UniqueSliceByClosure[T any, V comparable](s []T, closure func(el T) V) []T 
 }
 
 // Sort
-func Sort[T any, V constraints.Ordered](s []T, closure func(el T) V) {
+func Sort[T any, V cmp.Ordered](s []T, closure func(el T) V) {
 	if len(s) <= 1 {
 		return
 	}

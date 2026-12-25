@@ -157,7 +157,7 @@ func TestRoleBasedAccessControlKeepsNoContextKeyedState(t *testing.T) {
 		field := rbacType.Field(i)
 
 		fieldType := field.Type
-		if fieldType.Kind() == reflect.Ptr {
+		if fieldType.Kind() == reflect.Pointer {
 			fieldType = fieldType.Elem()
 		}
 

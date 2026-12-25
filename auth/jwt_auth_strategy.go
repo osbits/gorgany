@@ -90,11 +90,7 @@ func (thiz *JwtAuthStrategy) IsRequestMadeWithStrategy(ctx context.Context) bool
 	_, err := jwt.Parse(token, func(token *jwt.Token) (interface{}, error) {
 		return []byte(secret), nil
 	}, jwtParseOptions...)
-	if err != nil {
-		return false
-	}
-
-	return true
+	return err == nil
 }
 
 func (thiz *JwtAuthStrategy) ShouldRotateSession(session core.ISession) bool {

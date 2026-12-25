@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/osbits/gorgany/v2/app/core"
+	"github.com/osbits/gorgany/v2/err"
 	"github.com/osbits/gorgany/v2/event"
 )
 
@@ -31,9 +32,9 @@ func (p *EventProvider) RegisterAsyncSubscriber(eventName string, ctor func() co
 }
 
 func (p *EventProvider) Register(c core.IContainer) {
-	c.SingletonLazy(func() core.IEventBus {
+	err.HandleErrorWithStacktrace(c.SingletonLazy(func() core.IEventBus {
 		return event.NewEventBus()
-	})
+	}))
 }
 
 // Boot wires every registered subscriber onto the event bus.

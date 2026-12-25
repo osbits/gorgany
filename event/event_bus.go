@@ -51,7 +51,7 @@ func (thiz *EventBus) SubscribeAsync(event string, subscriber core.ISubscriber) 
 // without unlocking:
 //
 //	thiz.mutex.Lock()
-//	if rtSubscriber.Kind() != reflect.Ptr {
+//	if rtSubscriber.Kind() != reflect.Pointer {
 //	    return errors.New(...)   // still holding the lock
 //	}
 //
@@ -93,7 +93,7 @@ func validateSubscriber(subscriber core.ISubscriber) error {
 		return errors.New("event_bus: Subscriber must not be nil")
 	}
 
-	if reflect.TypeOf(subscriber).Kind() != reflect.Ptr {
+	if reflect.TypeOf(subscriber).Kind() != reflect.Pointer {
 		return errors.New("event_bus: Subscriber must be a pointer")
 	}
 

@@ -36,14 +36,14 @@ func TestSweepingWhileSessionsAreAddedIsRaceFree(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 500; i++ {
-			storage.AddSession(NewSession(string(rune('a'+i%26)), time.Now().Add(time.Hour)))
+			_ = storage.AddSession(NewSession(string(rune('a'+i%26)), time.Now().Add(time.Hour)))
 		}
 	}()
 
 	// SetExpiry on every request is what SessionMiddleware does, and it is the write the
 	// sweep's IsExpired raced against.
 	live := NewSession("live", time.Now().Add(time.Hour))
-	storage.AddSession(live)
+	_ = storage.AddSession(live)
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 500; i++ {
@@ -54,7 +54,7 @@ func TestSweepingWhileSessionsAreAddedIsRaceFree(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 500; i++ {
-			storage.ClearExpiredSessions()
+			_ = storage.ClearExpiredSessions()
 		}
 	}()
 
@@ -66,10 +66,10 @@ func TestSweepingWhileSessionsAreAddedIsRaceFree(t *testing.T) {
 func TestTheSweepRemovesOnlyExpiredSessions(t *testing.T) {
 	storage := NewMemorySession(time.Hour)
 
-	storage.AddSession(NewSession("fresh", time.Now().Add(time.Hour)))
-	storage.AddSession(NewSession("stale", time.Now().Add(-time.Hour)))
+	_ = storage.AddSession(NewSession("fresh", time.Now().Add(time.Hour)))
+	_ = storage.AddSession(NewSession("stale", time.Now().Add(-time.Hour)))
 
-	storage.ClearExpiredSessions()
+	_ = storage.ClearExpiredSessions()
 
 	assert.NotNil(t, sessionById(t, storage, "fresh"))
 	assert.Nil(t, sessionById(t, storage, "stale"))
@@ -248,10 +248,10 @@ func TestTheMemoryStoreBoundsItselfWithNoSchedulerWired(t *testing.T) {
 	// A crowd of clients that never come back, all already past expiry. Before this fix the
 	// map kept every one of them for the life of the process.
 	for i := 0; i < 500; i++ {
-		storage.AddSession(NewSession(fmt.Sprintf("abandoned-%d", i), time.Now().Add(-time.Hour)))
+		_ = storage.AddSession(NewSession(fmt.Sprintf("abandoned-%d", i), time.Now().Add(-time.Hour)))
 	}
 
-	storage.AddSession(NewSession("live", time.Now().Add(time.Hour)))
+	_ = storage.AddSession(NewSession("live", time.Now().Add(time.Hour)))
 
 	assert.Equal(t, 1, storage.Len(),
 		"500 abandoned sessions must not accumulate, with no job and no command involved")
@@ -268,16 +268,16 @@ func TestTheSweepIsRateLimitedNotPerAdd(t *testing.T) {
 	storage := NewMemorySession(time.Hour)
 
 	// The first add sweeps — lastSweep is the zero time — so this one is absorbed.
-	storage.AddSession(NewSession("warm", time.Now().Add(time.Hour)))
+	_ = storage.AddSession(NewSession("warm", time.Now().Add(time.Hour)))
 
-	storage.AddSession(NewSession("stale", time.Now().Add(-time.Hour)))
-	storage.AddSession(NewSession("also-stale", time.Now().Add(-time.Hour)))
+	_ = storage.AddSession(NewSession("stale", time.Now().Add(-time.Hour)))
+	_ = storage.AddSession(NewSession("also-stale", time.Now().Add(-time.Hour)))
 
 	assert.Equal(t, 3, storage.Len(),
 		"within the interval the expired entries stay; the next sweep collects them")
 
 	MemorySweepInterval = 0
-	storage.AddSession(NewSession("trigger", time.Now().Add(time.Hour)))
+	_ = storage.AddSession(NewSession("trigger", time.Now().Add(time.Hour)))
 
 	assert.Equal(t, 2, storage.Len(), "warm and trigger")
 }
@@ -290,11 +290,11 @@ func TestAnExplicitSweepIgnoresTheInterval(t *testing.T) {
 	t.Cleanup(func() { MemorySweepInterval = previous })
 
 	storage := NewMemorySession(time.Hour)
-	storage.AddSession(NewSession("warm", time.Now().Add(time.Hour)))
-	storage.AddSession(NewSession("stale", time.Now().Add(-time.Hour)))
+	_ = storage.AddSession(NewSession("warm", time.Now().Add(time.Hour)))
+	_ = storage.AddSession(NewSession("stale", time.Now().Add(-time.Hour)))
 	require.Equal(t, 2, storage.Len())
 
-	storage.ClearExpiredSessions()
+	_ = storage.ClearExpiredSessions()
 
 	assert.Equal(t, 1, storage.Len())
 }
@@ -314,7 +314,7 @@ func TestTheAutomaticSweepIsRaceFree(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 300; i++ {
-			storage.AddSession(NewSession(fmt.Sprintf("a-%d", i), time.Now().Add(-time.Hour)))
+			_ = storage.AddSession(NewSession(fmt.Sprintf("a-%d", i), time.Now().Add(-time.Hour)))
 		}
 	}()
 	go func() {
@@ -326,7 +326,7 @@ func TestTheAutomaticSweepIsRaceFree(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 300; i++ {
-			storage.ClearExpiredSessions()
+			_ = storage.ClearExpiredSessions()
 		}
 	}()
 	wg.Wait()

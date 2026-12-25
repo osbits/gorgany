@@ -246,7 +246,7 @@ func (thiz CsrfController) middlewares() []core.IMiddleware {
 	}
 
 	limiter := middleware.NewRateLimitMiddleware(rate)
-	limiter.TrustForwardedFor = thiz.TrustRateLimitForwardedFor
+	limiter.TrustForwardedFor = thiz.TrustRateLimitForwardedFor //nolint:staticcheck // deprecated on both, and still passed on
 
 	return []core.IMiddleware{limiter}
 }

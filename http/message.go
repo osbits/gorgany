@@ -658,7 +658,7 @@ func (s *HTTPResponseScope) Header() http.Header   { return s.W.Header() }
 func (s *HTTPResponseScope) Text(b string, c int) {
 	s.SetHeader("Content-Type", "text/plain; charset=utf-8")
 	s.W.WriteHeader(c)
-	s.W.Write([]byte(b))
+	_, _ = s.W.Write([]byte(b)) // fails if the client has gone
 }
 
 // JSON writes v with the status c. A value that cannot be encoded is logged and answered with a
@@ -679,7 +679,7 @@ func (s *HTTPResponseScope) JSON(v interface{}, c int) {
 }
 func (s *HTTPResponseScope) Bytes(b []byte, c int) {
 	s.W.WriteHeader(c)
-	s.W.Write(b)
+	_, _ = s.W.Write(b) // fails if the client has gone
 }
 func (s *HTTPResponseScope) Redirect(u string, c int) {
 	http.Redirect(s.W, s.r, u, c)
@@ -733,7 +733,6 @@ type HTTPSessionScope struct {
 	Ctx     context.Context
 
 	current core.ISession
-	inited  bool
 }
 
 func NewHTTPSessionScope(ctx context.Context, authContext core.IAuthContext, sessionStorage core.ISessionStorage) *HTTPSessionScope {

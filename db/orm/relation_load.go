@@ -324,14 +324,14 @@ func (o *ORM[T]) assignRelation(owner EntityWithMeta, rel *schema.Relationship, 
 	}
 
 	set := func(target, row reflect.Value) error {
-		if target.Kind() != reflect.Ptr {
+		if target.Kind() != reflect.Pointer {
 			row = row.Elem()
 		}
 		if !row.Type().AssignableTo(target.Type()) {
 			return fmt.Errorf("cannot hold a %s in a %s", row.Type(), target.Type())
 		}
 		target.Set(row)
-		if target.Kind() != reflect.Ptr {
+		if target.Kind() != reflect.Pointer {
 			// Another owner may hold a copy of the same row, and a copy shares its meta.
 			if copied, ok := target.Addr().Interface().(EntityWithMeta); ok {
 				copied.SetMeta(metaOf(copied).clone())
@@ -447,7 +447,7 @@ func keyOf(ctx context.Context, row reflect.Value, fields []*schema.Field) (stri
 func keyValues(ctx context.Context, v reflect.Value, fields []*schema.Field) (values []any, null bool) {
 	for _, field := range fields {
 		value, _ := field.ValueOf(ctx, v)
-		for held := reflect.ValueOf(value); held.Kind() == reflect.Ptr; held = reflect.ValueOf(value) {
+		for held := reflect.ValueOf(value); held.Kind() == reflect.Pointer; held = reflect.ValueOf(value) {
 			if held.IsNil() {
 				value = nil
 				break

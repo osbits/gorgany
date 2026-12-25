@@ -35,13 +35,13 @@ func (thiz *CommandProvider) AddCommand(cmd core.ICommand) {
 }
 
 func (thiz *CommandProvider) Register(container core.IContainer) {
-	container.SingletonLazy(func() core.IConsoleContext {
+	err.HandleErrorWithStacktrace(container.SingletonLazy(func() core.IConsoleContext {
 		return &command.ConsoleContext{}
-	})
+	}))
 }
 
 func (thiz *CommandProvider) Boot(container core.IContainer) {
-	container.Invoke(func(consoleContext core.IConsoleContext) {
+	err.HandleErrorWithStacktrace(container.Invoke(func(consoleContext core.IConsoleContext) {
 		for _, c := range thiz.commands {
 			if e := container.Make(c); e != nil {
 				err.HandleError(e)
@@ -49,5 +49,5 @@ func (thiz *CommandProvider) Boot(container core.IContainer) {
 			}
 			consoleContext.RegisterCommand(c)
 		}
-	})
+	}))
 }

@@ -204,7 +204,7 @@ func TestORMWithContextKeepsRequestsAndDefaultIndependent(t *testing.T) {
 	count, err = base.Count()
 	require.NoError(t, err)
 	require.Zero(t, count)
-	count, err = active.WithContext(nil).Count()
+	count, err = active.WithContext(nil).Count() //nolint:staticcheck // an application may do it
 	require.NoError(t, err)
 	require.Zero(t, count)
 

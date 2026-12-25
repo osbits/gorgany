@@ -60,7 +60,7 @@ func (info *typeInfo) field(v reflect.Value, key string) (reflect.Value, bool) {
 	}
 
 	for _, i := range structField.Index {
-		if v.Kind() == reflect.Ptr {
+		if v.Kind() == reflect.Pointer {
 			if v.IsNil() {
 				if !v.CanSet() {
 					return reflect.Value{}, false
@@ -161,7 +161,7 @@ func addStructFields(
 
 		if field.Anonymous {
 			embeddedType := field.Type
-			if embeddedType.Kind() == reflect.Ptr {
+			if embeddedType.Kind() == reflect.Pointer {
 				embeddedType = embeddedType.Elem()
 			}
 

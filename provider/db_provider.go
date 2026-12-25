@@ -9,6 +9,7 @@ import (
 	dsconfig "github.com/osbits/gorgany/v2/db/sql/config"
 	dbCore "github.com/osbits/gorgany/v2/db/sql/core"
 	"github.com/osbits/gorgany/v2/db/sql/driver"
+	err2 "github.com/osbits/gorgany/v2/err"
 	"github.com/osbits/gorgany/v2/log"
 
 	// No driver package is imported here on purpose (F7). This provider used to
@@ -126,14 +127,14 @@ func (p *DbProvider) AddConnectionE(name string, ctor func() (dbCore.IDataSource
 
 func (p *DbProvider) Register(c core.IContainer) {
 	// Register DBContext as singleton
-	c.SingletonLazy(func() core.IDBContext {
+	err2.HandleErrorWithStacktrace(c.SingletonLazy(func() core.IDBContext {
 		return &db.DBContext{}
-	})
+	}))
 
 	// Register DataContext for migrations
-	c.SingletonLazy(func() core.IDataContext {
+	err2.HandleErrorWithStacktrace(c.SingletonLazy(func() core.IDataContext {
 		return &dbCmd.DataContext{}
-	})
+	}))
 
 	// Config-described connections are resolved here, not in the constructor,
 	// because the config file is parsed after the provider is built. They come
@@ -164,9 +165,9 @@ func (p *DbProvider) Register(c core.IContainer) {
 		}
 		connections[name] = conn
 
-		c.Invoke(func(dbContext core.IDBContext) {
+		err2.HandleErrorWithStacktrace(c.Invoke(func(dbContext core.IDBContext) {
 			dbContext.RegisterDataSource(name, conn)
-		})
+		}))
 	}
 
 	// The unnamed transient bindings resolve against the `default` connection and
@@ -203,19 +204,19 @@ func (p *DbProvider) Register(c core.IContainer) {
 	}
 
 	// Register Session as transient
-	c.TransientLazy(func() (dbCore.ISession, error) {
+	err2.HandleErrorWithStacktrace(c.TransientLazy(func() (dbCore.ISession, error) {
 		return defaultConn.NewSession()
-	})
+	}))
 
 	// Register QueryExecutor as transient
-	c.TransientLazy(func(session dbCore.ISession) dbCore.IQueryExecutor {
+	err2.HandleErrorWithStacktrace(c.TransientLazy(func(session dbCore.ISession) dbCore.IQueryExecutor {
 		return session.Executor()
-	})
+	}))
 
 	// Register QueryBuilder as transient
-	c.TransientLazy(func(session dbCore.ISession) dbCore.IQueryBuilder {
+	err2.HandleErrorWithStacktrace(c.TransientLazy(func(session dbCore.ISession) dbCore.IQueryBuilder {
 		return session.Query()
-	})
+	}))
 }
 
 // databaseSessionStorageRefusal reports why auth.session.storage: database cannot keep its
@@ -265,9 +266,9 @@ func (p *DbProvider) Boot(c core.IContainer) {
 	//
 	// Nothing called this before, so the global stayed nil in every application built
 	// on the standard bootstrap and db.Connection() dereferenced a nil interface.
-	c.Invoke(func(dbContext core.IDBContext) {
+	err2.HandleErrorWithStacktrace(c.Invoke(func(dbContext core.IDBContext) {
 		db.SetDBContext(dbContext)
-	})
+	}))
 
 	// Register sessions migrations. They run only on a `default` configured without
 	// external_schema or read_only, and db:migrate decides that when it runs, with a line saying
@@ -275,8 +276,8 @@ func (p *DbProvider) Boot(c core.IContainer) {
 	// `default` on the DBContext from a provider whose Boot runs after this one. Order matters
 	// on a fresh install: the version column is added to a table create_sessions_table has to
 	// have made first.
-	c.Invoke(func(dataContext core.IDataContext) {
+	err2.HandleErrorWithStacktrace(c.Invoke(func(dataContext core.IDataContext) {
 		dataContext.AddMigration(dbCmd.OnOwnedDefault(migration.NewSessionsMigration()))
 		dataContext.AddMigration(dbCmd.OnOwnedDefault(migration.NewSessionsVersionMigration()))
-	})
+	}))
 }

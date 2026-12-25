@@ -387,7 +387,7 @@ func (thiz *ApiReturnObject) inlineEmbedded(rvField reflect.Value, allowed []str
 
 	// A nil embedded pointer contributes nothing, exactly as encoding/json emits
 	// nothing for it.
-	if rvField.Kind() == reflect.Ptr && rvField.IsNil() {
+	if rvField.Kind() == reflect.Pointer && rvField.IsNil() {
 		return func() (map[string]any, error) { return map[string]any{}, nil }, true
 	}
 

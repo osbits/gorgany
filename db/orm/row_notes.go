@@ -170,7 +170,7 @@ func (o *ORM[T]) setField(field *schema.Field, v reflect.Value, value any) error
 	at, ok := fieldAt(v, field)
 	if ok {
 		before = copyOf(at)
-		if at.Kind() == reflect.Ptr && at.CanSet() {
+		if at.Kind() == reflect.Pointer && at.CanSet() {
 			at.SetZero()
 		}
 	}
@@ -185,7 +185,7 @@ func (o *ORM[T]) setField(field *schema.Field, v reflect.Value, value any) error
 	}
 	after := copyOf(at)
 	pointee := reflect.Value{}
-	if at.Kind() == reflect.Ptr && !at.IsNil() {
+	if at.Kind() == reflect.Pointer && !at.IsNil() {
 		pointee = copyOf(at.Elem())
 	}
 	o.onRollback(func() {
