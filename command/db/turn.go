@@ -199,7 +199,12 @@ func takeTurn(gormInstance *gorm.DB) (func(), error) {
 			"the same time", NoLockFlag)
 		return nothing, nil
 	}
+	waiting := false
 	withoutLock := func(cause error) (func(), error) {
+		if waiting { // the other run may still be there, or a third one by now
+			return nil, fmt.Errorf("another db:migrate or db:seed was changing this database, and "+
+				"asking whether it still does failed: %w", cause)
+		}
 		log.Log().Warnf("The database gives no lock, so nothing keeps another db:migrate or db:seed from "+
 			"changing it at the same time: %v", cause)
 		return nothing, nil
@@ -238,14 +243,10 @@ func takeTurn(gormInstance *gorm.DB) (func(), error) {
 	lock := engine.lock(place, connection)
 	started := time.Now()
 	reminded := started
-	for waiting := false; ; waiting = true {
+	for ; ; waiting = true {
 		granted, err := lock.take(connection)
 		if err != nil {
 			giveBack()
-			if waiting {
-				return nil, fmt.Errorf("another db:migrate or db:seed was changing this database, and "+
-					"asking whether it still does failed: %w", err)
-			}
 			return withoutLock(err)
 		}
 		if granted {

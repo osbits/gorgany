@@ -247,13 +247,20 @@ func TestADatabaseWithoutALockIsChangedAsBefore(t *testing.T) {
 // TestARunThatKnowsOfAnotherDoesNotGoOnWithoutTheLock: the other one may still be there.
 func TestARunThatKnowsOfAnotherDoesNotGoOnWithoutTheLock(t *testing.T) {
 	eachTurnEngine(t, func(t *testing.T, open func(t *testing.T, r *recording) *gorm.DB) {
-		r := &recording{taken: 2}
-		r.whileTaken = func() { r.failLock = true }
-		inTime(t, func() {
-			_, err := takeTurn(open(t, r))
-			require.ErrorIs(t, err, errInjected)
-			assert.Contains(t, err.Error(), "another db:migrate or db:seed was changing this database")
-		})
+		for name, fail := range map[string]func(r *recording){
+			"the lock":                    func(r *recording) { r.failLock = true },
+			"the connections of the pool": func(r *recording) { r.failQuery = "coalesce(" },
+		} {
+			t.Run(name, func(t *testing.T) {
+				r := &recording{taken: 2}
+				r.whileTaken = func() { fail(r) }
+				inTime(t, func() {
+					_, err := takeTurn(open(t, r))
+					require.ErrorIs(t, err, errInjected)
+					assert.Contains(t, err.Error(), "another db:migrate or db:seed was changing this database")
+				})
+			})
+		}
 	})
 }
 

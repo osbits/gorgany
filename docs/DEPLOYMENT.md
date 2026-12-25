@@ -394,8 +394,8 @@ every deploy of several may migrate.
 - The run holds a lock in the database, on a connection of its own. This is one connection more than
   the pool of the datasource is configured for, while the command runs. The migrations run on the
   connections of the pool, as before. If your application selects a schema or a database with a statement
-  on the pool, and the pool replaces that connection during the wait, the run stops with an error. Set it
-  in the configuration of the datasource instead.
+  on the pool, and the pool replaces that connection during the wait, the run stops with an error. Nothing
+  notices a role that was lost like this. Set them in the configuration of the datasource instead.
 - The database frees the lock when that connection ends, so also when the process is killed. A
   statement that the killed process had sent may still run for a while. If the machine or its network was
   lost, the database may notice only much later. To free the lock sooner, end its connection. The log
