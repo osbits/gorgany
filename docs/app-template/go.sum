@@ -63,8 +63,8 @@ github.com/mattn/go-sqlite3 v1.14.22 h1:2gZY6PC6kBnID23Tichd1K+Z0oS6nE/XwU+Vz/5o
 github.com/mattn/go-sqlite3 v1.14.22/go.mod h1:Uh1q+B4BYcTPb+yiD3kU8Ct7aC0hY9fxUwlHK0RXw+Y=
 github.com/microsoft/go-mssqldb v1.11.2 h1:FCgeBIK8um2+X4tbun6Q71N1KsfyCDPKY41e1yGVjSE=
 github.com/microsoft/go-mssqldb v1.11.2/go.mod h1:CYgwG5AMXFojbjTg+GNP5G/y6uz1BhTyZaPqQWzkGnQ=
-github.com/osbits/gorgany/v2 v2.10.0 h1:SRYKz0Z3ZJqUqX30Zzgdb9ma514SJb/WQpcB/Q5hJcA=
-github.com/osbits/gorgany/v2 v2.10.0/go.mod h1:MGWmjW5Z/KHvS0Y/2I/SYk8Khr9sy1urx9YPsA2VtO8=
+github.com/osbits/gorgany/v2 v2.10.1 h1:mpabqt96vO6tpA/VRWnM0IVaVdD8iVUHnqW4s/ay9r8=
+github.com/osbits/gorgany/v2 v2.10.1/go.mod h1:MGWmjW5Z/KHvS0Y/2I/SYk8Khr9sy1urx9YPsA2VtO8=
 github.com/pelletier/go-toml/v2 v2.4.3 h1:GTRvJQutkOSftxIFD5xw9aepkYNuPWmVJpffdDPYVpY=
 github.com/pelletier/go-toml/v2 v2.4.3/go.mod h1:2gIqNv+qfxSVS7cM2xJQKtLSTLUE9V8t9Stt+h56mCY=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
