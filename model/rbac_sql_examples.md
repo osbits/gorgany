@@ -187,6 +187,9 @@ LIMIT 20 OFFSET 0;
 
 ## Scenario: Code-Based Custom Processor
 
+A processor that finds nothing the user may see returns no filters, and the query then matches
+nothing. One that means "no restriction" says so with `DBFilter{RawSQL: "1 = 1"}`.
+
 ### Custom Processor
 ```go
 func TeamManagerFilterProcessor(ctx context.Context, user core.Authenticable, filter DBFilter) ([]DBFilter, error) {

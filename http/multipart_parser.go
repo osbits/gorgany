@@ -440,6 +440,10 @@ func (p *MultipartParser) setStruct(field reflect.Value, key string, value inter
 		return nil
 	}
 
+	if bound, err := bindObject(field, key, value); bound {
+		return err
+	}
+
 	found, err := p.initDomain(field, key, value)
 	if err != nil {
 		return err

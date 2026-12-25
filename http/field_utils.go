@@ -147,3 +147,25 @@ func setTimeLikeFromValue(field reflect.Value, value any) (bool, error) {
 	}
 	return true, nil
 }
+
+// objectBinder is a type that builds itself from the whole object a request sends for it,
+// because its fields only make sense, or can only be checked, together.
+type objectBinder interface {
+	BindRequestObject(object map[string]any) error
+}
+
+// bindObject hands value to a field that is an objectBinder, and reports whether it was one.
+func bindObject(field reflect.Value, key string, value any) (bool, error) {
+	object, ok := value.(map[string]any)
+	if !ok || !field.CanAddr() || !field.Addr().CanInterface() {
+		return false, nil
+	}
+	binder, ok := field.Addr().Interface().(objectBinder)
+	if !ok {
+		return false, nil
+	}
+	if err := binder.BindRequestObject(object); err != nil {
+		return true, newValidationError(key, "%v", err)
+	}
+	return true, nil
+}

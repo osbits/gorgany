@@ -12,6 +12,7 @@ import (
 	sqlbuilder "github.com/osbits/gorgany/v2/db/sql/builder"
 	dbCore "github.com/osbits/gorgany/v2/db/sql/core"
 	err2 "github.com/osbits/gorgany/v2/err"
+	"github.com/osbits/gorgany/v2/log"
 	"github.com/osbits/gorgany/v2/service/cache"
 	"gorm.io/gorm/schema"
 )
@@ -19,10 +20,23 @@ import (
 // DomainFilters is used to domain`s filter, it`s validated according fields in domain
 type DomainFilters[T any] []*DomainFilter[T]
 
+// GetFilters returns the filters. A nil entry, which a request can leave in the list, is skipped.
+//
+// NewFilter checks a filter's field against the domain, and not everything that fills in this
+// struct goes through it. So the field is checked here as well, and a filter on anything else
+// comes back with no operator, which matches no row: see Filter.ApplyToQueryBuilder.
 func (thiz DomainFilters[T]) GetFilters() []Filter {
 	filters := make([]Filter, 0)
 	for _, filter := range thiz {
-		filters = append(filters, *filter.Filter)
+		if filter == nil || filter.Filter == nil {
+			continue
+		}
+		checked := *filter.Filter
+		var domain T
+		if sc := cache.GetDomainSchemeCache().ParseDomain(domain); sc == nil || sc.LookUpField(checked.Field) == nil {
+			checked = Filter{Field: checked.Field}
+		}
+		filters = append(filters, checked)
 	}
 	return filters
 }
@@ -38,6 +52,33 @@ func (thiz *DomainFilter[T]) ValueOfMap(params map[string]string) error {
 		return err
 	}
 
+	thiz.Filter = filter
+	return nil
+}
+
+// BindRequestObject builds the filter from an object in a request body, checked as ValueOfMap
+// checks one from a form. It takes {"field", "operator", "value"} and, as the binder did when
+// it filled in the struct itself, the same inside {"filter": {...}}.
+func (thiz *DomainFilter[T]) BindRequestObject(object map[string]any) error {
+	get := func(name string) any {
+		for key, value := range object {
+			if strings.EqualFold(key, name) {
+				return value
+			}
+		}
+		return nil
+	}
+	if nested, ok := get("filter").(map[string]any); ok {
+		object = nested
+	}
+	field, _ := get("field").(string)
+	operator, _ := get("operator").(string)
+
+	var domain T
+	filter, err := newFilter(field, operator, get("value"), domain)
+	if err != nil {
+		return err
+	}
 	thiz.Filter = filter
 	return nil
 }
@@ -99,6 +140,12 @@ func (fac *FilterAccessConfig) IsFilterCountAllowed(count int) bool {
 	return count <= fac.MaxFilters
 }
 
+// Filter is one condition on a query.
+//
+// Its field is written into the SQL as a name. One that comes from a client has to be checked
+// against the model first, by NewFilter, NewFilterWithAccess or DomainFilters: PostgreSQL reads
+// a qualified name that is no column as a function of the whole row, so a filter a request may
+// name freely can search columns it never mentions.
 type Filter struct {
 	Field    string
 	Operator string
@@ -106,7 +153,13 @@ type Filter struct {
 }
 
 // Query should look like this sort[0][field]=Email&sort[0][order]=desc&sort[1][field]=Id&sort[1][order]=asc
+//
+// A list for in and not in is separated by commas, and each value is parsed for the column.
 func NewFilter(field string, operator string, value string, domain any) (*Filter, error) {
+	return newFilter(field, operator, value, domain)
+}
+
+func newFilter(field string, operator string, value any, domain any) (*Filter, error) {
 	if field == "" {
 		return nil, fmt.Errorf("Filter: Field is required")
 	}
@@ -118,25 +171,90 @@ func NewFilter(field string, operator string, value string, domain any) (*Filter
 
 	sc := cache.GetDomainSchemeCache().ParseDomain(domain)
 	if sc == nil {
-		return nil, nil
+		return nil, fmt.Errorf("Filter: Field %s cannot be checked, %T is not a model", field, domain)
 	}
-
-	var filterValue any
 
 	f := sc.LookUpField(field)
 	if f == nil {
 		return nil, fmt.Errorf("Filter: Field %s does not exist", field)
 	}
 
+	filter := &Filter{Field: field, Operator: operator}
+	if operator != "in" && operator != "not in" {
+		parsed, err := parseFilterValue(f, field, value)
+		if err != nil {
+			return nil, err
+		}
+		filter.Value = parsed
+		return filter, nil
+	}
+
+	var items []any
+	switch list := value.(type) {
+	case nil:
+		return nil, fmt.Errorf("Filter: Field(%s) needs a list of values", field)
+	case []any:
+		items = list
+	case string:
+		for _, item := range strings.Split(list, ",") {
+			items = append(items, item)
+		}
+	default:
+		items = []any{value}
+	}
+	if len(items) == 0 {
+		return nil, fmt.Errorf("Filter: Field(%s) needs a list of values", field)
+	}
+
+	parsed := make([]any, len(items))
+	for i, item := range items {
+		if text, ok := item.(string); ok && isTypedFilterColumn(f) {
+			item = strings.TrimSpace(text)
+		}
+		var err error
+		if parsed[i], err = parseFilterValue(f, field, item); err != nil {
+			return nil, err
+		}
+	}
+	filter.Value = parsed
+	if _, ok := value.(string); ok && !isTypedFilterColumn(f) {
+		// The text itself, which GetValue splits, as it always was for a column of text.
+		filter.Value = value
+	}
+	return filter, nil
+}
+
+// isTypedFilterColumn reports whether parseFilterValue turns the text of a value into another type.
+func isTypedFilterColumn(f *schema.Field) bool {
+	switch f.DataType {
+	case schema.Time, schema.Int, schema.Bool, schema.Float, schema.Uint:
+		return true
+	}
+	return false
+}
+
+// parseFilterValue parses one value for the column f. A nil stays nil: it is a JSON null.
+func parseFilterValue(f *schema.Field, field string, raw any) (any, error) {
+	var value string
+	switch typed := raw.(type) {
+	case nil:
+		return nil, nil
+	case string:
+		value = typed
+	case float64:
+		value = strconv.FormatFloat(typed, 'f', -1, 64)
+	case map[string]any, []any:
+		return nil, fmt.Errorf("Filter: Field(%s) needs a single value, not a list or an object", field)
+	default:
+		value = fmt.Sprint(typed)
+	}
+
 	switch f.DataType {
 	case schema.Time:
-		if v, err := time.Parse(core.GlobalDateFormat, value); err == nil {
-			filterValue = v
-			break
-		}
-		if v, err := time.Parse(core.GlobalDateTimeFormat, value); err == nil {
-			filterValue = v
-			break
+		for _, layout := range []string{core.GlobalDateFormat, core.GlobalDateTimeFormat, time.RFC3339Nano} {
+			if v, err := time.Parse(layout, value); err == nil {
+				return v, nil
+			}
 		}
 		return nil, fmt.Errorf("Filter: Field(%s) is date format, but value not in %s or %s formats", field, core.GlobalDateFormat, core.GlobalDateTimeFormat)
 	case schema.Int:
@@ -144,37 +262,30 @@ func NewFilter(field string, operator string, value string, domain any) (*Filter
 		if err != nil {
 			return nil, err2.ValidationError{
 				Field: "filter." + field,
-				Err:   "Field is integer, but value(%s) is not integer",
+				Err:   fmt.Sprintf("Field is integer, but value(%s) is not integer", value),
 			}
 		}
-		filterValue = v
+		return v, nil
 	case schema.Bool:
 		v, err := strconv.ParseBool(value)
 		if err != nil {
 			return nil, fmt.Errorf("Filter: Field(%s) is bool, but value(%s) is not bool", field, value)
 		}
-		filterValue = v
+		return v, nil
 	case schema.Float:
 		v, err := strconv.ParseFloat(value, 64)
 		if err != nil {
 			return nil, fmt.Errorf("Filter: Field(%s) is float, but value(%s) is not float", field, value)
 		}
-		filterValue = v
+		return v, nil
 	case schema.Uint:
 		v, err := strconv.ParseUint(value, 10, 64)
 		if err != nil {
 			return nil, fmt.Errorf("Filter: Field(%s) is uint, but value(%s) is not uint", field, value)
 		}
-		filterValue = v
-	default:
-		filterValue = value
+		return v, nil
 	}
-
-	return &Filter{
-		Field:    field,
-		Operator: operator,
-		Value:    filterValue,
-	}, nil
+	return value, nil
 }
 
 // NewFilterWithAccess creates a new filter with access control validation
@@ -191,9 +302,11 @@ func NewFilterWithAccess(field string, operator string, value string, domain any
 	return NewFilter(field, operator, value, domain)
 }
 
-// filterRuleNames returns the names to check a filter's field under: each of its names, Go or
-// column, that has a rule, or the requested one when none has. NewFilter accepts both names,
-// so a rule on PasswordHash has to hold for a request that filters on its column.
+// filterRuleNames returns the names to check a filter's field under: each of its names that has
+// a rule, or the requested one when none has. NewFilter accepts the Go name and the column, so
+// a rule on PasswordHash has to hold for a request that filters on its column, and the domain
+// says which table the column is in, so a rule on users.email is found for a bare email and one
+// on company.email is not mistaken for it.
 func filterRuleNames(field string, domain any, accessControl AccessControl) []string {
 	rules, ok := accessControl.(interface {
 		ruledNames(names ...string) []string
@@ -205,7 +318,7 @@ func filterRuleNames(field string, domain any, accessControl AccessControl) []st
 	names := []string{field}
 	if sc := cache.GetDomainSchemeCache().ParseDomain(domain); sc != nil {
 		if f := sc.LookUpField(field); f != nil {
-			names = []string{f.Name, f.DBName}
+			names = []string{f.Name, f.DBName, sc.Table + "." + f.Name, sc.Table + "." + f.DBName}
 		}
 	}
 	if ruled := rules.ruledNames(names...); len(ruled) > 0 {
@@ -214,21 +327,38 @@ func filterRuleNames(field string, domain any, accessControl AccessControl) []st
 	return []string{field}
 }
 
+// GetValue returns the value, split into a list when it is the comma-separated text of an in or
+// not in.
 func (thiz Filter) GetValue() any {
-	if thiz.Operator == "in" || thiz.Operator == "not in" {
-		if values, ok := thiz.Value.(string); ok {
-			values := strings.Split(values, ",")
-			return values
-		} else {
-			return nil
-		}
+	if values, ok := thiz.Value.(string); ok && thiz.isList() {
+		return strings.Split(values, ",")
 	}
 	return thiz.Value
 }
 
-// ApplyToQueryBuilder applies the filter to a query builder
+func (thiz Filter) isList() bool {
+	return strings.EqualFold(thiz.Operator, "in") || strings.EqualFold(thiz.Operator, "not in")
+}
+
+// listValues returns the values of an in or not in: any slice, or a single value.
+func (thiz Filter) listValues() ([]any, error) {
+	value := thiz.GetValue()
+	if value == nil {
+		return nil, fmt.Errorf("needs a list of values and has none")
+	}
+	// A []byte and a [16]byte UUID are one value.
+	if t := reflect.TypeOf(value); (t.Kind() == reflect.Slice || t.Kind() == reflect.Array) && t.Elem().Kind() != reflect.Uint8 {
+		return filterValueSlice(value)
+	}
+	return []any{value}, nil
+}
+
+// ApplyToQueryBuilder applies the filter to a query builder.
+//
+// A filter that cannot be applied, with an unknown operator or no values for a list, makes the
+// query match nothing. It used to be left out, and the query then matched everything.
 func (thiz Filter) ApplyToQueryBuilder(builder dbCore.IQueryBuilder) dbCore.IQueryBuilder {
-	switch thiz.Operator {
+	switch strings.ToLower(thiz.Operator) {
 	case "=":
 		return builder.Eq(thiz.Field, thiz.Value)
 	case "!=":
@@ -245,27 +375,24 @@ func (thiz Filter) ApplyToQueryBuilder(builder dbCore.IQueryBuilder) dbCore.IQue
 		return builder.Like(thiz.Field, thiz.Value)
 	case "not like":
 		return builder.NotLike(thiz.Field, thiz.Value)
-	case "in":
-		if values, ok := thiz.GetValue().([]string); ok {
-			interfaceValues := make([]interface{}, len(values))
-			for i, v := range values {
-				interfaceValues[i] = v
-			}
-			return builder.In(thiz.Field, interfaceValues...)
+	case "in", "not in":
+		values, err := thiz.listValues()
+		if err != nil {
+			return thiz.matchNothing(builder, err.Error())
 		}
-		return builder
-	case "not in":
-		if values, ok := thiz.GetValue().([]string); ok {
-			interfaceValues := make([]interface{}, len(values))
-			for i, v := range values {
-				interfaceValues[i] = v
-			}
-			return builder.NotIn(thiz.Field, interfaceValues...)
+		if strings.EqualFold(thiz.Operator, "in") {
+			return builder.In(thiz.Field, values...)
 		}
-		return builder
+		return builder.NotIn(thiz.Field, values...)
 	default:
-		return builder
+		return thiz.matchNothing(builder, "the operator is not one a filter can use, or the field is not a column of the model")
 	}
+}
+
+func (thiz Filter) matchNothing(builder dbCore.IQueryBuilder, reason string) dbCore.IQueryBuilder {
+	log.Log().Errorf("filter on %q with operator %q cannot be applied, so the query matches nothing: %s",
+		thiz.Field, thiz.Operator, reason)
+	return builder.Where(&dbCore.RawCondition{SQL: noAccessDBFilter().RawSQL})
 }
 
 type SortParam struct {
@@ -310,7 +437,13 @@ func NewPaginationParams(page int, pageSize int, sortParams []SortParam, filters
 	}
 }
 
-// NewPaginationParamsWithAccess creates pagination parameters with access control
+// NewPaginationParamsWithAccess creates pagination parameters with access control.
+//
+// It is not given the model, so it cannot tell a column from another name. A qualified name
+// that no field rule mentions is therefore refused: PostgreSQL reads users.quote_literal as a
+// function of the whole row, which no rule on a column covers. Name a joined column in a field
+// rule to allow it, and build filters with NewFilterWithAccess or DomainFilters to have the
+// field checked against the model.
 func NewPaginationParamsWithAccess(page int, pageSize int, sort []SortParam, filters []Filter, accessControl AccessControl, ctx context.Context) (*PaginationParams, error) {
 	// Validate access control for all filters
 	if accessControl != nil {
@@ -325,6 +458,9 @@ func NewPaginationParamsWithAccess(page int, pageSize int, sort []SortParam, fil
 		}
 
 		for _, filter := range filters {
+			if err := refuseUnknownQualifiedName(accessControl, filter.Field); err != nil {
+				return nil, fmt.Errorf("PaginationParams: %w", err)
+			}
 			if err := accessControl.ValidateFilterAccess(ctx, filter.Field, filter.Operator); err != nil {
 				return nil, fmt.Errorf("PaginationParams: %w", err)
 			}
@@ -332,6 +468,9 @@ func NewPaginationParamsWithAccess(page int, pageSize int, sort []SortParam, fil
 
 		// Validate access control for all sort parameters
 		for _, sortParam := range sort {
+			if err := refuseUnknownQualifiedName(accessControl, sortParam.Field); err != nil {
+				return nil, fmt.Errorf("PaginationParams: %w", err)
+			}
 			if err := accessControl.ValidateSortAccess(ctx, sortParam.Field); err != nil {
 				return nil, fmt.Errorf("PaginationParams: %w", err)
 			}
@@ -339,6 +478,14 @@ func NewPaginationParamsWithAccess(page int, pageSize int, sort []SortParam, fil
 	}
 
 	return NewPaginationParams(page, pageSize, sort, filters), nil
+}
+
+func refuseUnknownQualifiedName(accessControl AccessControl, field string) error {
+	rules, ok := accessControl.(interface{ mentionsField(field string) bool })
+	if !ok || !strings.Contains(field, ".") || rules.mentionsField(field) {
+		return nil
+	}
+	return fmt.Errorf("field %q is qualified and no field rule mentions it", field)
 }
 
 // ComplexityLimiter is implemented by an access control that bounds how many filters and sorts

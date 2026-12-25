@@ -473,6 +473,10 @@ func (p *JsonParser) setStruct(field reflect.Value, key string, value interface{
 		return nil
 	}
 
+	if bound, err := bindObject(field, key, value); bound {
+		return err
+	}
+
 	// First try to initialize as a domain object if applicable
 	found, err := p.initDomain(field, key, value)
 	if err != nil {

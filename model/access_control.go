@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strings"
 	"unicode"
@@ -463,30 +464,31 @@ func (rbac *RoleBasedAccessControl) validateFieldAccess(ctx context.Context, use
 	}
 
 	// Get field configuration
-	fieldConfig, exists := rbac.config.fieldAccess(field)
-	if !exists {
-		// If no specific field config, check domain-level access
-		return rbac.validateDomainLevelAccess(ctx, operation, userRoles)
-	}
+	rules, domain := rbac.config.fieldRules(field)
+	for _, fieldConfig := range rules {
+		// Check operation-specific access
+		operationConfig, exists := fieldConfig.Operations[operation]
+		if !exists {
+			return fmt.Errorf("operation %s not allowed on field %s", operation, field)
+		}
 
-	// Check operation-specific access
-	operationConfig, exists := fieldConfig.Operations[operation]
-	if !exists {
-		return fmt.Errorf("operation %s not allowed on field %s", operation, field)
-	}
+		// Check if operation is allowed
+		if !operationConfig.Allowed || operationConfig.Deny {
+			return fmt.Errorf("operation %s not allowed on field %s", operation, field)
+		}
 
-	// Check if operation is allowed
-	if !operationConfig.Allowed {
-		return fmt.Errorf("operation %s not allowed on field %s", operation, field)
-	}
-
-	// Check role requirements
-	if len(operationConfig.RequiredRoles) > 0 {
-		if !rbac.hasAnyRole(userRoles, operationConfig.RequiredRoles) {
-			return fmt.Errorf("insufficient permissions for operation %s on field %s", operation, field)
+		// Check role requirements
+		if len(operationConfig.RequiredRoles) > 0 {
+			if !rbac.hasAnyRole(userRoles, operationConfig.RequiredRoles) {
+				return fmt.Errorf("insufficient permissions for operation %s on field %s", operation, field)
+			}
 		}
 	}
 
+	// If the field has no rule of its own, check domain-level access
+	if domain {
+		return rbac.validateDomainLevelAccess(ctx, operation, userRoles)
+	}
 	return nil
 }
 
@@ -801,7 +803,7 @@ func (rbac *RoleBasedAccessControl) validateDomainLevelAccess(ctx context.Contex
 		return fmt.Errorf("operation %s not allowed", operation)
 	}
 
-	if !domainConfig.Allowed {
+	if !domainConfig.Allowed || domainConfig.Deny {
 		return fmt.Errorf("operation %s not allowed", operation)
 	}
 
@@ -927,6 +929,9 @@ func (acc *AccessControlConfig) IsOperatorAllowed(operator string) bool {
 // application, which may share it between access controls or add to it later. The exact
 // lower-case key wins, then a key that differs only in case, then any other spelling, each
 // time the first in byte order, so the answer does not depend on map order.
+//
+// The table is part of the name: a rule on company.email is not a rule on users.email, nor on
+// a bare email. Those come from relatedFieldAccess, which may only restrict.
 func (acc *AccessControlConfig) fieldAccess(field string) (FieldAccessConfig, bool) {
 	lower := strings.ToLower(field)
 	if rule, ok := acc.FieldAccess[lower]; ok {
@@ -958,10 +963,50 @@ func (acc *AccessControlConfig) fieldAccess(field string) (FieldAccessConfig, bo
 	return FieldAccessConfig{}, false
 }
 
-// foldFieldName reduces the spellings of one field to one: PasswordHash, password_hash,
-// users.password_hash and "password_hash" are all passwordhash.
+// relatedFieldAccess returns the rules on fields that share field's name and not its table:
+// users.email and company.email for email, email for users.email.
+//
+// Which of them field really is cannot be told from the name alone — a query may give a table
+// any alias — so they are evidence against a request and never for one. A caller requires every
+// one of them to allow the operation, and the domain rule as well. Taking the first of them as
+// the field's own rule let a grant on one table's column open another's.
+func (acc *AccessControlConfig) relatedFieldAccess(field string) []FieldAccessConfig {
+	column := foldColumnName(field)
+	var rules []FieldAccessConfig
+	for key, rule := range acc.FieldAccess {
+		if foldColumnName(key) == column {
+			rules = append(rules, rule)
+		}
+	}
+	return rules
+}
+
+// fieldRules returns the rules that all have to allow an operation on field, and whether the
+// domain-level rule has to allow it too: the field's own rule alone when it has one, and
+// otherwise the related ones together with the domain's.
+func (acc *AccessControlConfig) fieldRules(field string) (rules []FieldAccessConfig, domain bool) {
+	if rule, ok := acc.fieldAccess(field); ok {
+		return []FieldAccessConfig{rule}, false
+	}
+	return acc.relatedFieldAccess(field), true
+}
+
+// foldFieldName reduces the spellings of one field to one: PasswordHash, password_hash and
+// "password_hash" are all passwordhash, and Users.PasswordHash is users.passwordhash.
 func foldFieldName(name string) string {
-	name = name[strings.LastIndexByte(name, '.')+1:]
+	parts := strings.Split(name, ".")
+	for i, part := range parts {
+		parts[i] = foldName(part)
+	}
+	return strings.Join(parts, ".")
+}
+
+// foldColumnName is foldFieldName without the table.
+func foldColumnName(name string) string {
+	return foldName(name[strings.LastIndexByte(name, '.')+1:])
+}
+
+func foldName(name string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			return unicode.ToLower(r)
@@ -970,8 +1015,15 @@ func foldFieldName(name string) string {
 	}, name)
 }
 
-// ruledNames returns the names of one field that have a rule. A field whose column is set by
-// a tag has two names that no spelling rule connects, so a caller that knows both asks here.
+// mentionsField reports whether any field rule is about field or a column of its name.
+func (rbac *RoleBasedAccessControl) mentionsField(field string) bool {
+	rules, _ := rbac.config.fieldRules(field)
+	return len(rules) > 0
+}
+
+// ruledNames returns the names of one field that have a rule of their own. A field whose column
+// is set by a tag has two names that no spelling rule connects, so a caller that knows both
+// asks here.
 func (rbac *RoleBasedAccessControl) ruledNames(names ...string) []string {
 	var ruled []string
 	for _, name := range names {
@@ -1091,29 +1143,39 @@ func (rbac *RoleBasedAccessControl) canReadField(ctx context.Context, userCache 
 	}
 
 	// Get field configuration
-	fieldConfig, exists := rbac.config.fieldAccess(field)
-	if !exists {
-		// If no specific field config, check domain-level access
-		domainConfig, exists := rbac.config.DomainOperations["read"]
-		if !exists || !domainConfig.Allowed {
+	rules, domain := rbac.config.fieldRules(field)
+	for _, rule := range rules {
+		if !rbac.ruleAllowsRead(ctx, userCache, rule, entity) {
 			return false
 		}
-
-		// Check role requirements for domain-level read access
-		if len(domainConfig.RequiredRoles) > 0 {
-			return rbac.hasAnyRole(userCache.roles, domainConfig.RequiredRoles)
-		}
+	}
+	if !domain {
 		return true
 	}
 
+	// If the field has no rule of its own, check domain-level access
+	domainConfig, exists := rbac.config.DomainOperations["read"]
+	if !exists || !domainConfig.Allowed || domainConfig.Deny {
+		return false
+	}
+
+	// Check role requirements for domain-level read access
+	if len(domainConfig.RequiredRoles) > 0 {
+		return rbac.hasAnyRole(userCache.roles, domainConfig.RequiredRoles)
+	}
+	return true
+}
+
+// ruleAllowsRead reports whether one field rule lets the user read the field on entity.
+func (rbac *RoleBasedAccessControl) ruleAllowsRead(ctx context.Context, userCache *UserContextCache, rule FieldAccessConfig, entity any) bool {
 	// Check operation-specific access
-	operationConfig, exists := fieldConfig.Operations["read"]
+	operationConfig, exists := rule.Operations["read"]
 	if !exists {
 		return false
 	}
 
 	// Check if operation is allowed
-	if !operationConfig.Allowed {
+	if !operationConfig.Allowed || operationConfig.Deny {
 		return false
 	}
 
@@ -1133,7 +1195,7 @@ func (rbac *RoleBasedAccessControl) canReadField(ctx context.Context, userCache 
 	// on a field was configuring a restriction and getting nothing. A field that declares no
 	// `owner` operation is unaffected.
 	if rbac.config.OwnershipField != "" {
-		if ownerRule, declared := rbac.ownerRuleFor(field); declared {
+		if ownerRule, declared := rule.Operations["owner"]; declared {
 			if !ownerRule.Allowed || ownerRule.Deny {
 				return false
 			}
@@ -1142,16 +1204,6 @@ func (rbac *RoleBasedAccessControl) canReadField(ctx context.Context, userCache 
 	}
 
 	return true
-}
-
-// ownerRuleFor returns the `owner` operation a field declares, if it declares one.
-func (rbac *RoleBasedAccessControl) ownerRuleFor(field string) (OperationConfig, bool) {
-	fieldConfig, exists := rbac.config.fieldAccess(field)
-	if !exists {
-		return OperationConfig{}, false
-	}
-	ownerRule, declared := fieldConfig.Operations["owner"]
-	return ownerRule, declared
 }
 
 // GetReadableFields returns the list of fields the current user can read
@@ -1372,36 +1424,10 @@ func (rbac *RoleBasedAccessControl) GetReadableFieldsForCollection(ctx context.C
 		allFields = rbac.config.DefaultFields
 	}
 
-	// For collections, we can optimize by checking field access once per field type
-	// rather than per entity, since field-level permissions are typically consistent
+	// One list for every row, so it is decided for no entity in particular: a field that only
+	// an owner may read is left out. It used to be listed for everybody.
 	for _, field := range allFields {
-		// Check if the field is generally readable by this user
-		fieldConfig, exists := rbac.config.fieldAccess(field)
-		if !exists {
-			// If no specific field config, check domain-level access
-			domainConfig, exists := rbac.config.DomainOperations["read"]
-			if exists && domainConfig.Allowed {
-				// Check role requirements for domain-level read access
-				if len(domainConfig.RequiredRoles) == 0 || rbac.hasAnyRole(userCache.roles, domainConfig.RequiredRoles) {
-					readableFields = append(readableFields, field)
-				}
-			}
-			continue
-		}
-
-		// Check operation-specific access
-		operationConfig, exists := fieldConfig.Operations["read"]
-		if !exists {
-			continue
-		}
-
-		// Check if operation is allowed
-		if !operationConfig.Allowed {
-			continue
-		}
-
-		// Check role requirements
-		if len(operationConfig.RequiredRoles) == 0 || rbac.hasAnyRole(userCache.roles, operationConfig.RequiredRoles) {
+		if rbac.canReadField(ctx, userCache, field, nil) {
 			readableFields = append(readableFields, field)
 		}
 	}
@@ -1460,7 +1486,7 @@ func (rbac *RoleBasedAccessControl) canAccessEntityType(userCache *UserContextCa
 
 	// Check domain-level operation access
 	domainConfig, exists := rbac.config.DomainOperations[operation]
-	if !exists || !domainConfig.Allowed {
+	if !exists || !domainConfig.Allowed || domainConfig.Deny {
 		return false
 	}
 
@@ -1509,6 +1535,11 @@ func (rbac *RoleBasedAccessControl) inheritedFieldPermissions(userCache *UserCon
 			continue
 		}
 
+		// Only an owner may read it, and there is no entity here to own.
+		if _, ownerOnly := fieldConfig.Operations["owner"]; ownerOnly && operation == "read" && rbac.config.OwnershipField != "" {
+			continue
+		}
+
 		// Check operation-specific access
 		operationConfig, exists := fieldConfig.Operations[operation]
 		if !exists {
@@ -1520,7 +1551,7 @@ func (rbac *RoleBasedAccessControl) inheritedFieldPermissions(userCache *UserCon
 		}
 
 		// Check if operation is allowed
-		if !operationConfig.Allowed {
+		if !operationConfig.Allowed || operationConfig.Deny {
 			continue
 		}
 
@@ -1664,12 +1695,14 @@ func (rbac *RoleBasedAccessControl) GenerateDBFilters(ctx context.Context, opera
 
 	// Generate role-based custom filters. A guest's filters come from the guest role's own
 	// bucket and nowhere else — see canUseDBLevelRBAC.
+	hasRoleFilters := false
 	if len(rbac.config.DBRBAC.CustomFilters) > 0 {
 		for _, userRole := range userCache.roles {
 			roleFilters, exists := rbac.customFiltersFor(userRole)
 			if !exists {
 				continue
 			}
+			hasRoleFilters = hasRoleFilters || len(roleFilters) > 0
 			for _, filter := range roleFilters {
 				// A processor is named by Processor. It used to be looked up by Field, which
 				// meant a caller had to put a processor name into the column slot — and every
@@ -1700,7 +1733,15 @@ func (rbac *RoleBasedAccessControl) GenerateDBFilters(ctx context.Context, opera
 							"custom filter processor %q failed, so no filters can be generated "+
 								"for role %s: %w", processorName, userRole, err)
 					}
-					filters = append(filters, processedFilters...)
+					// A processor may hand back the filter it was configured with.
+					for _, processed := range processedFilters {
+						expanded, err := rbac.processFilterWithUserContext(processed, userCache.user)
+						if err != nil {
+							return nil, fmt.Errorf("cannot build the filter of processor %q for role %s: %w",
+								processorName, userRole, err)
+						}
+						filters = append(filters, expanded)
+					}
 					continue
 				}
 
@@ -1736,7 +1777,10 @@ func (rbac *RoleBasedAccessControl) GenerateDBFilters(ctx context.Context, opera
 			}
 		}
 
-		if hasFullAccessRole {
+		// Exempt from ownership is not exempt from the role's own filters. A processor that
+		// returned none, for a manager of no team, used to open every team's rows. One that
+		// means "no restriction" says so with RawSQL: "1 = 1".
+		if hasFullAccessRole && !hasRoleFilters {
 			filters = append(filters, fullAccessDBFilter())
 		} else {
 			filters = append(filters, noAccessDBFilter())
@@ -1819,31 +1863,72 @@ func (rbac *RoleBasedAccessControl) processFilterWithUserContext(
 
 	processedFilter := filter
 
-	if strValue, ok := filter.Value.(string); ok {
-		substituted, err := rbac.substituteUserContext(strValue, user)
-		if err != nil {
-			return DBFilter{}, err
-		}
-		processedFilter.Value = substituted
+	value, err := rbac.substituteInValue(filter.Value, user)
+	if err != nil {
+		return DBFilter{}, err
 	}
+	processedFilter.Value = value
 
 	if len(filter.RawArgs) > 0 {
 		args := make([]interface{}, len(filter.RawArgs))
 		for i, arg := range filter.RawArgs {
-			if strArg, ok := arg.(string); ok {
-				substituted, err := rbac.substituteUserContext(strArg, user)
-				if err != nil {
-					return DBFilter{}, err
-				}
-				args[i] = substituted
-				continue
+			if args[i], err = rbac.substituteInValue(arg, user); err != nil {
+				return DBFilter{}, err
 			}
-			args[i] = arg
 		}
 		processedFilter.RawArgs = args
 	}
 
+	// The filters of a subquery are filters like any other. They were passed over, and the
+	// placeholder's own text was compared with the column.
+	if filter.Subquery != nil && len(filter.Subquery.Where) > 0 {
+		subquery := *filter.Subquery
+		subquery.Where = make([]DBFilter, len(filter.Subquery.Where))
+		for i, where := range filter.Subquery.Where {
+			if subquery.Where[i], err = rbac.processFilterWithUserContext(where, user); err != nil {
+				return DBFilter{}, err
+			}
+		}
+		processedFilter.Subquery = &subquery
+	}
+
 	return processedFilter, nil
+}
+
+// substituteInValue substitutes the placeholders in a string, or in each string of a list. The
+// list is copied: it belongs to the configuration, which every request shares.
+func (rbac *RoleBasedAccessControl) substituteInValue(value any, user core.Authenticable) (any, error) {
+	if text, ok := value.(string); ok {
+		return rbac.substituteUserContext(text, user)
+	}
+
+	list := reflect.ValueOf(value)
+	if list.Kind() != reflect.Slice || list.IsNil() ||
+		list.Type().Elem().Kind() != reflect.String && list.Type().Elem().Kind() != reflect.Interface {
+		return value, nil
+	}
+	copied := reflect.MakeSlice(list.Type(), list.Len(), list.Len())
+	reflect.Copy(copied, list)
+	for i := 0; i < copied.Len(); i++ {
+		item := copied.Index(i)
+		if item.Kind() == reflect.String {
+			text, err := rbac.substituteUserContext(item.String(), user)
+			if err != nil {
+				return nil, err
+			}
+			item.SetString(text)
+			continue
+		}
+		if item.IsNil() {
+			continue
+		}
+		substituted, err := rbac.substituteInValue(item.Interface(), user)
+		if err != nil {
+			return nil, err
+		}
+		item.Set(reflect.ValueOf(substituted))
+	}
+	return copied.Interface(), nil
 }
 
 // substituteUserContext replaces the placeholders in one value with the caller's attributes.
