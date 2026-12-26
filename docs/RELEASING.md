@@ -47,6 +47,13 @@ app template's `test/arch` checks its own pins. The pins are:
   `test/e2e/runner.Dockerfile`;
 - the sample in [DEPLOYMENT.md](DEPLOYMENT.md).
 
+A new major version of Go also needs a golangci-lint that can read its packages. It is pinned in
+`.github/workflows/ci.yml` and in the `Makefile` of `docs/app-template`, and no test compares the two.
+
+The `go` line of `go.mod` is something else: the oldest Go an application may use. Raising it makes
+every application move, so it is not part of a toolchain update. The job `minimum-go` of `ci.yml` tests
+that version, and `toolchain_test.go` keeps the two equal.
+
 Then run the checks:
 
 ```bash

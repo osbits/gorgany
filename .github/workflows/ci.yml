@@ -43,6 +43,26 @@ jobs:
       # different problems and the log should say which one happened.
       - run: go test -race ./...
 
+  # go.mod's `go` line promises applications the oldest Go this module works with, and every other
+  # job uses its newer `toolchain`. toolchain_test.go keeps the version below equal to that line.
+  minimum-go:
+    name: build and test on the minimum Go
+    runs-on: ubuntu-latest
+    env:
+      # Without it, go would download the toolchain that go.mod names and test on that one again.
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+      - run: go version
+      - run: go build ./...
+      - run: go test ./...
+
   lint:
     name: lint
     runs-on: ubuntu-latest
@@ -54,9 +74,10 @@ jobs:
         with:
           go-version-file: go.mod
           check-latest: true
-      # The version is pinned, since a newer one reports other things. .golangci.yml says which rules
-      # are off, and why.
-      - run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
+      # The version is pinned, since a newer one reports other things. A new major version of Go needs
+      # one that can read its packages: v2.12.2 failed on Go 1.27. .golangci.yml says which rules are
+      # off, and why.
+      - run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
       - run: golangci-lint run ./...
 
   # docs/app-template is a module of its own, so `./...` above does not reach it. It is tested as a

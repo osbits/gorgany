@@ -9,6 +9,19 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- The framework is built and tested with Go 1.27.5. Applications still need Go 1.26 or later, and nothing
+  changes for one that stays there: Go does not use the `toolchain` line of a dependency. **Upgrade note:**
+  read the [migration guide](MIGRATION_v2.md#60-upgrading-to-v2102) before you build your application with
+  Go 1.27. Its HTTP server refuses a request with more than 500 header lines, and `go vet` reports some
+  errors that are wrapped with `%w`.
+
+### Internal
+
+- CI also builds and tests the framework on Go 1.26, the oldest version it supports.
+- golangci-lint 2.16.0 in CI and in the application template. 2.12.2 cannot read the packages of Go 1.27.
+
 ## [2.10.1] - 2026-12-26
 
 A security release. A client with IPv6 could get around every rate limit, the one on a login included, and

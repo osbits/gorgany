@@ -2,7 +2,7 @@ module myapp
 
 go 1.26.0
 
-toolchain go1.26.12
+toolchain go1.27.5
 
 require (
 	github.com/google/uuid v1.6.0

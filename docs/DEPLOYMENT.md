@@ -24,7 +24,7 @@ runs against the image this Dockerfile builds.
 ```dockerfile
 # syntax=docker/dockerfile:1
 # GO_VERSION must equal go.mod's toolchain directive; test/arch enforces it.
-ARG GO_VERSION=1.26.12
+ARG GO_VERSION=1.27.5
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION} AS build
 # GOTOOLCHAIN=local: never download a second toolchain in the middle of a build.
@@ -73,7 +73,7 @@ CMD ["/app/app"]
 
 | Line | Why |
 |------|-----|
-| `ARG GO_VERSION` equal to go.mod's `toolchain` | A floating `golang:1.26` tag changes the compiler whenever the tag moves. The build never downloads a toolchain (`GOTOOLCHAIN=local`, which the official image also sets), so an image older than go.mod's `toolchain` compiles with its own older compiler and says nothing. Pinning the tag keeps the two equal, and `TestToolchainPin` fails when the Dockerfiles, the CI image and go.mod disagree |
+| `ARG GO_VERSION` equal to go.mod's `toolchain` | A floating `golang:1.27` tag changes the compiler whenever the tag moves. The build never downloads a toolchain (`GOTOOLCHAIN=local`, which the official image also sets), so an image older than go.mod's `toolchain` compiles with its own older compiler and says nothing. Pinning the tag keeps the two equal, and `TestToolchainPin` fails when the Dockerfiles, the CI image and go.mod disagree |
 | `-o /out/ ./cmd/app ./cmd/cli` | Package builds name each binary after its directory. File builds (`go build cmd/app.go`) record `command-line-arguments` as the main package, and they let two `main` packages share a directory |
 | `WORKDIR /app`, with `config/` and `resource/` beside the binaries | The framework resolves both against the working directory |
 | The empty `/app/.env` | `app.Run()` panics when `./.env` is missing. godotenv never overrides a variable that is already set, so the orchestrator's environment wins over the file |

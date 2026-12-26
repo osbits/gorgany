@@ -5343,6 +5343,62 @@ go test ./...
 
 ---
 
+## 60. Upgrading to v2.10.2
+
+v2.10.2 is built and tested with Go 1.27.5. It removes no API and needs no configuration and no
+database/schema migration.
+
+### Build and deployment requirements
+
+The framework needs Go 1.26 or later, as before, and its CI tests both 1.26 and 1.27. Go does not use the
+`toolchain` line of a dependency, so your application is built with the Go that its own `go.mod` and images
+name. The Go project fixes security problems in 1.26 until Go 1.28 is out, which is expected in February 2027.
+
+```bash
+go get github.com/osbits/gorgany/v2@v2.10.2
+go mod tidy
+```
+
+Commit `go.mod` and `go.sum`, then rebuild and redeploy the server, CLI and worker
+binaries/images.
+
+### When you build your application with Go 1.27
+
+Move every place that names the Go version together: the `toolchain` line, the images and the CI. In an
+application made from the template, `test/arch` checks that they are equal. golangci-lint has to be v2.13.0 or
+later, or it stops at the first import.
+
+These come from Go, with every version of the framework:
+
+- **More than 500 header lines.** `net/http` answers such a request with `431 Request Header Fields Too
+  Large`. `Host` counts as one of them. Look at this if a proxy or a client of yours sends very many headers.
+- **The text of some JSON errors.** `encoding/json` has a new implementation. A wrong escape in a string, for
+  example, was ``invalid character 'x' in string escape code``, and is now
+  ``invalid escape sequence `\x` in string``. Look for the type of an error with `errors.As`, and do not
+  compare its text.
+- **`go vet` and wrapped errors**, once the `go` line of your `go.mod` says 1.27. `go test` runs this check too,
+  and does not start the tests of a package that fails it. It reports `%w` with a pointer to a type that is an
+  error without the pointer as well. The error types of the framework are like that, and its constructors return
+  pointers:
+
+```go
+// vet: %w wants operand of error type err.InputBodyParseError, not pointer type *err.InputBodyParseError
+return fmt.Errorf("import: %w", err.NewInputBodyParseError(body, "csv", cause))
+
+// The same error, passed as an error. The framework answers it as before.
+return fmt.Errorf("import: %w", error(err.NewInputBodyParseError(body, "csv", cause)))
+```
+
+### Upgrade checks
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+```
+
+---
+
 ## Verification
 
 ```bash

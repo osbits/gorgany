@@ -39,7 +39,7 @@ verify:              ## formatting, vet (including tagged tests), module tidines
 	go mod tidy -diff
 
 lint:                ## golangci-lint, at the version CI uses
-	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2 run
+	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run
 
 lint-api:            ## lint api/openapi.yaml against redocly.yaml (needs Node)
 	npx --yes @redocly/cli@2.54.3 lint api/openapi.yaml

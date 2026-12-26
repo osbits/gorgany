@@ -47,6 +47,42 @@ func TestTheE2eImageAndGoModPinTheSameToolchain(t *testing.T) {
 	}
 }
 
+// TestCIRunsOnTheMinimumGo keeps the job minimum-go of ci.yml on the Go that go.mod's go line promises
+// to applications. The other jobs use the newer toolchain, so only this one finds code that needs it.
+func TestCIRunsOnTheMinimumGo(t *testing.T) {
+	goMod, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatalf("cannot read go.mod: %v", err)
+	}
+	workflow, err := os.ReadFile(".github/workflows/ci.yml")
+	if err != nil {
+		t.Fatalf("cannot read ci.yml: %v", err)
+	}
+
+	minimum := regexp.MustCompile(`(?m)^go (\d+\.\d+)(?:\.\d+)?\s*$`).FindStringSubmatch(string(goMod))
+	if minimum == nil {
+		t.Fatal("go.mod has no go directive")
+	}
+
+	_, job, found := strings.Cut(string(workflow), "\n  minimum-go:\n")
+	if !found {
+		t.Fatal("ci.yml has no job minimum-go, so nothing tests the Go version that go.mod promises")
+	}
+	if next := regexp.MustCompile(`(?m)^  [\w-]+:$`).FindStringIndex(job); next != nil {
+		job = job[:next[0]]
+	}
+	tested := regexp.MustCompile(`(?m)^\s*go-version: '(\d+\.\d+)\.x'$`).FindStringSubmatch(job)
+	if tested == nil {
+		t.Fatal("the job minimum-go does not name its Go version as go-version: 'X.Y.x'")
+	}
+	if tested[1] != minimum[1] {
+		t.Errorf("go.mod promises Go %s and the job minimum-go tests Go %s", minimum[1], tested[1])
+	}
+	if !regexp.MustCompile(`(?m)^\s*GOTOOLCHAIN: local$`).MatchString(job) {
+		t.Error("the job minimum-go does not set GOTOOLCHAIN: local, so go would run the toolchain of go.mod")
+	}
+}
+
 // TestTheV1ChiModulePathIsNotADependency.
 //
 // github.com/go-chi/chi without a major-version suffix is the v1 module path, and it is dead:
