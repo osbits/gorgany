@@ -2,19 +2,18 @@ package model
 
 import (
 	"bytes"
+	"crypto/rand"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"mime"
 	nethttp "net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
-	"time"
 
 	err2 "github.com/osbits/gorgany/v2/err"
 	"github.com/spf13/viper"
@@ -247,10 +246,8 @@ func newMultipartFile(originalFileName string, reader io.Reader, policy UploadTy
 		return nil, err
 	}
 
-	// Generate a unique filename using timestamp and random number
-	timestamp := time.Now().UnixNano()
-	random := rand.Intn(10000)
-	uniqueId := fmt.Sprintf("%d%d", timestamp, random)
+	// Whoever knows the name of a published file can fetch it, so the name must not be guessable.
+	uniqueId := rand.Text()
 
 	// Sanitize the original filename. Only the base name survives from the client: the
 	// extension comes from the sniffed type, and the mapping below turns any '.' left in
@@ -275,9 +272,9 @@ func newMultipartFile(originalFileName string, reader io.Reader, policy UploadTy
 	file := MultipartFile{mediaType: mediaType}
 	file.SetName(fileName)
 
-	// Create temp file
+	// Create temp file, and never open one that is there already
 	tempPath := filepath.Join(TempStorage, fileName)
-	tempFile, err := os.Create(tempPath)
+	tempFile, err := os.OpenFile(tempPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create temp file: %w", err)
 	}
@@ -308,6 +305,21 @@ func newMultipartFile(originalFileName string, reader io.Reader, policy UploadTy
 	return &file, nil
 }
 
+// publicLocation is the place of a file in PublicStorage. A path or a name that leads out of it is an
+// error: both can come from a request, as they are fields that the binder sets, or from a column that
+// was filled from one.
+//
+// The place is compared as it is written, after "a/../b" has become "b". So a folder below
+// PublicStorage may be a symbolic link to another disk, which only the operator can make.
+func publicLocation(p, name string) (string, error) {
+	location := path.Join(PublicStorage, p, name)
+	relative, err := filepath.Rel(filepath.FromSlash(PublicStorage), filepath.FromSlash(location))
+	if err != nil || relative == "." || !filepath.IsLocal(relative) {
+		return "", fmt.Errorf("file %q in %q is not in %s", name, p, PublicStorage)
+	}
+	return location, nil
+}
+
 type AbstractFile struct {
 	Name string
 	Path string
@@ -326,7 +338,12 @@ func (thiz *AbstractFile) GetPath() string {
 }
 
 func (thiz *AbstractFile) GetSize() (int64, error) {
-	info, err := os.Stat(thiz.FullPath())
+	location, err := thiz.location()
+	if err != nil {
+		return 0, err
+	}
+
+	info, err := os.Stat(location)
 	if err != nil {
 		return 0, err
 	}
@@ -334,11 +351,22 @@ func (thiz *AbstractFile) GetSize() (int64, error) {
 	return info.Size(), nil
 }
 
+// FullPath is where the file is stored, and empty for a file that has no path yet or one that leads out
+// of PublicStorage.
 func (thiz *AbstractFile) FullPath() string {
-	if thiz.Path == "" {
+	location, err := thiz.location()
+	if err != nil {
 		return ""
 	}
-	return path.Join(PublicStorage, thiz.Path, thiz.Name)
+	return location
+}
+
+// location is FullPath with the reason why there is none.
+func (thiz *AbstractFile) location() (string, error) {
+	if thiz.Path == "" {
+		return "", errors.New("no file path")
+	}
+	return publicLocation(thiz.Path, thiz.Name)
 }
 
 // MultipartFile - this structure describes file which has been gotten by http, it can be stored on project server
@@ -374,9 +402,9 @@ func (thiz *MultipartFile) GetPath() string {
 }
 
 func (thiz *MultipartFile) GetSize() (int64, error) {
-	actualFilePath := thiz.getActualFilePath()
-	if actualFilePath == "" {
-		return 0, fmt.Errorf("no file path")
+	actualFilePath, err := thiz.getActualFilePath()
+	if err != nil {
+		return 0, err
 	}
 
 	info, err := os.Stat(actualFilePath)
@@ -388,9 +416,9 @@ func (thiz *MultipartFile) GetSize() (int64, error) {
 }
 
 func (thiz *MultipartFile) Read(writer io.Writer) (int64, error) {
-	actualFilePath := thiz.getActualFilePath()
-	if actualFilePath == "" {
-		return 0, fmt.Errorf("no file path")
+	actualFilePath, err := thiz.getActualFilePath()
+	if err != nil {
+		return 0, err
 	}
 
 	file, err := os.Open(actualFilePath)
@@ -417,9 +445,14 @@ func (thiz *MultipartFile) Write(p string, reader io.Reader) (int64, error) {
 		return 0, errors.New("nothing to write: the upload has no temp copy and no reader was supplied")
 	}
 
+	// Before anything is created, or removed from its old place
+	targetPath, err := publicLocation(p, thiz.Name)
+	if err != nil {
+		return 0, err
+	}
+
 	// Ensure target directory exists
-	targetDir := path.Join(PublicStorage, p)
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
+	if err := os.MkdirAll(path.Dir(targetPath), 0755); err != nil {
 		return 0, fmt.Errorf("failed to create target directory: %w", err)
 	}
 
@@ -431,7 +464,6 @@ func (thiz *MultipartFile) Write(p string, reader io.Reader) (int64, error) {
 	}
 
 	thiz.Path = p
-	targetPath := path.Join(targetDir, thiz.Name)
 
 	// Create the target file
 	targetFile, err := os.Create(targetPath)
@@ -467,15 +499,18 @@ func (thiz *MultipartFile) Write(p string, reader io.Reader) (int64, error) {
 	return written, nil
 }
 
+// Writer replaces the content of the stored file, as Write does: the file is empty as soon as it is open,
+// and is created if there is none. It has to have a path.
 func (thiz *MultipartFile) Writer() (io.WriteCloser, error) {
-	return os.Open(thiz.FullPath())
+	location, err := thiz.location()
+	if err != nil {
+		return nil, err
+	}
+	return os.Create(location)
 }
 
 func (thiz *MultipartFile) FullPath() string {
-	if thiz.Path == "" {
-		return ""
-	}
-	return path.Join(PublicStorage, thiz.Path, thiz.Name)
+	return thiz.AbstractFile.FullPath()
 }
 
 // PublicPath is the URL this file is served at.
@@ -496,8 +531,13 @@ func (thiz *MultipartFile) FullPath() string {
 // Nothing stored needs migrating. File.Value persists path.Join(Path, Name) and File.Scan
 // reads it back the same way — every URL is computed at render time, so only generated URLs
 // change, and they change from broken to working.
+//
+// It is empty for a file outside PublicStorage, which has no URL.
 func (thiz *MultipartFile) PublicPath() string {
 	if thiz.Name == "" {
+		return ""
+	}
+	if _, err := publicLocation(thiz.Path, thiz.Name); err != nil {
 		return ""
 	}
 	return "/" + path.Join("public", thiz.Path, thiz.Name)
@@ -514,6 +554,12 @@ func (thiz *MultipartFile) IsExists() bool {
 func (thiz *MultipartFile) Delete() error {
 	if thiz.Name == "" {
 		return errors.New("file name is empty")
+	}
+
+	if thiz.Path != "" {
+		if _, err := thiz.location(); err != nil {
+			return err
+		}
 	}
 
 	if !thiz.IsExists() {
@@ -561,13 +607,13 @@ func (thiz *MultipartFile) Close() error {
 	return nil
 }
 
-// getActualFilePath - returns full path for temp file if permanent does not exist
-func (thiz *MultipartFile) getActualFilePath() string {
-	if thiz.FullPath() == "" {
-		return thiz.tempPath
+// getActualFilePath - returns the path of the temp file for an upload that has not been stored yet
+func (thiz *MultipartFile) getActualFilePath() (string, error) {
+	if thiz.Path == "" && thiz.tempPath != "" {
+		return thiz.tempPath, nil
 	}
 
-	return thiz.FullPath()
+	return thiz.location()
 }
 
 // File - this structure describes File which stores in project server storage and links with record in db
@@ -586,6 +632,11 @@ func (thiz *File) Write(p string, reader io.Reader) (int64, error) {
 		return 0, errors.New("file name is empty")
 	}
 
+	location, err := publicLocation(p, thiz.Name)
+	if err != nil {
+		return 0, err
+	}
+
 	if thiz.FullPath() != "" && thiz.FullPath() != path.Join(PublicStorage, thiz.Path, thiz.Name) {
 		err := thiz.Delete()
 		if err != nil {
@@ -595,17 +646,15 @@ func (thiz *File) Write(p string, reader io.Reader) (int64, error) {
 
 	thiz.Path = p
 
-	err := os.MkdirAll(path.Join(PublicStorage, thiz.Path), os.ModePerm)
+	err = os.MkdirAll(path.Dir(location), os.ModePerm)
 	if err != nil {
 		return 0, err
 	}
 
-	rawFile, err := os.Create(path.Join(PublicStorage, thiz.Path, thiz.Name))
+	rawFile, err := os.Create(location)
 	if err != nil {
 		return 0, err
 	}
-
-	//thiz.StoredFilePath = path.Join(PublicStorage, thiz.Path, thiz.Name)
 
 	written, err := io.Copy(rawFile, reader)
 	if closeErr := rawFile.Close(); err == nil {

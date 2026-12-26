@@ -5345,8 +5345,9 @@ go test ./...
 
 ## 60. Upgrading to v2.10.2
 
-v2.10.2 is built and tested with Go 1.27.5. It removes no API and needs no configuration and no
-database/schema migration.
+v2.10.2 contains a security fix: a `model.File` can no longer lead to a file outside `resource/public`. It
+is also built and tested with Go 1.27.5. It removes no API and needs no configuration and no database/schema
+migration.
 
 ### Build and deployment requirements
 
@@ -5362,13 +5363,70 @@ go mod tidy
 Commit `go.mod` and `go.sum`, then rebuild and redeploy the server, CLI and worker
 binaries/images.
 
+### A stored file stays in `resource/public` (behaviour, security)
+
+`model.File` and an upload join their path and name to `resource/public`. If the result is not in that folder,
+`Write`, `Read`, `GetSize`, `Delete` and `Writer` return an error, `FullPath` and `PublicPath` are empty,
+`IsExists` is false, the JSON is `null`, and the validation rule `maxSize` fails. A folder in `resource/public`
+that is a symbolic link works as before.
+
+You have to act if your application stores files elsewhere on purpose, for example with
+`file.Write("../private", nil)`. Look at the paths that you pass, and for columns that have such a file:
+
+```bash
+rg -n '\.Write\(' --glob '*.go' .
+```
+
+```sql
+SELECT id, avatar FROM users WHERE avatar LIKE '../%';
+```
+
+A row that your code did not write that way can come from a request that tried this. The path is still saved
+as it is, so such rows can appear after the update too, and do no harm as a `model.File`. Keep private files in
+a folder of your own, and their names in a column of type string:
+
+```go
+if err := os.MkdirAll("resource/private", 0o755); err != nil {
+	return err
+}
+root, err := os.OpenRoot("resource/private")
+if err != nil {
+	return err
+}
+defer root.Close()
+
+target, err := root.Create(upload.GetName())
+if err != nil {
+	return err
+}
+if _, err = upload.Read(target); err != nil {
+	target.Close()
+	return err
+}
+return target.Close()
+```
+
+A request can still name any file *in* `resource/public` if it is bound to a struct with a `model.File`. Take
+uploads in a field of type `core.IFile`, and before you delete or replace a file that a request names, check
+that it belongs to the user.
+
+### `Writer` empties the file
+
+`Writer` of a `model.File` or of an upload opened the file for reading, and every write to it failed. It opens
+the file for writing now, and empties it at once, or creates it. Change code that reads from what it returns, or
+that calls it to see whether the file is there:
+
+```bash
+rg -n '\.Writer\(\)' --glob '*.go' .
+```
+
 ### When you build your application with Go 1.27
 
 Move every place that names the Go version together: the `toolchain` line, the images and the CI. In an
 application made from the template, `test/arch` checks that they are equal. golangci-lint has to be v2.13.0 or
 later, or it stops at the first import.
 
-These come from Go, with every version of the framework:
+The following comes from Go, with every version of the framework:
 
 - **More than 500 header lines.** `net/http` answers such a request with `431 Request Header Fields Too
   Large`. `Host` counts as one of them. Look at this if a proxy or a client of yours sends very many headers.

@@ -9,6 +9,27 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Security
+
+- A `model.File` stays in `resource/public`. Its path and name went into the name of the file as they came,
+  so with `../` in them it was any file that the process may read, write or delete. A request can set both:
+  JSON for every `model.File` in the struct that it is bound to, and a query or a form for one in a list and
+  for one that is embedded itself. If your code then read, measured, moved or deleted that file, the request
+  chose which one. This was also true of a path that your code passes to `Write`. Such a file has no
+  `FullPath` now, and it cannot be read, measured, written or deleted. **Upgrade note:** an application that
+  stores files elsewhere with a path such as `../private` has to change. Read the
+  [migration guide](MIGRATION_v2.md#60-upgrading-to-v2102).
+- The name of an upload starts with 26 random characters. It was the time and a number below 10000, and who
+  knows the name of a file in `resource/public` can fetch it.
+
+### Fixed
+
+- `Writer` of a `model.File` and of an upload can be written to, and replaces the content as `Write` does. It
+  opened the file for reading, so that every write failed. **Upgrade note:** it empties the file, or creates
+  it, as soon as you call it. Use `Read` if your code reads from what it returns, and `IsExists` if it only
+  looks whether the file is there.
+- `Write` creates the folder for a name that has one in it, such as `2026/a.txt`. It was an error.
+
 ### Changed
 
 - The framework is built and tested with Go 1.27.5. Applications still need Go 1.26 or later, and nothing
