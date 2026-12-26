@@ -73,9 +73,10 @@ func siteSetups() []siteSetup {
 
 type site struct {
 	*loginPipeline
-	url     string
-	arrived chan struct{}
-	release chan struct{}
+	url string
+	// arrived has a channel of its own for each slow request, which is answered when that is closed. With
+	// one for all of them, a test that lets the first go could wake the second, and wait forever.
+	arrived chan chan struct{}
 }
 
 func newSite(t *testing.T, setup siteSetup) *site {
@@ -85,7 +86,7 @@ func newSite(t *testing.T, setup siteSetup) *site {
 		pipeline.middleware.AuthContext.RegisterAuthStrategy(core.DefaultKeyInRegistrar,
 			&rotatingStrategy{StandardAuthStrategy: pipeline.strategy, storage: pipeline.storage})
 	}
-	s := &site{loginPipeline: pipeline, arrived: make(chan struct{}), release: make(chan struct{})}
+	s := &site{loginPipeline: pipeline, arrived: make(chan chan struct{})}
 
 	web := &grghttp.WebContext{}
 	web.SetNewMessage(func(w http.ResponseWriter, r *http.Request) (core.HttpMessage, error) {
@@ -130,8 +131,9 @@ func newSite(t *testing.T, setup siteSetup) *site {
 	})
 	slow := func(answer func(core.HttpMessage)) core.HandlerFunc {
 		return func(message core.HttpMessage) {
-			s.arrived <- struct{}{}
-			<-s.release
+			release := make(chan struct{})
+			s.arrived <- release
+			<-release
 			answer(message)
 		}
 	}
@@ -226,9 +228,9 @@ func (b *tab) login(username string) {
 func (b *tab) loadSlowly(path string) (arrive func()) {
 	request, answer := b.request(http.MethodGet, path, ""), make(chan *http.Response, 1)
 	go func() { answer <- answerTo(b.t, request) }()
-	<-b.site.arrived
+	release := <-b.site.arrived
 	return func() {
-		b.site.release <- struct{}{}
+		close(release)
 		b.receive(<-answer)
 	}
 }
