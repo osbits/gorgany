@@ -9,6 +9,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.10.2] - 2026-12-26
+
+A security release. A request that was bound to a struct with a `model.File` could make the application read
+or delete a file outside `resource/public`. The framework is also built and tested with Go 1.27.5 now. No API
+is removed, applications still need only Go 1.26, and neither configuration nor a database migration is
+needed. Read the [2.10.2 migration guide](MIGRATION_v2.md#60-upgrading-to-v2102) if your application stores
+files outside `resource/public`, or calls `Writer` of a file.
+
 ### Security
 
 - A `model.File` stays in `resource/public`. Its path and name went into the name of the file as they came,

@@ -1,7 +1,10 @@
 # Migrating an app to gorgany v2
 
-> **Already on v2?** Read [§59: Upgrading to v2.10.1](#59-upgrading-to-v2101) for the rate limits of IPv6
-> clients and the session identifiers in old logs. Coming from an earlier v2 release, read
+> **Already on v2?** Read [§60: Upgrading to v2.10.2](#60-upgrading-to-v2102) for files that are stored
+> outside `resource/public`, and for building your application with Go 1.27. Coming from an earlier v2
+> release, read
+> [§59: Upgrading to v2.10.1](#59-upgrading-to-v2101) for the rate limits of IPv6 clients and the session
+> identifiers in old logs,
 > [§58: Upgrading to v2.10.0](#58-upgrading-to-v2100) for the new default of `MODE` and migrations that
 > take turns,
 > [§57: Upgrading to v2.9.1](#57-upgrading-to-v291) for the validation of embedded structs and what the
