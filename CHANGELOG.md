@@ -23,13 +23,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `127.0.0.1`. **Upgrade note:** read the [migration guide](MIGRATION_v2.md#61-upgrading-to-v2103) if your
   code allows something to `127.0.0.1`, or if several instances answer the requests of a batch, where nothing
   changes until `app.server.host` leads to the instance itself.
-- `read_only` and `external_schema` read SQL as the engine does. They ended some comments, names and literals
-  elsewhere, so that a quote after it opened a literal that is not there, and a `DELETE` or a `DROP` in it was
-  not seen: on Postgres an `E'...'` string that goes on on the next line, `@` or `#` before a `$$`, and
-  characters such as a zero-width space in a name; on MySQL a carriage return in a comment, `/*!99999 ... */`,
-  and `"..."` under `ANSI_QUOTES`; on SQL Server `--(*`, which is no comment there; on all of them a form feed
-  in a comment. This concerns SQL that you write yourself: what the query builder renders has none of this.
-  Both are a safety net, and only the rights of the database user are a guarantee.
+- `read_only` and `external_schema` find a write or a DDL statement in more places. They ended some comments,
+  names, numbers and literals elsewhere than the engine does, so that a `DELETE` or a `DROP` after it was not
+  seen: on Postgres after an `E'...'` string that goes on on the next line, `@` or `#` before a `$$`, and a
+  character such as a zero-width space in a name; on MySQL after a carriage return in a comment,
+  `/*!99999 ... */`, `1.e--`, and `"..."` under `ANSI_QUOTES`; on SQL Server after `--(*` and `$--`, which open
+  no comment there, and in `1eDELETE`, which is a number and a statement; on all of them after a form feed in
+  a comment. This concerns SQL that you write yourself: what the query builder renders has none of this. Both
+  are still a safety net, and only the rights of the database user are a guarantee. **Upgrade note:** a few
+  harmless statements are refused too. The [migration guide](MIGRATION_v2.md#61-upgrading-to-v2103) has them.
 
 ### Fixed
 

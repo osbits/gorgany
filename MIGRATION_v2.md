@@ -5513,8 +5513,16 @@ few more cases:
 
 - Postgres: a word that `read_only` refuses, directly after `@` or `#`. Write `@ "update"` for the absolute
   value of a column with that name.
-- MySQL: a comment such as `/*!80000 ... */` with a `*/` inside a literal in it.
-- SQL Server: `--(*`, which the server does not take for a comment. Write `-- (*`.
+- MySQL: a string in `"..."` with `\"` around a word such as `update` or `; drop`, if the statement also has a
+  `\'` in `'...'`. Under `ANSI_QUOTES` it would be a name and a statement. Pass the text as a parameter, or
+  write it in `'...'`.
+- MySQL: a version comment such as `/*!80000 ... */` that has another one in it, or a `*/` inside a literal; and
+  a number that ends in `.e`.
+- SQL Server: `--(*`, and `--` directly after a currency sign, which the server does not take for comments.
+  Write `-- (*`, and a space before the `--`.
+
+With `prefer_simple_protocol: true`, pgx returns an error for a parameter that stands directly after an
+`E'...'` string and a line end, since Postgres would read it as more of the string.
 
 ### Redirects of `LangMiddleware`
 

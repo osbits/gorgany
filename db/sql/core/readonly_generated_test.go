@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"strings"
 	"testing"
+	"time"
 
 	dbCore "github.com/osbits/gorgany/v2/db/sql/core"
 	"github.com/stretchr/testify/assert"
@@ -272,10 +273,38 @@ func TestGuardsReadAsTheServerDoes(t *testing.T) {
 		"--(* is no comment on SQL Server":   {ts, "SELECT --(*vendor(Microsoft),product(ODBC) fn UCASE('x') *)-- ; DELETE FROM legacy"},
 		"0x1 is no number to Postgres 14":    {pg, "SELECT 0x1$$; DELETE FROM legacy -- $$"},
 		"DEL opens a comment after --":       {my, "SELECT 1 --\x7f'\n; DELETE FROM legacy -- '"},
-		"a version comment can be skipped":   {my, "SELECT 1 /*!99999 ' */; DELETE FROM legacy -- '\n*/"},
+		"a version comment can be skipped":   {my, "SELECT 1 /*!99999 ' */; DELETE FROM legacy; /*' */"},
+		"one level of comments in it":        {my, "SELECT 1 /*M!999999 '/*' */ ' */; DELETE FROM legacy -- '"},
+		"none in it to MySQL":                {my, "SELECT 1 /*M!999999 /* */ ' */; DELETE FROM legacy -- '"},
+		"the first */ ends both":             {my, "SELECT 1 /*!40000 , 2 /*!40000 , 3 */ */* ' */ 4; DELETE FROM legacy -- '"},
+		"1.e-- opens no comment":             {my, "WITH x AS (SELECT 1.e-- 1) DELETE FROM legacy"},
+		"1e is a number":                     {ts, "SELECT 1eDELETE legacy"},
+		"and 1.e":                            {ts, "SELECT 1.eDELETE legacy"},
+		"and 1e-":                            {ts, "SELECT 1e--1 DELETE legacy"},
+		"and 0x":                             {ts, "SELECT 0xINSERT legacy VALUES (1)"},
+		"$-- opens no comment":               {ts, "SELECT $--1 DELETE legacy"},
+		"nor does €--":                       {ts, "SELECT €--1 DELETE legacy"},
+		"nor does a backslash and --":        {ts, `SELECT \--1 DELETE legacy`},
+		"a zero-width space is white space":  {ts, "SELECT NEXT\u200bVALUE FOR legacy_seq"},
+		"and any control character":          {ts, "SELECT NEXT\x01VALUE FOR legacy_seq"},
 		"under ANSI_QUOTES only '…' escapes": {my, `SELECT '\'"' AS "\"; DELETE FROM legacy -- "`},
 	} {
 		assert.ErrorIs(t, dbCore.GuardReadOnlySQL(c.sql, c.lex), dbCore.ErrReadOnly, "%s: %q", name, c.sql)
+	}
+
+	for _, c := range []struct {
+		lex dbCore.SQLLexicon
+		sql string
+	}{
+		{ts, "UPDATE legacy SET id = 1 WHERE id = 1eDROP TABLE legacy"},
+		{ts, "UPDATE legacy SET id = 1eEXEC('DROP TABLE legacy')"},
+		{ts, "EXEC\u200b('DROP TABLE legacy')"},
+		{ts, "EXEC \u200bsp_rename 'legacy', 'legacy2'"},
+		{ts, "\x01sp_executesql N'DROP TABLE legacy'"},
+		{my, "SET@@foreign_key_checks=0"},
+		{my, "SET@a=1,foreign_key_checks=0"},
+	} {
+		assert.ErrorIs(t, dbCore.GuardExternalSchemaSQL(c.sql, c.lex), dbCore.ErrExternalSchema, "%q", c.sql)
 	}
 
 	for _, c := range []struct {
@@ -287,7 +316,23 @@ func TestGuardsReadAsTheServerDoes(t *testing.T) {
 		{my, "SELECT /*!40000 STRAIGHT_JOIN */ id FROM legacy"},
 		{my, "SELECT /*!40000 id, /* the name */ */ name FROM legacy"},
 		{my, "SELECT id -- a comment\r\nFROM legacy"},
+		{my, "SELECT 1e5, 1.5e-3, .5e3, 1., 2024orders.email, @a, @@sql_mode, @a:=1 FROM 2024orders"},
+		{my, "/*!40000 SELECT */ /*!40000 id */ FROM legacy"},
+		{ts, "SELECT 1e5, 1.5e-3, 0x1F, 0x, $5, $5.00 -- the price\nFROM legacy"},
 	} {
 		assert.NoError(t, dbCore.GuardReadOnlySQL(c.sql, c.lex), "%q", c.sql)
+	}
+}
+
+// TestGuardsAreNotSlowOnLongText: looking ahead from each opener to the end of the text took minutes
+// for one of a megabyte.
+func TestGuardsAreNotSlowOnLongText(t *testing.T) {
+	for _, l := range everyLexicon {
+		for _, opener := range []string{"/*!", "/*M!", "/*!/* */", "/*! */", "/*", "E'' ", "E''\n", "@", "a@", "1.e", "--(*", "$--", "'", "$a", `\'`} {
+			sql := "SELECT 1 " + strings.Repeat(opener, 1<<20/len(opener))
+			started := time.Now()
+			_ = dbCore.GuardReadOnlySQL(sql, l.lex)
+			assert.Less(t, time.Since(started), 10*time.Second, "%s: %q", l.name, opener)
+		}
 	}
 }

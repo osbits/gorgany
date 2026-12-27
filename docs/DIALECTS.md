@@ -342,7 +342,9 @@ refuses any startup parameter it does not track, in every pool mode. The server'
 refusal of a write is the driver's error, SQLSTATE 25006, not `core.ErrReadOnly`.
 The guard refuses the `SET` and `set_config` calls that would switch the setting
 off, but a `set_config` it does not see, sent on `DB()` or run by a function, switches
-it off on that pooled connection for as long as the connection lives. These are
+it off on that pooled connection for as long as the connection lives. The guard also
+reads the SQL as UTF-8: with a MySQL `charset` such as `gbk`, in which a byte of a
+character can look like a backslash, it can take a statement for text. These are
 safety nets: a principal that can only read is the guarantee.
 
 ### 7. Test with pure string assertions

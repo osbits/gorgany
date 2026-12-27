@@ -1247,20 +1247,21 @@ type sqlScanner struct {
 	// execComments has, for each MySQL /*! … */ comment opened and not yet closed, the index
 	// after its */ on a server that skips it (see openExecComment).
 	execComments []int
-	// unclear names a construct in the text whose end the scanner cannot tell, if there is one.
+	// unclear names a construct in the text whose end the scanner cannot tell, if it met one.
 	unclear string
 	tokens  []sqlToken
 }
 
 // scanAll splits the text into tokens. When it ends inside a comment, a literal or a quoted
-// identifier scanAll returns what is left open, and the tokens are those before it.
+// identifier scanAll returns what is left open, and the tokens are those before it. It stops at
+// something unclear.
 func (s *sqlScanner) scanAll() string {
-	for s.pos < len(s.src) {
+	for s.pos < len(s.src) && s.unclear == "" {
 		if unterminated := s.scan(); unterminated != "" {
 			return unterminated
 		}
 	}
-	if len(s.execComments) > 0 {
+	if s.unclear == "" && len(s.execComments) > 0 {
 		return "comment"
 	}
 	return ""
@@ -1306,12 +1307,14 @@ func (s *sqlScanner) scan() string {
 	switch {
 	case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v':
 		s.pos++
+	case c < ' ' && s.lex.BracketIdentifiers: // white space to SQL Server, each of them
+		s.pos++
 	case c >= utf8.RuneSelf:
 		r, size := utf8.DecodeRuneInString(s.src[s.pos:])
 		switch {
 		case s.isWordRune(r):
 			return s.scanWord()
-		case unicode.IsSpace(r):
+		case unicode.IsSpace(r), r == '\u200b' && s.lex.BracketIdentifiers:
 			s.pos += size
 		default:
 			s.emit(sqlPunct, s.src[s.pos:s.pos+size])
@@ -1322,6 +1325,11 @@ func (s *sqlScanner) scan() string {
 		// --(*vendor(Microsoft),product(ODBC) fn … *)--, and SQL can follow it on the line.
 		if s.lex.BracketIdentifiers && strings.HasPrefix(s.src[s.pos:], "--(*") {
 			s.unclear = "an ODBC escape written as --(*"
+		}
+		// Nor is -- one right after a currency sign, which is an amount of money without digits:
+		// $--1 is $ - -1.
+		if s.lex.BracketIdentifiers && !s.loose && s.afterCurrencySign() {
+			s.unclear = "a -- after a currency sign"
 		}
 		s.skipLine()
 	case c == '#' && s.lex.HashComments:
@@ -1429,19 +1437,37 @@ func (s *sqlScanner) skipBlockComment() bool {
 // that is how MySQL treats it. A version newer than the server's makes MySQL skip it, so
 // openExecComment also looks where it ends then: there, a */ in a literal ends it as well.
 // Reading the text as SQL refuses more than skipping it only if both end in the same place.
+//
+// One in another is unclear: MySQL only knows whether it is in one, so the first */ ends both.
 func (s *sqlScanner) openExecComment() {
-	// In what MySQL skips, one level of /* … */ may stand. To MySQL /*M! … */, which is
-	// MariaDB's, is an ordinary comment, in which none may.
-	nested := s.peek(2) != 'M'
-	if nested {
-		s.pos += 3
-	} else {
+	if len(s.execComments) > 0 {
+		s.unclear = "a version comment in another"
+		return
+	}
+
+	mariaDB := s.peek(2) == 'M'
+	if mariaDB {
 		s.pos += 4
+	} else {
+		s.pos += 3
 	}
 	for s.pos < len(s.src) && isDigit(s.src[s.pos]) {
 		s.pos++
 	}
-	s.execComments = append(s.execComments, s.skippedCommentEnd(nested))
+
+	// In what a server skips, one level of /* … */ may stand. To MySQL /*M! … */ is an ordinary
+	// comment, in which none may, so there both have to end in the same place too.
+	end := s.skippedCommentEnd(true)
+	if mariaDB && end != s.skippedCommentEnd(false) {
+		s.unclear = "a comment in a version comment of MariaDB"
+	}
+	s.execComments = append(s.execComments, end)
+}
+
+// afterCurrencySign reports whether the character before s.pos is a currency sign to SQL Server.
+func (s *sqlScanner) afterCurrencySign() bool {
+	r, _ := utf8.DecodeLastRuneInString(s.src[:s.pos])
+	return r == '\\' || unicode.Is(unicode.Sc, r)
 }
 
 // skippedCommentEnd returns the index after the */ that ends a comment open at s.pos on a
@@ -1537,9 +1563,13 @@ func (s *sqlScanner) dollarDelimiter() string {
 //
 // Postgres before 15 has no hexadecimal: 0x1$$ is 0 and the name x1$$. A later one refuses
 // that text, so it is read the older way for all.
+//
+// SQL Server takes 0x and 1e for whole numbers, so 1eDELETE is a number and a statement. MySQL
+// takes the 1.e of 1.e-- for a number too, but goes on after it as if the - were another sign.
 func (s *sqlScanner) scanNumber() {
 	i := s.pos
-	if s.src[i] == '0' && (s.peek(1) == 'x' || s.peek(1) == 'X') && isHexDigit(s.peek(2)) && !s.readsPostgres() {
+	if s.src[i] == '0' && (s.peek(1) == 'x' || s.peek(1) == 'X') &&
+		(s.lex.BracketIdentifiers || isHexDigit(s.peek(2)) && !s.readsPostgres()) {
 		for i += 2; i < len(s.src) && isHexDigit(s.src[i]); i++ {
 		}
 	} else {
@@ -1555,9 +1585,14 @@ func (s *sqlScanner) scanNumber() {
 			if j < len(s.src) && (s.src[j] == '+' || s.src[j] == '-') {
 				j++
 			}
-			if j < len(s.src) && isDigit(s.src[j]) {
+			switch {
+			case j < len(s.src) && isDigit(s.src[j]):
 				for i = j; i < len(s.src) && isDigit(s.src[i]); i++ {
 				}
+			case s.lex.BracketIdentifiers:
+				i = j
+			case s.lex.HashComments && strings.IndexByte(s.src[s.pos:i], '.') >= 0:
+				s.unclear = "a number that ends in e"
 			}
 		}
 	}
@@ -1571,7 +1606,8 @@ func (s *sqlScanner) scanWord() string {
 	for s.pos < len(s.src) {
 		c := s.src[s.pos]
 		if c < utf8.RuneSelf {
-			if !s.isWordByte(c) {
+			// MySQL has @ only at the beginning of a word: SET@@name is two.
+			if !s.isWordByte(c) || c == '@' && s.lex.HashComments && s.pos > start && s.src[s.pos-1] != '@' {
 				break
 			}
 			s.pos++
@@ -1623,9 +1659,9 @@ func (s *sqlScanner) continueLiteral() bool {
 	return false
 }
 
-// isWordByte reports whether c continues a word: letters, digits, _ and $; and, on SQL Server
-// and MySQL, @ and — except where it opens a comment — #, which they allow in unquoted names
-// and variables. Reading a word as longer than an engine does could hide a keyword in it, so a
+// isWordByte reports whether c continues a word: letters, digits, _ and $; and, on SQL Server, @
+// and #, which it allows in unquoted names and variables. On MySQL # opens a comment, and @ only
+// begins the name of a variable (see scanWord). Reading a word as longer than an engine does could hide a keyword in it, so a
 // word ends at any other character.
 func (s *sqlScanner) isWordByte(c byte) bool {
 	switch c {
