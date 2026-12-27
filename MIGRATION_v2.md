@@ -1,7 +1,8 @@
 # Migrating an app to gorgany v2
 
 > **Already on v2?** Read [§61: Upgrading to v2.10.3](#61-upgrading-to-v2103) if you use
-> `BulkController`, or write SQL of your own for a datasource with `read_only` or `external_schema`.
+> `BulkController`, or write SQL of your own for a datasource with `read_only`, `external_schema` or
+> `prefer_simple_protocol`.
 > Coming from an earlier v2 release, read
 > [§60: Upgrading to v2.10.2](#60-upgrading-to-v2102) for files that are stored
 > outside `resource/public`, and for building your application with Go 1.27,
@@ -5465,8 +5466,9 @@ go test ./...
 ## 61. Upgrading to v2.10.3
 
 v2.10.3 contains security fixes for the Postgres driver, for rate limits and `BulkController`, and for the
-checks behind `read_only` and `external_schema`. It removes no API and needs no configuration and no
-database/schema migration.
+checks behind `read_only` and `external_schema`. It removes no API and needs no database/schema migration. A
+setting may have to change if you use `BulkController`: `app.server.host`, if you run several instances or a
+limiter has `Proxies` of its own.
 
 ### Build and deployment requirements
 

@@ -9,6 +9,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.10.3] - 2026-12-27
+
+A security release. The Postgres driver has a fix for an SQL injection, a rate limiter counts the requests in
+a batch as those of the client that sent it, and `read_only` and `external_schema` find writes that they
+missed. No API is removed, and no database migration is needed. Read the
+[2.10.3 migration guide](MIGRATION_v2.md#61-upgrading-to-v2103) if your application uses `BulkController`, or
+SQL of your own on a datasource with `read_only` or `external_schema`.
+
 ### Security
 
 - pgx 5.14.1, for an SQL injection in its simple protocol
