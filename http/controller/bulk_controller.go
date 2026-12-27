@@ -45,10 +45,16 @@ func (thiz BulkController) Parallel(message core.HttpMessage, cmd command.BulkCo
 	ctx, cancel := context.WithTimeout(message.Request().RawRequest().Context(), timeout)
 	defer cancel()
 	client := &http.Client{CheckRedirect: checkBulkRedirect}
+	// The requests come from this server. Without the address of the client a rate limiter would
+	// count those of every batch as the requests of one client.
 	batch := message.Request().RawRequest()
-	clientIP := grghttp.DefaultTrustedProxies().ClientIP(batch)
 	deadline, _ := ctx.Deadline()
-	relayedUntil := deadline.Add(time.Minute) // for one that waits on a busy server
+	relayedUntil := relay.Until(batch.Header, deadline.Add(time.Minute)) // for one that waits on a busy server
+	relayedFor := relay.Sign(
+		grghttp.DefaultTrustedProxies().ClientIP(batch),
+		(&grghttp.TrustedProxies{}).ClientIP(batch), // the peer
+		relayedUntil,
+	)
 	requestClosures := make([]RequestClosure, 0)
 
 	for _, request := range cmd.Requests {
@@ -69,9 +75,10 @@ func (thiz BulkController) Parallel(message core.HttpMessage, cmd command.BulkCo
 				}
 
 				req.Header = message.Request().Header().Clone()
-				// The request comes from this server now. Without the address of the client a
-				// rate limiter would count the requests of every batch as those of one client.
-				relay.Sign(req.Header, batch, clientIP, relayedUntil)
+				req.Header.Del(relay.Header)
+				if relayedFor != "" {
+					req.Header.Set(relay.Header, relayedFor)
+				}
 				// Connection names the headers that end at the next hop. It is the client's, and a
 				// proxy on the way to the application would drop the signed one if it is named there.
 				req.Header.Del("Connection")

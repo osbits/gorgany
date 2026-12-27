@@ -44,31 +44,35 @@ var key = func() []byte {
 	return key
 }()
 
-// Sign writes into header that it belongs to a request of the batch, which came from client, and
-// that this counts until the given time. It replaces what the header had, and leaves none if one of
-// the addresses is not an IP address, as on a Unix socket.
+// Sign returns the value of Header for the requests of a batch that came from client, over a
+// connection from peer, which counts until the given time. It is empty if one of the addresses is
+// not an IP address, as on a Unix socket.
 //
-// A batch in a batch came from where the outer one did, and does not count longer than that one.
-func Sign(header http.Header, batch *http.Request, client string, until time.Time) {
-	header.Del(Header)
-
-	origin := Origin{until: until.UnixMilli()}
-	if outer, ok := From(batch.Header); ok {
-		origin.Peer, origin.until = outer.Peer, min(outer.until, origin.until)
-	} else if peer, err := netip.ParseAddrPort(batch.RemoteAddr); err == nil {
-		origin.Peer = canonical(peer.Addr())
-	} else {
-		return
+// Sign once for a batch, not for each request in it: what a header says when the batch begins may
+// not hold later (see Until).
+func Sign(client, peer string, until time.Time) string {
+	clientAddr, clientErr := netip.ParseAddr(client)
+	peerAddr, peerErr := netip.ParseAddr(peer)
+	if clientErr != nil || peerErr != nil {
+		return ""
 	}
 
-	addr, err := netip.ParseAddr(client)
-	if err != nil {
-		return
-	}
-	origin.Client = canonical(addr)
+	claim := canonical(clientAddr).String() + " " + canonical(peerAddr).String() + " " +
+		strconv.FormatInt(until.UnixMilli(), 10)
+	return claim + " " + signature(claim)
+}
 
-	claim := origin.Client.String() + " " + origin.Peer.String() + " " + strconv.FormatInt(origin.until, 10)
-	header.Set(Header, claim+" "+signature(claim))
+// Until returns the time until which a batch with this header may sign, which is the given one or,
+// for a batch in a batch, the end of the outer one if that is sooner. Otherwise whoever finds a
+// header could renew it for ever.
+//
+// Ask before the client's address is: if the outer header ends in between, that is no longer the
+// client it names.
+func Until(header http.Header, until time.Time) time.Time {
+	if outer, ok := From(header); ok && outer.until < until.UnixMilli() {
+		return time.UnixMilli(outer.until)
+	}
+	return until
 }
 
 // canonical gives one client one spelling, the one that TrustedProxies has for it.

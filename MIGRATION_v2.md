@@ -5500,11 +5500,14 @@ the server's.
   ```
 
 - The address travels in the header `X-Gorgany-Relayed-For`, which is signed with a key of the process and
-  counts for the time of the batch and a minute more. Do not log that header or return it in a response: until
-  then, whoever has it can send requests in the name of that address.
+  counts until a minute after the `Timeout` of the batch, by default 90 seconds from its start. Do not log that
+  header or return it in a response: until then, whoever has it can send requests in the name of that address,
+  and to a limiter that trusts proxies of its own in the name of any.
 - Another instance does not know the key, and treats the request as before v2.10.3: by the address that it comes
   from, and by its proxy headers if that address is a trusted proxy. If you run several instances, let
   `app.server.host` lead to the instance itself, such as `http://127.0.0.1:8080`, and not to the load balancer.
+  Do so with one instance too if a limiter has `Proxies` of its own: it reads what the proxy in between added,
+  and still counts all batches as one client.
 
 ### SQL that is refused now
 
