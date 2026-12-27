@@ -5518,14 +5518,14 @@ few more cases:
   value of a column with that name.
 - MySQL: a string in `"..."` with `\"` around a word such as `update` or `; drop`, if the statement also has a
   `\'` in `'...'`. Under `ANSI_QUOTES` it would be a name and a statement. Pass the text as a parameter, or
-  write it in `'...'`.
+  write the quotes twice instead of `\` before them.
 - MySQL: a version comment such as `/*!80000 ... */` that has another one in it, or a `*/` inside a literal; and
-  a number that ends in `.e`.
-- SQL Server: `--(*`, and `--` directly after a currency sign, which the server does not take for comments.
-  Write `-- (*`, and a space before the `--`.
+  a number with a point that ends in `e`, such as `1.e`, directly before a comment.
+- SQL Server: `--(*`, and `--` after a currency sign without a number, which the server does not take for
+  comments; and an amount of money that ends in `e`, such as `$1e`. Write `-- (*`, and `$0 --`.
 
-With `prefer_simple_protocol: true`, pgx returns an error for a parameter that stands directly after an
-`E'...'` string and a line end, since Postgres would read it as more of the string.
+With `prefer_simple_protocol: true`, pgx returns an error for a string, a `[]byte` or a time as a parameter
+directly after an `E'...'` string and a line end, since Postgres would read it as more of the string.
 
 ### Redirects of `LangMiddleware`
 

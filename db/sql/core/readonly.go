@@ -1326,8 +1326,8 @@ func (s *sqlScanner) scan() string {
 		if s.lex.BracketIdentifiers && strings.HasPrefix(s.src[s.pos:], "--(*") {
 			s.unclear = "an ODBC escape written as --(*"
 		}
-		// Nor is -- one right after a currency sign, which is an amount of money without digits:
-		// $--1 is $ - -1.
+		// Nor is -- one after a currency sign, which is an amount of money without digits:
+		// $ --1 is $ - -1.
 		if s.lex.BracketIdentifiers && !s.loose && s.afterCurrencySign() {
 			s.unclear = "a -- after a currency sign"
 		}
@@ -1451,8 +1451,19 @@ func (s *sqlScanner) openExecComment() {
 	} else {
 		s.pos += 3
 	}
-	for s.pos < len(s.src) && isDigit(s.src[s.pos]) {
-		s.pos++
+
+	// A version has five digits, or six on a newer server. Others are part of the SQL.
+	digits := 0
+	for isDigit(s.peek(digits)) {
+		digits++
+	}
+	switch {
+	case digits < 5:
+	case digits == 5, digits == 6 && s.peek(digits) != '.':
+		s.pos += digits
+	default:
+		s.unclear = "a number after the version of a comment"
+		return
 	}
 
 	// In what a server skips, one level of /* … */ may stand. To MySQL /*M! … */ is an ordinary
@@ -1464,10 +1475,24 @@ func (s *sqlScanner) openExecComment() {
 	s.execComments = append(s.execComments, end)
 }
 
-// afterCurrencySign reports whether the character before s.pos is a currency sign to SQL Server.
-func (s *sqlScanner) afterCurrencySign() bool {
-	r, _ := utf8.DecodeLastRuneInString(s.src[:s.pos])
+// afterCurrencySign reports whether the last token is a currency sign to SQL Server.
+func (s *sqlScanner) afterCurrencySign() bool { return s.isCurrencySign(len(s.tokens) - 1) }
+
+func (s *sqlScanner) isCurrencySign(token int) bool {
+	if token < 0 || s.tokens[token].kind != sqlPunct {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(s.tokens[token].text)
 	return r == '\\' || unicode.Is(unicode.Sc, r)
+}
+
+// inMoney reports whether a number at s.pos is an amount of money to SQL Server: $1, $-1.
+func (s *sqlScanner) inMoney() bool {
+	last := len(s.tokens) - 1
+	if last > 0 && (s.tokens[last].isPunct("-") || s.tokens[last].isPunct("+")) {
+		last--
+	}
+	return s.isCurrencySign(last)
 }
 
 // skippedCommentEnd returns the index after the */ that ends a comment open at s.pos on a
@@ -1564,8 +1589,10 @@ func (s *sqlScanner) dollarDelimiter() string {
 // Postgres before 15 has no hexadecimal: 0x1$$ is 0 and the name x1$$. A later one refuses
 // that text, so it is read the older way for all.
 //
-// SQL Server takes 0x and 1e for whole numbers, so 1eDELETE is a number and a statement. MySQL
-// takes the 1.e of 1.e-- for a number too, but goes on after it as if the - were another sign.
+// SQL Server takes 0x and 1e for whole numbers, so 1eDELETE is a number and a statement. Money
+// has no exponent there: $1e is $1 and the name e. MySQL drops the 1.e of 1.e-- 1, and the sign
+// after it, and takes the next character for an operator, which begins no comment then and ends
+// none.
 func (s *sqlScanner) scanNumber() {
 	i := s.pos
 	if s.src[i] == '0' && (s.peek(1) == 'x' || s.peek(1) == 'X') &&
@@ -1591,13 +1618,22 @@ func (s *sqlScanner) scanNumber() {
 				}
 			case s.lex.BracketIdentifiers:
 				i = j
-			case s.lex.HashComments && strings.IndexByte(s.src[s.pos:i], '.') >= 0:
-				s.unclear = "a number that ends in e"
+			case s.lex.HashComments && strings.IndexByte(s.src[s.pos:i], '.') >= 0 && opensOrEndsComment(s.src[j:]):
+				s.unclear = "a number that ends in e before a comment"
+			}
+			if s.lex.BracketIdentifiers && s.inMoney() {
+				s.unclear = "an amount of money that ends in e"
 			}
 		}
 	}
 	s.pos = i
 	s.emit(sqlLiteral, "")
+}
+
+// opensOrEndsComment reports whether rest begins with a character that, as an operator of its own,
+// leaves a comment unopened or unclosed that the text seems to open or close.
+func opensOrEndsComment(rest string) bool {
+	return strings.HasPrefix(rest, "-") || strings.HasPrefix(rest, "/*") || strings.HasPrefix(rest, "*/")
 }
 
 // scanWord reads the word at s.pos, or the E'…' literal it begins on an engine with EStrings.
