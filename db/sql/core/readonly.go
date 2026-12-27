@@ -38,9 +38,11 @@ type SQLLexicon struct {
 	DollarQuotes bool
 
 	// HashComments stands for MySQL's comment rules as a whole: # opens a comment that runs
-	// to the end of the line; -- opens one only when a space or control character follows it,
-	// so 1--1 is arithmetic; and /*! … */ is no comment at all, since MySQL runs the text in
-	// it, so the guards read that text as SQL. It also switches on the guards' MySQL rules,
+	// to the end of the line, which is a line feed and never a carriage return; -- opens one
+	// only when a space or control character follows it, so 1--1 is arithmetic; and /*! … */ is
+	// no comment at all, since MySQL runs the text in it, so the guards read that text as SQL.
+	// A server older than the version the comment names skips it instead, so the guards refuse
+	// one that ends elsewhere when it is skipped, as with a */ in a literal. It also switches on the guards' MySQL rules,
 	// which let two statements through GuardExternalSchemaSQL that mean something else on
 	// other engines: SELECT … INTO @variable, which assigns user variables rather than
 	// creating a table, and DO, which evaluates expressions rather than running a code block
@@ -56,7 +58,8 @@ type SQLLexicon struct {
 	BackslashEscapes bool
 
 	// EStrings: E'…' is a literal in which a backslash escapes the character after it,
-	// whatever the server's other settings (Postgres).
+	// whatever the server's other settings (Postgres). A '…' that follows it after a line end
+	// goes on with it, and a backslash escapes there too.
 	EStrings bool
 }
 
@@ -126,11 +129,12 @@ var (
 // text, and lex says which is which. Text the lexicon cannot finish reading — a literal, an
 // identifier or a comment still open at the end — is refused, since an engine that reads it
 // differently could find a statement the guard did not. An engine whose backslashes depend
-// on a server setting (lex.BackslashEscapes or lex.EStrings) is read both ways whenever the
-// text holds a backslash, and whatever either reading refuses is refused, so the setting
-// cannot hide a statement. In the second reading a literal left open is not itself refused —
-// 'it\'s' never ends on a server that takes no backslash escapes — but the text before it is
-// still checked.
+// on a server setting (lex.BackslashEscapes or lex.EStrings) is read in each of the ways
+// whenever the text holds a backslash, and whatever one reading refuses is refused, so the
+// setting cannot hide a statement. So is text with a character on which the relatives of an
+// engine may differ, such as a carriage return in a comment (see sqlReadings). In every
+// reading but the first a literal left open is not itself refused — 'it\'s' never ends on a
+// server that takes no backslash escapes — but the text before it is still checked.
 //
 // This is a safety net, not a sandbox: a SELECT can still call a function that writes, and
 // only a read-only database principal is a guarantee. The error never quotes the SQL, which
@@ -168,8 +172,8 @@ func GuardReadOnlySQL(sql string, lex SQLLexicon) error {
 // words does not hold there: SQL Server's dialect brackets every identifier, and most of the
 // words GuardReadOnlySQL refuses are reserved on SQL Server anyway.
 //
-// The reading of lex, the refusal of unfinished text, the second reading of backslashes and
-// the error are GuardReadOnlySQL's.
+// The reading of lex, the refusal of unfinished text, the further readings and the error are
+// GuardReadOnlySQL's.
 func GuardReadOnlyShape(sql string, lex SQLLexicon) error {
 	if refused := guardTokens(sql, lex, readOnlyShapeRefusal); refused != "" {
 		return readOnlyError(refused)
@@ -305,20 +309,21 @@ func readOnlyError(refused string) error {
 	return fmt.Errorf("%w: %s statement refused; only SELECT or WITH … SELECT may run on this datasource (a safety net — use a read-only principal for a guarantee)", ErrReadOnly, refused)
 }
 
-// guardTokens runs refusal over sql's tokens and returns what it refused, or "" when it let
-// the statement through. See GuardReadOnlySQL for why an engine whose backslashes depend on
-// a setting is read twice.
+// guardTokens runs refusal over sql's tokens, in each of sqlReadings, and returns what it
+// refused, or "" when it let the statement through.
 func guardTokens(sql string, lex SQLLexicon, refusal func([]sqlToken, SQLLexicon) string) string {
-	tokens, unterminated := scanSQL(sql, lex, lex.BackslashEscapes)
-	if unterminated != "" {
-		return "malformed (unterminated " + unterminated + ")"
-	}
-	if refused := refusal(tokens, lex); refused != "" {
-		return refused
-	}
-	if (lex.BackslashEscapes || lex.EStrings) && strings.IndexByte(sql, '\\') >= 0 {
-		other, _ := scanSQL(sql, lex, !lex.BackslashEscapes)
-		return refusal(other, lex)
+	for i, reading := range sqlReadings(sql, lex) {
+		s := &sqlScanner{src: sql, lex: lex, sqlReading: reading}
+		unterminated := s.scanAll()
+		if i == 0 && unterminated != "" {
+			return "malformed (unterminated " + unterminated + ")"
+		}
+		if s.unclear != "" {
+			return "malformed (" + s.unclear + ")"
+		}
+		if refused := refusal(s.tokens, lex); refused != "" {
+			return refused
+		}
 	}
 	return ""
 }
@@ -1192,32 +1197,94 @@ type sqlToken struct {
 func (t sqlToken) isWord(upper string) bool { return t.kind == sqlWord && t.upper == upper }
 func (t sqlToken) isPunct(p string) bool    { return t.kind == sqlPunct && t.text == p }
 
+// sqlReading is what a lexicon leaves open about a text: the settings of the server, which
+// the guards cannot see.
+//
+// A reading has to be exact. One that ends a comment or a literal too early is as wrong as
+// one that ends it too late: the next quote then opens a literal that is not there, and the
+// statement inside it is taken for text.
+type sqlReading struct {
+	// single and double are whether a backslash escapes in '…' and in "…".
+	single, double bool
+	// loose reads line ends and words as an engine might that is only like the lexicon's. See
+	// endsLine, isWordByte and isWordRune.
+	loose bool
+}
+
+// sqlReadings returns the ways to read sql, first the one of a server with the defaults of its
+// engine. Each further one is there only when sql has a character that it reads differently.
+func sqlReadings(sql string, lex SQLLexicon) []sqlReading {
+	readings := []sqlReading{{single: lex.BackslashEscapes, double: lex.BackslashEscapes}}
+
+	if strings.IndexByte(sql, '\\') >= 0 {
+		switch {
+		case lex.BackslashEscapes:
+			// MySQL with NO_BACKSLASH_ESCAPES, and with ANSI_QUOTES, where "…" is a name.
+			readings = append(readings, sqlReading{}, sqlReading{single: true})
+		case lex.EStrings:
+			// Postgres with standard_conforming_strings off.
+			readings = append(readings, sqlReading{single: true})
+		}
+	}
+
+	if strings.ContainsFunc(sql, func(r rune) bool {
+		return r == '\r' || r == '\f' || r == '\v' || r == '@' || r == '#' || r >= utf8.RuneSelf
+	}) {
+		for _, reading := range readings {
+			reading.loose = true
+			readings = append(readings, reading)
+		}
+	}
+	return readings
+}
+
 type sqlScanner struct {
 	src string
 	lex SQLLexicon
-	// backslashes is whether a backslash escapes in '…' in this reading of the text (see
-	// GuardReadOnlySQL), and in "…" when the lexicon has backslash escapes at all.
-	backslashes bool
-	pos         int
-	depth       int
-	// execComments counts MySQL /*! … */ comments opened and not yet closed.
-	execComments int
-	tokens       []sqlToken
+	sqlReading
+	pos   int
+	depth int
+	// execComments has, for each MySQL /*! … */ comment opened and not yet closed, the index
+	// after its */ on a server that skips it (see openExecComment).
+	execComments []int
+	// unclear names a construct in the text whose end the scanner cannot tell, if there is one.
+	unclear string
+	tokens  []sqlToken
 }
 
-// scanSQL splits sql into tokens under lex. When the text ends inside a comment, a literal
-// or a quoted identifier it also names what is left open, and returns the tokens before it.
-func scanSQL(sql string, lex SQLLexicon, backslashes bool) ([]sqlToken, string) {
-	s := &sqlScanner{src: sql, lex: lex, backslashes: backslashes}
+// scanAll splits the text into tokens. When it ends inside a comment, a literal or a quoted
+// identifier scanAll returns what is left open, and the tokens are those before it.
+func (s *sqlScanner) scanAll() string {
 	for s.pos < len(s.src) {
 		if unterminated := s.scan(); unterminated != "" {
-			return s.tokens, unterminated
+			return unterminated
 		}
 	}
-	if s.execComments > 0 {
-		return s.tokens, "comment"
+	if len(s.execComments) > 0 {
+		return "comment"
 	}
-	return s.tokens, ""
+	return ""
+}
+
+// readsPostgres reports whether words are read by Postgres's rules: @ and # are operators
+// there, and every character outside ASCII is part of a name, a space or a zero-width one
+// included. It matters because of the $ in a name, which opens no literal: in a$$ it is part
+// of the name, and in @$$ it opens one.
+func (s *sqlScanner) readsPostgres() bool { return s.lex.DollarQuotes && !s.loose }
+
+// endsLine reports whether c ends a line comment. MySQL ends it at a line feed, and Postgres
+// and SQL Server at a carriage return too. The loose reading ends it at any vertical white
+// space.
+func (s *sqlScanner) endsLine(c byte) bool {
+	switch c {
+	case '\n':
+		return true
+	case '\r':
+		return s.loose || !s.lex.HashComments
+	case '\f', '\v':
+		return s.loose
+	}
+	return false
 }
 
 // peek returns the byte offset bytes ahead, or 0 past the end.
@@ -1242,15 +1309,20 @@ func (s *sqlScanner) scan() string {
 	case c >= utf8.RuneSelf:
 		r, size := utf8.DecodeRuneInString(s.src[s.pos:])
 		switch {
+		case s.isWordRune(r):
+			return s.scanWord()
 		case unicode.IsSpace(r):
 			s.pos += size
-		case isWordRune(r):
-			return s.scanWord()
 		default:
 			s.emit(sqlPunct, s.src[s.pos:s.pos+size])
 			s.pos += size
 		}
-	case c == '-' && s.peek(1) == '-' && (!s.lex.HashComments || s.peek(2) <= ' '):
+	case c == '-' && s.peek(1) == '-' && (!s.lex.HashComments || s.peek(2) <= ' ' || s.peek(2) == 0x7f):
+		// To SQL Server --(* is no comment. It opens the long form of an ODBC escape,
+		// --(*vendor(Microsoft),product(ODBC) fn … *)--, and SQL can follow it on the line.
+		if s.lex.BracketIdentifiers && strings.HasPrefix(s.src[s.pos:], "--(*") {
+			s.unclear = "an ODBC escape written as --(*"
+		}
 		s.skipLine()
 	case c == '#' && s.lex.HashComments:
 		s.skipLine()
@@ -1260,16 +1332,20 @@ func (s *sqlScanner) scan() string {
 		} else if !s.skipBlockComment() {
 			return "comment"
 		}
-	case c == '*' && s.peek(1) == '/' && s.execComments > 0:
-		s.execComments--
+	case c == '*' && s.peek(1) == '/' && len(s.execComments) > 0:
 		s.pos += 2
+		last := len(s.execComments) - 1
+		if s.execComments[last] != s.pos {
+			s.unclear = "a version comment that ends elsewhere when it is skipped"
+		}
+		s.execComments = s.execComments[:last]
 	case c == '\'':
-		if _, ok := s.quoted('\'', s.backslashes); !ok {
+		if _, ok := s.quoted('\'', s.single); !ok {
 			return "string literal"
 		}
 		s.emit(sqlLiteral, "")
 	case c == '"':
-		name, ok := s.quoted('"', s.backslashes && s.lex.BackslashEscapes)
+		name, ok := s.quoted('"', s.double)
 		if !ok {
 			return "quoted identifier"
 		}
@@ -1302,7 +1378,7 @@ func (s *sqlScanner) scan() string {
 		s.emit(sqlLiteral, "")
 	case isDigit(c) || c == '.' && isDigit(s.peek(1)):
 		s.scanNumber()
-	case isLetter(c) || c == '_' || (c == '@' || c == '#') && s.isWordByte(s.peek(1)):
+	case isLetter(c) || c == '_' || (c == '@' || c == '#') && s.isWordByte(c) && s.isWordByte(s.peek(1)):
 		return s.scanWord()
 	case c == '(':
 		s.emit(sqlPunct, "(")
@@ -1321,14 +1397,9 @@ func (s *sqlScanner) scan() string {
 	return ""
 }
 
-// skipLine skips a line comment. It ends at the first character any engine ends a line at,
-// so a comment is never read as longer than the server reads it.
+// skipLine skips a line comment, up to the character that ends the line.
 func (s *sqlScanner) skipLine() {
-	for s.pos < len(s.src) {
-		switch s.src[s.pos] {
-		case '\n', '\r', '\f', '\v':
-			return
-		}
+	for s.pos < len(s.src) && !s.endsLine(s.src[s.pos]) {
 		s.pos++
 	}
 }
@@ -1355,18 +1426,42 @@ func (s *sqlScanner) skipBlockComment() bool {
 
 // openExecComment skips the opener of a MySQL /*! … */ or MariaDB /*M! … */ comment and the
 // version number that may follow it. The text up to the matching */ is read as SQL, since
-// that is how MySQL treats it (a version newer than the server's makes MySQL skip it, so
-// reading it anyway refuses more, never less).
+// that is how MySQL treats it. A version newer than the server's makes MySQL skip it, so
+// openExecComment also looks where it ends then: there, a */ in a literal ends it as well.
+// Reading the text as SQL refuses more than skipping it only if both end in the same place.
 func (s *sqlScanner) openExecComment() {
-	if s.peek(2) == 'M' {
-		s.pos += 4
-	} else {
+	// In what MySQL skips, one level of /* … */ may stand. To MySQL /*M! … */, which is
+	// MariaDB's, is an ordinary comment, in which none may.
+	nested := s.peek(2) != 'M'
+	if nested {
 		s.pos += 3
+	} else {
+		s.pos += 4
 	}
 	for s.pos < len(s.src) && isDigit(s.src[s.pos]) {
 		s.pos++
 	}
-	s.execComments++
+	s.execComments = append(s.execComments, s.skippedCommentEnd(nested))
+}
+
+// skippedCommentEnd returns the index after the */ that ends a comment open at s.pos on a
+// server that skips its text, or -1 when none does.
+func (s *sqlScanner) skippedCommentEnd(nested bool) int {
+	inner := false
+	for i := s.pos; i+1 < len(s.src); i++ {
+		switch {
+		case s.src[i] == '*' && s.src[i+1] == '/':
+			i++
+			if !inner {
+				return i + 1
+			}
+			inner = false
+		case nested && !inner && s.src[i] == '/' && s.src[i+1] == '*':
+			i++
+			inner = true
+		}
+	}
+	return -1
 }
 
 // quoted reads the literal or identifier quoted with q that starts at s.pos, doubling q to
@@ -1439,9 +1534,12 @@ func (s *sqlScanner) dollarDelimiter() string {
 // scanNumber reads a numeric literal: digits with an optional fraction and exponent, or a
 // 0x hexadecimal. Letters after it start a new token, so 1DELETE reads as 1 and DELETE, which
 // is how SQL Server reads it; a trailing "." belongs to the number, so 1.DELETE does too.
+//
+// Postgres before 15 has no hexadecimal: 0x1$$ is 0 and the name x1$$. A later one refuses
+// that text, so it is read the older way for all.
 func (s *sqlScanner) scanNumber() {
 	i := s.pos
-	if s.src[i] == '0' && (s.peek(1) == 'x' || s.peek(1) == 'X') && isHexDigit(s.peek(2)) {
+	if s.src[i] == '0' && (s.peek(1) == 'x' || s.peek(1) == 'X') && isHexDigit(s.peek(2)) && !s.readsPostgres() {
 		for i += 2; i < len(s.src) && isHexDigit(s.src[i]); i++ {
 		}
 	} else {
@@ -1480,15 +1578,17 @@ func (s *sqlScanner) scanWord() string {
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(s.src[s.pos:])
-		if !isWordRune(r) {
+		if !s.isWordRune(r) {
 			break
 		}
 		s.pos += size
 	}
 	word := s.src[start:s.pos]
 	if s.lex.EStrings && (word == "E" || word == "e") && s.pos < len(s.src) && s.src[s.pos] == '\'' {
-		if _, ok := s.quoted('\'', true); !ok {
-			return "string literal"
+		for more := true; more; more = s.continueLiteral() {
+			if _, ok := s.quoted('\'', true); !ok {
+				return "string literal"
+			}
 		}
 		s.emit(sqlLiteral, "")
 		return ""
@@ -1497,17 +1597,52 @@ func (s *sqlScanner) scanWord() string {
 	return ""
 }
 
-// isWordByte reports whether c continues a word: letters, digits, _, $, @ and — except
-// where it opens a comment — #, the characters SQL Server, Postgres and MySQL allow in
-// unquoted names and variables between them. Reading a word as longer than an engine does
-// could hide a keyword in it, so a word ends at any other character.
+// continueLiteral moves to the quote with which Postgres goes on with the literal that ended
+// at s.pos, and reports whether there is one. Between the two there is only white space with a
+// line end in it, and line comments. The rest of the literal takes escapes as its beginning
+// did, so only E'…' needs this: the parts of a '…' end at the same quotes when each is read as
+// a literal of its own.
+func (s *sqlScanner) continueLiteral() bool {
+	lineEnd := false
+	for i := s.pos; i < len(s.src); i++ {
+		switch c := s.src[i]; {
+		case c == '\n' || c == '\r':
+			lineEnd = true
+		case c == ' ' || c == '\t' || c == '\f' || c == '\v':
+		case c == '-' && i+1 < len(s.src) && s.src[i+1] == '-':
+			for i+1 < len(s.src) && !s.endsLine(s.src[i+1]) {
+				i++
+			}
+		case c == '\'' && lineEnd:
+			s.pos = i
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// isWordByte reports whether c continues a word: letters, digits, _ and $; and, on SQL Server
+// and MySQL, @ and — except where it opens a comment — #, which they allow in unquoted names
+// and variables. Reading a word as longer than an engine does could hide a keyword in it, so a
+// word ends at any other character.
 func (s *sqlScanner) isWordByte(c byte) bool {
-	return isLetter(c) || isDigit(c) || c == '_' || c == '$' || c == '@' || c == '#' && !s.lex.HashComments
+	switch c {
+	case '@':
+		return !s.readsPostgres()
+	case '#':
+		return !s.readsPostgres() && !s.lex.HashComments
+	}
+	return isLetter(c) || isDigit(c) || c == '_' || c == '$'
 }
 
 // isWordRune reports whether a character outside ASCII continues a word: a letter or a
-// digit. Anything else — a combining mark, a zero-width space — ends it.
-func isWordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+// digit. Anything else — a combining mark, a zero-width space — ends it, except on Postgres,
+// where no such character does.
+func (s *sqlScanner) isWordRune(r rune) bool {
+	return s.readsPostgres() || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
 
 func isLetter(c byte) bool   { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' }
 func isDigit(c byte) bool    { return '0' <= c && c <= '9' }
