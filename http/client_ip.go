@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"unicode"
 
+	"github.com/osbits/gorgany/v2/internal/relay"
 	"github.com/spf13/viper"
 )
 
@@ -50,7 +51,10 @@ const (
 // A port is dropped, since keyed on it every connection would be a new client. An entry that
 // is not an address makes the whole header untrustworthy, and the answer is the peer.
 //
-// The zero value, and nil, trust no proxy: the answer is always the peer.
+// A request that BulkController sent to the application came from the client of the batch,
+// whatever the policy. The controller signs the address, so nobody else can name one this way.
+//
+// The zero value, and nil, trust no proxy: the answer is the peer.
 type TrustedProxies struct {
 	prefixes []netip.Prefix
 	header   string
@@ -143,6 +147,10 @@ func (thiz *TrustedProxies) Trusts(addr netip.Addr) bool {
 func (thiz *TrustedProxies) ClientIP(r *http.Request) string {
 	if r == nil {
 		return ""
+	}
+
+	if client, ok := relay.Client(r.Header); ok {
+		return client
 	}
 
 	peer, ok := parseAddr(r.RemoteAddr)

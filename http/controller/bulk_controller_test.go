@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/osbits/gorgany/v2/app/core"
+	"github.com/osbits/gorgany/v2/internal/relay"
 	"github.com/osbits/gorgany/v2/model"
 	"github.com/osbits/gorgany/v2/model/command"
 	"github.com/spf13/viper"
@@ -189,4 +190,40 @@ func TestBulkControllerDefaultDeadlineAndSuccessfulResults(t *testing.T) {
 		require.Equal(t, core.SuccessHttpStatus, result.HttpStatus)
 		require.Equal(t, map[string]any{"ok": true}, result.Body)
 	}
+}
+
+func TestBulkControllerTellsNoOtherHostTheClient(t *testing.T) {
+	addresses := make(chan string, 3)
+	bulkTestSetup(t, func(req *http.Request) (*http.Response, error) {
+		client, _ := relay.Client(req.Header)
+		addresses <- req.URL.Host + " " + client
+		header := make(http.Header)
+		switch req.URL.String() {
+		case "http://bulk.test/request-0":
+			header.Set("Location", "/same")
+		case "http://bulk.test/same":
+			header.Set("Location", "http://other.test/")
+		default:
+			return &http.Response{StatusCode: 200, Header: header, Body: http.NoBody, Request: req}, nil
+		}
+		return &http.Response{StatusCode: 302, Header: header, Body: http.NoBody, Request: req}, nil
+	})
+	BulkController{Router: bulkTestRouter{}}.Parallel(newStubMessage(), bulkTestCommand(1))
+
+	require.Equal(t, "bulk.test 203.0.113.7", <-addresses)
+	require.Equal(t, "bulk.test 203.0.113.7", <-addresses)
+	require.Equal(t, "other.test ", <-addresses)
+}
+
+func TestBulkControllerStopsAfterTenRedirects(t *testing.T) {
+	var calls atomic.Int32
+	bulkTestSetup(t, func(req *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{StatusCode: 302, Header: http.Header{"Location": {"/again"}}, Body: http.NoBody, Request: req}, nil
+	})
+	msg := newStubMessage()
+	BulkController{Router: bulkTestRouter{}}.Parallel(msg, bulkTestCommand(1))
+
+	require.EqualValues(t, 10, calls.Load())
+	require.NotEmpty(t, bulkTestResults(t, msg, 1)["request-0"].Errors)
 }

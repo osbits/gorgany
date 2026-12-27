@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/osbits/gorgany/v2/app/core"
 	"github.com/osbits/gorgany/v2/http/router"
+	"github.com/osbits/gorgany/v2/internal/relay"
 	"github.com/osbits/gorgany/v2/model"
 	"github.com/osbits/gorgany/v2/model/command"
 	"github.com/osbits/gorgany/v2/service/dto"
@@ -41,7 +43,10 @@ func (thiz BulkController) Parallel(message core.HttpMessage, cmd command.BulkCo
 	}
 	ctx, cancel := context.WithTimeout(message.Request().RawRequest().Context(), timeout)
 	defer cancel()
-	client := &http.Client{}
+	client := &http.Client{CheckRedirect: checkBulkRedirect}
+	clientIP := message.Request().IP()
+	deadline, _ := ctx.Deadline()
+	relayedUntil := deadline.Add(time.Minute) // for one that waits on a busy server
 	requestClosures := make([]RequestClosure, 0)
 
 	for _, request := range cmd.Requests {
@@ -62,6 +67,9 @@ func (thiz BulkController) Parallel(message core.HttpMessage, cmd command.BulkCo
 				}
 
 				req.Header = message.Request().Header().Clone()
+				// The request comes from this server now. Without the address of the client a
+				// rate limiter would count the requests of every batch as those of one client.
+				relay.Sign(req.Header, clientIP, relayedUntil)
 				resp, err := client.Do(req)
 				if err != nil {
 					return dto.ReturnObject(nil, core.InternalErrorHttpStatus, err)
@@ -114,6 +122,18 @@ func (thiz BulkController) Parallel(message core.HttpMessage, cmd command.BulkCo
 	wg.Wait()
 
 	message.Response().JSON(dto.ReturnObject(results, core.SuccessHttpStatus, nil), 200)
+}
+
+// checkBulkRedirect follows redirects as http.Client does by default, but tells no other host the
+// address of the client.
+func checkBulkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req.URL.Host != via[0].URL.Host {
+		req.Header.Del(relay.Header)
+	}
+	return nil
 }
 
 func (thiz BulkController) GetRoutes() []core.IRouteConfig {
