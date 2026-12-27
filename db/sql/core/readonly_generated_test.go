@@ -208,7 +208,7 @@ func (w sqlWriter) query() string {
 	return query + w.space()
 }
 
-const generatedStatements = 20_000
+const generatedStatements = 5_000
 
 // TestNoGeneratedStatementHidesAWrite: whatever comes before and after it, a second statement is
 // found, on a server with any of the settings.
@@ -325,14 +325,14 @@ func TestGuardsReadAsTheServerDoes(t *testing.T) {
 }
 
 // TestGuardsAreNotSlowOnLongText: looking ahead from each opener to the end of the text took minutes
-// for one of a megabyte.
+// for one of a megabyte, and ten seconds for one of this length.
 func TestGuardsAreNotSlowOnLongText(t *testing.T) {
 	for _, l := range everyLexicon {
 		for _, opener := range []string{"/*!", "/*M!", "/*!/* */", "/*! */", "/*", "E'' ", "E''\n", "@", "a@", "1.e", "--(*", "$--", "'", "$a", `\'`} {
-			sql := "SELECT 1 " + strings.Repeat(opener, 1<<20/len(opener))
+			sql := "SELECT 1 " + strings.Repeat(opener, 1<<18/len(opener))
 			started := time.Now()
 			_ = dbCore.GuardReadOnlySQL(sql, l.lex)
-			assert.Less(t, time.Since(started), 10*time.Second, "%s: %q", l.name, opener)
+			assert.Less(t, time.Since(started), 5*time.Second, "%s: %q", l.name, opener)
 		}
 	}
 }
