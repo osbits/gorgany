@@ -9,6 +9,37 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Security
+
+- pgx 5.14.1, for an SQL injection in its simple protocol
+  ([GHSA-m6r9-8553-h4xj](https://github.com/jackc/pgx/security/advisories/GHSA-m6r9-8553-h4xj)). It concerns
+  a Postgres datasource with `prefer_simple_protocol: true` and SQL of your own in which an `E'...'` string
+  goes on on the next line. The framework renders no such string.
+- A rate limiter counts the requests in a batch of `BulkController` as those of the client that sent the
+  batch. They reach the application from its own address, so all clients shared one limit: one of them could
+  use it up for the others, and had a second one beside its own. If `http.security.trustedProxies` had the
+  loopback address and the application could also be reached without the proxy, the client could even choose
+  the address, with a header. `message.Request().IP()` is the client's address in such a request too, and was
+  `127.0.0.1`. **Upgrade note:** read the [migration guide](MIGRATION_v2.md#61-upgrading-to-v2103) if your
+  code allows something to `127.0.0.1`, or if several instances answer the requests of a batch.
+- `read_only` and `external_schema` read SQL as the engine does. They ended some comments, names and literals
+  elsewhere, so that a quote after it opened a literal that is not there, and a `DELETE` or a `DROP` in it was
+  not seen: on Postgres an `E'...'` string that goes on on the next line, `@` or `#` before a `$$`, and
+  characters such as a zero-width space in a name; on MySQL a carriage return in a comment, `/*!99999 ... */`,
+  and `"..."` under `ANSI_QUOTES`; on SQL Server `--(*`, which is no comment there; on all of them a form feed
+  in a comment. This concerns SQL that you write yourself: what the query builder renders has none of this.
+  Both are a safety net, and only the rights of the database user are a guarantee.
+
+### Fixed
+
+- `read_only` and `external_schema` accept an `E'...'` string that goes on on the next line and has a `\'`
+  there. It was refused as unterminated.
+- `LangMiddleware` serves a route without `{lang}` if `i18n.lang.default` is not set. It redirected the
+  request to the same address, for ever.
+- `LangMiddleware` keeps the query: `/en/news?page=2` leads to `/news?page=2`, and led to `/news`. A route
+  that has `{lang}` further back, such as `/shop/{lang}/news`, is served. It was redirected to a path without
+  its first letters.
+
 ## [2.10.2] - 2026-12-26
 
 A security release. A request that was bound to a struct with a `model.File` could make the application read

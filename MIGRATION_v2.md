@@ -1,8 +1,10 @@
 # Migrating an app to gorgany v2
 
-> **Already on v2?** Read [§60: Upgrading to v2.10.2](#60-upgrading-to-v2102) for files that are stored
-> outside `resource/public`, and for building your application with Go 1.27. Coming from an earlier v2
-> release, read
+> **Already on v2?** Read [§61: Upgrading to v2.10.3](#61-upgrading-to-v2103) if you use
+> `BulkController`, or write SQL of your own for a datasource with `read_only` or `external_schema`.
+> Coming from an earlier v2 release, read
+> [§60: Upgrading to v2.10.2](#60-upgrading-to-v2102) for files that are stored
+> outside `resource/public`, and for building your application with Go 1.27,
 > [§59: Upgrading to v2.10.1](#59-upgrading-to-v2101) for the rate limits of IPv6 clients and the session
 > identifiers in old logs,
 > [§58: Upgrading to v2.10.0](#58-upgrading-to-v2100) for the new default of `MODE` and migrations that
@@ -5449,6 +5451,71 @@ return fmt.Errorf("import: %w", err.NewInputBodyParseError(body, "csv", cause))
 // The same error, passed as an error. The framework answers it as before.
 return fmt.Errorf("import: %w", error(err.NewInputBodyParseError(body, "csv", cause)))
 ```
+
+### Upgrade checks
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+```
+
+---
+
+## 61. Upgrading to v2.10.3
+
+v2.10.3 contains security fixes for the Postgres driver, for rate limits and `BulkController`, and for the
+checks behind `read_only` and `external_schema`. It removes no API and needs no configuration and no
+database/schema migration.
+
+### Build and deployment requirements
+
+The framework needs Go 1.26 or later, as before.
+
+```bash
+go get github.com/osbits/gorgany/v2@v2.10.3
+go mod tidy
+go list -m github.com/jackc/pgx/v5   # v5.14.1 or later
+```
+
+Commit `go.mod` and `go.sum`, then rebuild and redeploy the server, CLI and worker
+binaries/images. If you cannot update the framework now, `go get github.com/jackc/pgx/v5@v5.14.1` alone
+brings the fix of the driver.
+
+### The requests of a batch are the client's (behaviour, security)
+
+`BulkController` sends each request of a batch to the application itself, at `app.server.host`. In such a
+request `message.Request().IP()` and `RateLimitMiddleware.ClientIP` return the address of the client that sent
+the batch, whichever proxies a limiter trusts. They returned the address of the server, usually `127.0.0.1`.
+`RawRequest().RemoteAddr` is still the server's.
+
+- A request in a batch now uses the same limit as one that the client sends itself. Look at your limits if one
+  page sends many requests in batches.
+- Code that allows something to `127.0.0.1`, and asks `IP()`, no longer allows it to the clients of a batch.
+  Until now it did, so look at what such code protects:
+
+  ```bash
+  rg -n '\.IP\(\)|127\.0\.0\.1' --glob '*.go' .
+  ```
+
+- The address travels in a header that is signed with a key of the process. Another instance does not know the
+  key, and counts the request as the server's, as before. If you run several instances, let `app.server.host`
+  lead to the instance itself, such as `http://127.0.0.1:8080`, and not to the load balancer.
+
+### SQL that is refused now
+
+On a datasource with `read_only: true` or `external_schema: true`, SQL that you write yourself is refused in a
+few more cases:
+
+- Postgres: a word that `read_only` refuses, directly after `@` or `#`. Write `@ "update"` for the absolute
+  value of a column with that name.
+- MySQL: a comment such as `/*!80000 ... */` with a `*/` inside a literal in it.
+- SQL Server: `--(*`, which the server does not take for a comment. Write `-- (*`.
+
+### Redirects of `LangMiddleware`
+
+The redirect from `/en/news?page=2` to `/news` has the query now. A route without `{lang}`, or with `{lang}`
+further back in its path, is served instead of redirected to a wrong place.
 
 ### Upgrade checks
 

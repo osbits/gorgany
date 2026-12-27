@@ -74,6 +74,11 @@ this:
   (SIIT-DC, or NAT64 with its own prefix), they are all in one network and share the buckets. Set a
   `KeyFunc` that uses `message.Request().IP()` then, and adds the route if each is to have its own.
 
+The requests in a batch of `BulkController` count for the client that sent the batch, each in the bucket of
+its own route. The controller sends them to the application over HTTP and signs the address of the client
+with a key that only this process has. So `app.server.host` should lead to the instance itself. Another
+instance cannot check the signature, and counts the request as one from the server.
+
 Requests that match no route share one bucket per client. A limiter registered as a filter sees
 the path before later filters rewrite it, so register it after `CaseSensitiveMiddleware` and
 `SupportEndSlashMiddleware`; before them, a path they would still correct lands in that shared
@@ -127,6 +132,9 @@ A limiter that must depart from the policy sets its own:
 limiter.Proxies = http.MustTrustedProxies([]string{"10.0.0.2"}, http.ForwardedForHeader)
 limiter.Proxies = &http.TrustedProxies{} // key on the peer, whatever the configuration says
 ```
+
+A request in a batch keeps the address that the framework's policy found for the batch, in such a
+limiter too.
 
 `TrustForwardedFor` is **deprecated**. Before this change it keyed on the left-most
 `X-Forwarded-For` entry from any peer, which let a client behind an appending proxy get a new
