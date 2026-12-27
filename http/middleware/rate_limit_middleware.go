@@ -104,7 +104,8 @@ type RateLimitMiddleware struct {
 	// listed there, the client is the connection's peer and forwarded headers are ignored.
 	//
 	// Set it only for a limiter that must depart from that policy. &grghttp.TrustedProxies{}
-	// keys on the peer whatever the configuration says.
+	// keys on the peer whatever the configuration says. For a request in a batch of
+	// BulkController that is the peer of the batch.
 	Proxies *grghttp.TrustedProxies
 
 	// Deprecated: list the proxies in http.security.trustedProxies instead. The policy applies

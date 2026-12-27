@@ -22,7 +22,8 @@ func (thiz LangMiddleware) Handle(next func(core.HttpMessage)) func(core.HttpMes
 		// none is configured. There is nothing to take away then, and the redirect led to itself.
 		if lang != "" && lang == viper.GetString("i18n.lang.default") {
 			requested := message.Request().RawRequest().URL
-			if path, begins := strings.CutPrefix(requested.Path, "/"+lang); begins {
+			path, begins := strings.CutPrefix(requested.Path, "/"+lang)
+			if begins && (path == "" || path[0] == '/') {
 				message.Response().Redirect(localTarget(path, requested.RawQuery), 302)
 				return
 			}

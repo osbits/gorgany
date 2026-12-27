@@ -195,7 +195,10 @@ func TestBulkControllerDefaultDeadlineAndSuccessfulResults(t *testing.T) {
 func TestBulkControllerTellsNoOtherHostTheClient(t *testing.T) {
 	addresses := make(chan string, 3)
 	bulkTestSetup(t, func(req *http.Request) (*http.Response, error) {
-		client, _ := relay.Client(req.Header)
+		client := "nobody"
+		if batch, ok := relay.From(req.Header); ok {
+			client = batch.Client.String()
+		}
 		addresses <- req.URL.Host + " " + client
 		header := make(http.Header)
 		switch req.URL.String() {
@@ -212,7 +215,7 @@ func TestBulkControllerTellsNoOtherHostTheClient(t *testing.T) {
 
 	require.Equal(t, "bulk.test 203.0.113.7", <-addresses)
 	require.Equal(t, "bulk.test 203.0.113.7", <-addresses)
-	require.Equal(t, "other.test ", <-addresses)
+	require.Equal(t, "other.test nobody", <-addresses)
 }
 
 func TestBulkControllerStopsAfterTenRedirects(t *testing.T) {

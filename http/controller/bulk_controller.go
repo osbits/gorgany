@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/osbits/gorgany/v2/app/core"
+	grghttp "github.com/osbits/gorgany/v2/http"
 	"github.com/osbits/gorgany/v2/http/router"
 	"github.com/osbits/gorgany/v2/internal/relay"
 	"github.com/osbits/gorgany/v2/model"
@@ -44,7 +45,8 @@ func (thiz BulkController) Parallel(message core.HttpMessage, cmd command.BulkCo
 	ctx, cancel := context.WithTimeout(message.Request().RawRequest().Context(), timeout)
 	defer cancel()
 	client := &http.Client{CheckRedirect: checkBulkRedirect}
-	clientIP := message.Request().IP()
+	batch := message.Request().RawRequest()
+	clientIP := grghttp.DefaultTrustedProxies().ClientIP(batch)
 	deadline, _ := ctx.Deadline()
 	relayedUntil := deadline.Add(time.Minute) // for one that waits on a busy server
 	requestClosures := make([]RequestClosure, 0)
@@ -69,7 +71,10 @@ func (thiz BulkController) Parallel(message core.HttpMessage, cmd command.BulkCo
 				req.Header = message.Request().Header().Clone()
 				// The request comes from this server now. Without the address of the client a
 				// rate limiter would count the requests of every batch as those of one client.
-				relay.Sign(req.Header, clientIP, relayedUntil)
+				relay.Sign(req.Header, batch, clientIP, relayedUntil)
+				// Connection names the headers that end at the next hop. It is the client's, and a
+				// proxy on the way to the application would drop the signed one if it is named there.
+				req.Header.Del("Connection")
 				resp, err := client.Do(req)
 				if err != nil {
 					return dto.ReturnObject(nil, core.InternalErrorHttpStatus, err)

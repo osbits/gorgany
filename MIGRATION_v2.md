@@ -5485,9 +5485,10 @@ brings the fix of the driver.
 ### The requests of a batch are the client's (behaviour, security)
 
 `BulkController` sends each request of a batch to the application itself, at `app.server.host`. In such a
-request `message.Request().IP()` and `RateLimitMiddleware.ClientIP` return the address of the client that sent
-the batch, whichever proxies a limiter trusts. They returned the address of the server, usually `127.0.0.1`.
-`RawRequest().RemoteAddr` is still the server's.
+request `message.Request().IP()` and `RateLimitMiddleware.ClientIP` return what they return for the batch: the
+address of the client. They returned the address of the server, usually `127.0.0.1`. A limiter with `Proxies`
+of its own answers by these, as it does for a request that is sent directly. `RawRequest().RemoteAddr` is still
+the server's.
 
 - A request in a batch now uses the same limit as one that the client sends itself. Look at your limits if one
   page sends many requests in batches.
@@ -5495,12 +5496,15 @@ the batch, whichever proxies a limiter trusts. They returned the address of the 
   Until now it did, so look at what such code protects:
 
   ```bash
-  rg -n '\.IP\(\)|127\.0\.0\.1' --glob '*.go' .
+  rg -n '\.IP\(\)|ClientIP\(|127\.0\.0\.1|::1|IsLoopback' --glob '*.go' .
   ```
 
-- The address travels in a header that is signed with a key of the process. Another instance does not know the
-  key, and counts the request as the server's, as before. If you run several instances, let `app.server.host`
-  lead to the instance itself, such as `http://127.0.0.1:8080`, and not to the load balancer.
+- The address travels in the header `X-Gorgany-Relayed-For`, which is signed with a key of the process and
+  counts for the time of the batch and a minute more. Do not log that header or return it in a response: until
+  then, whoever has it can send requests in the name of that address.
+- Another instance does not know the key, and treats the request as before v2.10.3: by the address that it comes
+  from, and by its proxy headers if that address is a trusted proxy. If you run several instances, let
+  `app.server.host` lead to the instance itself, such as `http://127.0.0.1:8080`, and not to the load balancer.
 
 ### SQL that is refused now
 

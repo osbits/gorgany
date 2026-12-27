@@ -87,13 +87,18 @@ func TestLangMiddlewareRedirectsOnlyFromTheDefaultLanguage(t *testing.T) {
 	router.Get("/about", handler)
 	router.Get("/{lang:en|de}/*", handler)
 	router.Get("/shop/{lang}/*", handler)
+	router.Get("/entries/{lang}", handler)
+	router.Get("/{lang}-{region}/about", handler)
 
 	for _, c := range []struct{ language, path, want string }{
 		{"en", "/en/about?page=2&q=a%26b", "/about?page=2&q=a%26b"},
 		{"en", "/en//evil.example?//evil.example", "/evil.example?//evil.example"},
 		{"en", "/about?page=2", ""},
 		{"en", "/de/about", ""},
-		{"en", "/shop/en/about", ""}, // the redirect left out the first letters of the path
+		// The redirect left out the first letters of these paths.
+		{"en", "/shop/en/about", ""},
+		{"en", "/entries/en", ""},
+		{"en", "/en-US/about", ""},
 		// Without a default language a route with no {lang} was redirected to itself, for ever.
 		{"", "/about", ""},
 		{"", "/en/about", ""},

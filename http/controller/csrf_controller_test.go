@@ -114,7 +114,6 @@ type stubRequest struct {
 func (r *stubRequest) RawRequest() *http.Request { return r.raw }
 func (r *stubRequest) Header() http.Header       { return r.raw.Header }
 func (r *stubRequest) PathParam(string) string   { return "" }
-func (r *stubRequest) IP() string                { return grghttp.DefaultTrustedProxies().ClientIP(r.raw) }
 
 // stubSessionScope is the request's session slot. The controller sets it after creating a
 // session so the rest of the request sees one, as it would have had the middleware run.

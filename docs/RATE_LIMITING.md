@@ -75,9 +75,11 @@ this:
   `KeyFunc` that uses `message.Request().IP()` then, and adds the route if each is to have its own.
 
 The requests in a batch of `BulkController` count for the client that sent the batch, each in the bucket of
-its own route. The controller sends them to the application over HTTP and signs the address of the client
-with a key that only this process has. So `app.server.host` should lead to the instance itself. Another
-instance cannot check the signature, and counts the request as one from the server.
+its own route. The controller sends them to the application over HTTP, with the address of the client in the
+header `X-Gorgany-Relayed-For`, which it signs with a key that only this process has. So `app.server.host`
+should lead to the instance itself: another one cannot check the signature, and counts the request by the
+address that it comes from. Do not log that header or return it in a response. For the time of the batch and a
+minute more, whoever has it can send requests in the name of that address.
 
 Requests that match no route share one bucket per client. A limiter registered as a filter sees
 the path before later filters rewrite it, so register it after `CaseSensitiveMiddleware` and
@@ -133,8 +135,7 @@ limiter.Proxies = http.MustTrustedProxies([]string{"10.0.0.2"}, http.ForwardedFo
 limiter.Proxies = &http.TrustedProxies{} // key on the peer, whatever the configuration says
 ```
 
-A request in a batch keeps the address that the framework's policy found for the batch, in such a
-limiter too.
+For a request in a batch, the peer is that of the batch, in such a limiter too.
 
 `TrustForwardedFor` is **deprecated**. Before this change it keyed on the left-most
 `X-Forwarded-For` entry from any peer, which let a client behind an appending proxy get a new

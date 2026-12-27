@@ -21,7 +21,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   loopback address and the application could also be reached without the proxy, the client could even choose
   the address, with a header. `message.Request().IP()` is the client's address in such a request too, and was
   `127.0.0.1`. **Upgrade note:** read the [migration guide](MIGRATION_v2.md#61-upgrading-to-v2103) if your
-  code allows something to `127.0.0.1`, or if several instances answer the requests of a batch.
+  code allows something to `127.0.0.1`, or if several instances answer the requests of a batch, where nothing
+  changes until `app.server.host` leads to the instance itself.
 - `read_only` and `external_schema` read SQL as the engine does. They ended some comments, names and literals
   elsewhere, so that a quote after it opened a literal that is not there, and a `DELETE` or a `DROP` in it was
   not seen: on Postgres an `E'...'` string that goes on on the next line, `@` or `#` before a `$$`, and

@@ -2,7 +2,7 @@
 //
 // BulkController answers a batch by sending each request in it to the application over HTTP. They
 // all come from the server's own address, so whatever counts or checks clients by their address
-// saw one client, the server. The address of the client therefore travels with the request, in a
+// saw one client, the server. Where the batch came from therefore travels with the request, in a
 // header that only this process can write.
 package relay
 
@@ -18,53 +18,82 @@ import (
 	"time"
 )
 
-// Header has the address of the client, the time until which it counts, in milliseconds, and a
-// signature of both.
+// Header has the addresses of an Origin, the time until which it counts, in milliseconds, and a
+// signature of these.
 const Header = "X-Gorgany-Relayed-For"
 
-// key signs the header. It is another one in each process and is stored nowhere, so a request that
-// another instance of the application answers counts as the server's, as every one did before.
+// maxLength is more than Sign writes: two IPv6 addresses, a time, a signature and the spaces.
+const maxLength = 200
+
+// Origin is where a batch came from.
+type Origin struct {
+	// Client is the client's address under the framework's trusted-proxy policy.
+	Client netip.Addr
+	// Peer is the other end of the connection on which the batch came, which may be a proxy. A
+	// limiter with a policy of its own starts from it.
+	Peer netip.Addr
+
+	until int64
+}
+
+// key signs the header. It is another one in each process and is stored nowhere, so another
+// instance of the application does not accept what this one signs.
 var key = func() []byte {
 	key := make([]byte, 32)
 	_, _ = rand.Read(key) // never fails; the program ends if there is no randomness
 	return key
 }()
 
-// Sign writes into header that client is whose request it is, until the given time. It replaces
-// what the header had, and leaves none if client is not an address.
-func Sign(header http.Header, client string, until time.Time) {
+// Sign writes into header that it belongs to a request of the batch, which came from client, and
+// that this counts until the given time. It replaces what the header had, and leaves none if one of
+// the addresses is not an IP address, as on a Unix socket.
+//
+// A batch in a batch came from where the outer one did, and does not count longer than that one.
+func Sign(header http.Header, batch *http.Request, client string, until time.Time) {
 	header.Del(Header)
+
+	origin := Origin{until: until.UnixMilli()}
+	if outer, ok := From(batch.Header); ok {
+		origin.Peer, origin.until = outer.Peer, min(outer.until, origin.until)
+	} else if peer, err := netip.ParseAddrPort(batch.RemoteAddr); err == nil {
+		origin.Peer = canonical(peer.Addr())
+	} else {
+		return
+	}
 
 	addr, err := netip.ParseAddr(client)
 	if err != nil {
 		return
 	}
-	claim := addr.String() + " " + strconv.FormatInt(until.UnixMilli(), 10)
+	origin.Client = canonical(addr)
+
+	claim := origin.Client.String() + " " + origin.Peer.String() + " " + strconv.FormatInt(origin.until, 10)
 	header.Set(Header, claim+" "+signature(claim))
 }
 
-// Client returns whose request it is, if Sign wrote so in this process and the time is not over.
-func Client(header http.Header) (string, bool) {
+// canonical gives one client one spelling, the one that TrustedProxies has for it.
+func canonical(addr netip.Addr) netip.Addr { return addr.Unmap().WithZone("") }
+
+// From returns where the batch came from that a request with this header belongs to, if Sign wrote
+// so in this process and the time is not over.
+func From(header http.Header) (Origin, bool) {
 	lines := header.Values(Header)
-	if len(lines) != 1 {
-		return "", false
+	if len(lines) != 1 || len(lines[0]) > maxLength {
+		return Origin{}, false
 	}
 
-	end := strings.LastIndexByte(lines[0], ' ')
-	if end < 0 {
-		return "", false
-	}
-	claim := lines[0][:end]
-	if !hmac.Equal([]byte(lines[0][end+1:]), []byte(signature(claim))) {
-		return "", false
+	parts := strings.Split(lines[0], " ")
+	if len(parts) != 4 || !hmac.Equal([]byte(parts[3]), []byte(signature(strings.Join(parts[:3], " ")))) {
+		return Origin{}, false
 	}
 
-	client, until, _ := strings.Cut(claim, " ")
-	millis, err := strconv.ParseInt(until, 10, 64)
-	if err != nil || time.Now().UnixMilli() > millis {
-		return "", false
+	client, clientErr := netip.ParseAddr(parts[0])
+	peer, peerErr := netip.ParseAddr(parts[1])
+	until, untilErr := strconv.ParseInt(parts[2], 10, 64)
+	if clientErr != nil || peerErr != nil || untilErr != nil || time.Now().UnixMilli() > until {
+		return Origin{}, false
 	}
-	return client, true
+	return Origin{Client: client, Peer: peer, until: until}, true
 }
 
 func signature(claim string) string {

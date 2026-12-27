@@ -604,7 +604,7 @@ func (s *HTTPRequestScope) GetMultipartFormValues() *multipart.Form {
 // client can send both, so the answer was whatever the caller chose. A header now counts only
 // when the connection's peer is listed in http.security.trustedProxies, and only the part such
 // a proxy wrote. With no proxy listed this is the peer's address, which behind a proxy is the
-// proxy's.
+// proxy's. In a request that BulkController sent it is what it was for the batch.
 func (s *HTTPRequestScope) IP() string {
 	return DefaultTrustedProxies().ClientIP(s.R)
 }

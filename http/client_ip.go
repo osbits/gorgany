@@ -51,8 +51,8 @@ const (
 // A port is dropped, since keyed on it every connection would be a new client. An entry that
 // is not an address makes the whole header untrustworthy, and the answer is the peer.
 //
-// A request that BulkController sent to the application came from the client of the batch,
-// whatever the policy. The controller signs the address, so nobody else can name one this way.
+// A request that BulkController sent to the application came from the client of the batch, not from
+// the server. The controller signs where the batch came from, so nobody else can say so this way.
 //
 // The zero value, and nil, trust no proxy: the answer is the peer.
 type TrustedProxies struct {
@@ -142,18 +142,22 @@ func (thiz *TrustedProxies) Trusts(addr netip.Addr) bool {
 
 // ClientIP is the address the request came from, in canonical form.
 //
-// When RemoteAddr is not an IP address at all (a Unix socket, a test double), no header is
-// read and the answer is RemoteAddr's host part, or RemoteAddr itself.
+// When RemoteAddr is not an IP address at all (a Unix socket, a test double), no header of a
+// proxy is read and the answer is RemoteAddr's host part, or RemoteAddr itself.
 func (thiz *TrustedProxies) ClientIP(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
 
-	if client, ok := relay.Client(r.Header); ok {
-		return client
-	}
-
 	peer, ok := parseAddr(r.RemoteAddr)
+	if batch, relayed := relay.From(r.Header); relayed {
+		if thiz == DefaultTrustedProxies() {
+			return batch.Client.String()
+		}
+		// Another policy may trust less than the default one, which found that client. It reads
+		// the request as if it had come from where the batch did.
+		peer, ok = batch.Peer, true
+	}
 	if !ok {
 		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 			return host
