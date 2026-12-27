@@ -25,28 +25,38 @@ func TestMatch(t *testing.T) {
 	assert.True(t, Match(&user{password: hash}, "right"))
 
 	elapsed := func(who core.Authenticable) time.Duration {
-		fastest := time.Hour
-		for range 3 {
-			started := time.Now()
-			assert.False(t, Match(who, "wrong"))
-			fastest = min(fastest, time.Since(started))
-		}
-		return fastest
+		started := time.Now()
+		assert.False(t, Match(who, "wrong"))
+		return time.Since(started)
 	}
-	known := elapsed(&user{password: hash})
+	// takes reports whether who takes more than so many times as long as a known user. Other work on
+	// the machine makes a run slower and never faster, so the fastest of each count, and there are
+	// more runs if two do not show it.
+	known := time.Hour
+	takes := func(who core.Authenticable, times float64) bool {
+		fastest := time.Hour
+		for run := range 12 {
+			known = min(known, elapsed(&user{password: hash}))
+			fastest = min(fastest, elapsed(who))
+			if run > 0 && float64(fastest) > times*float64(known) {
+				return true
+			}
+		}
+		return false
+	}
 	for name, who := range map[string]core.Authenticable{
 		"unknown":            nil,
 		"unknown, typed":     (*user)(nil),
 		"without a password": &user{},
 	} {
 		// Answered at once before: some hundred nanoseconds against tens of milliseconds.
-		assert.Greater(t, elapsed(who), known/3, name)
+		assert.True(t, takes(who, 1.0/3), name)
 	}
 	assert.False(t, Match(nil, "nobody"))
 
 	// An application may hash at a higher cost than HashWithSalt.
 	slow, err := bcrypt.GenerateFromPassword([]byte("right"), bcrypt.DefaultCost+2)
 	require.NoError(t, err)
-	assert.Greater(t, elapsed(&user{password: string(slow)}), 2*known)
-	assert.Greater(t, elapsed(nil), 2*known)
+	assert.True(t, takes(&user{password: string(slow)}, 2))
+	assert.True(t, takes(nil, 2))
 }
