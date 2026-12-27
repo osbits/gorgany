@@ -75,3 +75,38 @@ func TestLangMiddlewareRedirectsOnlyWithinTheHost(t *testing.T) {
 	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "http://app.local/de/about", nil))
 	assert.Equal(t, http.StatusOK, recorder.Code, "another language is served, not redirected")
 }
+
+func TestLangMiddlewareRedirectsOnlyFromTheDefaultLanguage(t *testing.T) {
+	previous := viper.Get("i18n.lang.default")
+	t.Cleanup(func() { viper.Set("i18n.lang.default", previous) })
+
+	router := chi.NewRouter()
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		LangMiddleware{}.Handle(func(core.HttpMessage) { w.WriteHeader(http.StatusOK) })(&langMessage{w: w, r: r})
+	}
+	router.Get("/about", handler)
+	router.Get("/{lang:en|de}/*", handler)
+	router.Get("/shop/{lang}/*", handler)
+
+	for _, c := range []struct{ language, path, want string }{
+		{"en", "/en/about?page=2&q=a%26b", "/about?page=2&q=a%26b"},
+		{"en", "/en//evil.example?//evil.example", "/evil.example?//evil.example"},
+		{"en", "/about?page=2", ""},
+		{"en", "/de/about", ""},
+		{"en", "/shop/en/about", ""}, // the redirect left out the first letters of the path
+		// Without a default language a route with no {lang} was redirected to itself, for ever.
+		{"", "/about", ""},
+		{"", "/en/about", ""},
+	} {
+		viper.Set("i18n.lang.default", c.language)
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "http://app.local"+c.path, nil))
+
+		assert.Equal(t, c.want, recorder.Header().Get("Location"), "%q with the default %q", c.path, c.language)
+		if c.want == "" {
+			assert.Equal(t, http.StatusOK, recorder.Code, "%q with the default %q", c.path, c.language)
+		} else {
+			assert.Equal(t, http.StatusFound, recorder.Code, "%q with the default %q", c.path, c.language)
+		}
+	}
+}
